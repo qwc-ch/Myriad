@@ -1,16 +1,16 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test, { mock } from 'node:test'
-import { realizeAnime25DBehaviorPlan } from '../anime25drig/behaviorRealizer'
-import { setLiveFaceVisible } from '../faceVisible'
-import { RigMotionCoordinator } from '../motion/coordinator'
-import { setLiveMotionGeneration } from '../motion/liveGeneration'
-import { MotionRuntime } from '../motion/runtime'
+import { realizeAnime25DBehaviorPlan } from '@myriad/figure/anime25drig'
+import { MotionRuntime, RigMotionCoordinator } from '@myriad/figure/motion'
+import { BODY_CONTROL_DRIVERS, WORKBENCH_DRIVER } from '@myriad/figure/workbench'
+import { setLiveFaceVisible } from '../events/faceVisible'
+import { figureChannel } from '../figureChannel'
 import { SpeechPipelineHost } from '../speech/speechPipelineHost'
 import { Anime25DBodyAdapter } from './anime25dAdapter'
 
 test('only explicit touch speech arms continuity before the speech outlet', () => {
-  const runtime = new MotionRuntime(new RigMotionCoordinator())
+  const runtime = new MotionRuntime(new RigMotionCoordinator(), null, figureChannel)
   const release = runtime.retain()
   const body = new Anime25DBodyAdapter(runtime)
   const order: string[] = []
@@ -29,7 +29,7 @@ test('only explicit touch speech arms continuity before the speech outlet', () =
 })
 
 test('late proactive direction requires matching live text playback and never starts speech', () => {
-  const runtime = new MotionRuntime(new RigMotionCoordinator())
+  const runtime = new MotionRuntime(new RigMotionCoordinator(), null, figureChannel)
   const release = runtime.retain()
   const body = new Anime25DBodyAdapter(runtime)
   const speak = mock.method(SpeechPipelineHost.prototype, 'speakLine', () => true)
@@ -104,11 +104,11 @@ test('late proactive direction requires matching live text playback and never st
 })
 
 test('production adapter keeps run identity and does not label proactive performance as Chat', () => {
-  const runtime = new MotionRuntime(new RigMotionCoordinator())
+  const runtime = new MotionRuntime(new RigMotionCoordinator(), null, figureChannel)
   const release = runtime.retain()
   const body = new Anime25DBodyAdapter(runtime)
   setLiveFaceVisible(true)
-  setLiveMotionGeneration(12)
+  figureChannel.setGeneration(12)
   try {
     body.intend({
       messageId: 'notice',
@@ -143,12 +143,12 @@ test('production adapter keeps run identity and does not label proactive perform
     assert.equal(performance.generation, undefined)
   } finally {
     release()
-    setLiveMotionGeneration(0)
+    figureChannel.setGeneration(0)
   }
 })
 
 test('Anime2.5D adapter exposes semantic capabilities and state, not drivers', () => {
-  const runtime = new MotionRuntime(new RigMotionCoordinator())
+  const runtime = new MotionRuntime(new RigMotionCoordinator(), null, figureChannel)
   const release = runtime.retain()
   runtime.setCapabilities(['blink', 'head-body'])
   const body = new Anime25DBodyAdapter(runtime)
@@ -156,7 +156,10 @@ test('Anime2.5D adapter exposes semantic capabilities and state, not drivers', (
   const state = body.state()
   assert.equal(state.expression, 'steady')
   assert.equal(typeof state.speaking, 'boolean')
-  assert.equal(Object.hasOwn(state, 'mouthOpen'), false)
+  // Neither the driver parameters nor the performance contract's body controls (mouthOpen, headTurn…) leak into it.
+  for (const key of [...Object.keys(WORKBENCH_DRIVER), ...Object.keys(BODY_CONTROL_DRIVERS)]) {
+    assert.equal(Object.hasOwn(state, key), false, key)
+  }
   release()
 })
 
@@ -166,7 +169,6 @@ test('adapter source never mentions Live2D or VRM placeholders', () => {
     'utf8',
   )
   assert.doesNotMatch(source, /Live2D|VRM/)
-  assert.doesNotMatch(source, /mouthOpen|angleX/)
 })
 
 test('live faces only show the master portrait when there is no playable rig', () => {
@@ -188,14 +190,16 @@ test('live faces only show the master portrait when there is no playable rig', (
       source,
       /const motionReady = (?:playsLive && )?playableRig && !rigFailed/,
     )
-    assert.match(source, /ready: motionReady/)
-    assert.match(source, /motionReady \? capabilities : \[\]/)
+    assert.match(source, /ready: motionReady && ready/)
+    assert.match(source, /motionReady && ready \? capabilities : \[\]/)
+    assert.match(source, /onPlaybackReady=\{handlePlaybackReady\}/)
+    assert.doesNotMatch(source, /semanticRigCapabilities\(/)
   }
 })
 
 test('static fallback cannot accumulate or report Anime2.5D motion', () => {
   const source = readFileSync(
-    new URL('../rig/RigCharacter.tsx', import.meta.url),
+    new URL('../character/RigCharacter.tsx', import.meta.url),
     'utf8',
   )
   assert.match(source, /else if \(useAnimeRuntime\)/)
@@ -215,7 +219,7 @@ test('production chat and perception go through the body adapters', () => {
     'utf8',
   )
   const arbitration = readFileSync(
-    new URL('../faceSpeechArbitration.ts', import.meta.url),
+    new URL('../presence/faceSpeechArbitration.ts', import.meta.url),
     'utf8',
   )
   const captureCallers = [
@@ -249,7 +253,7 @@ test('production chat and perception go through the body adapters', () => {
 })
 
 test('hidden face does not pretend a body intent was played', () => {
-  const runtime = new MotionRuntime(new RigMotionCoordinator())
+  const runtime = new MotionRuntime(new RigMotionCoordinator(), null, figureChannel)
   const release = runtime.retain()
   const body = new Anime25DBodyAdapter(runtime)
   setLiveFaceVisible(false)
@@ -294,7 +298,7 @@ test('hidden face does not pretend a body intent was played', () => {
 })
 
 test('a production body intent reaches the Anime2.5D realizer and reports acceptance', () => {
-  const runtime = new MotionRuntime(new RigMotionCoordinator())
+  const runtime = new MotionRuntime(new RigMotionCoordinator(), null, figureChannel)
   const release = runtime.retain()
   const body = new Anime25DBodyAdapter(runtime)
   setLiveFaceVisible(true)
@@ -352,7 +356,7 @@ test('a production body intent reaches the Anime2.5D realizer and reports accept
 })
 
 test('a cancelled reply clears its transient performance and bearing', () => {
-  const runtime = new MotionRuntime(new RigMotionCoordinator())
+  const runtime = new MotionRuntime(new RigMotionCoordinator(), null, figureChannel)
   const release = runtime.retain()
   const body = new Anime25DBodyAdapter(runtime)
   setLiveFaceVisible(true)

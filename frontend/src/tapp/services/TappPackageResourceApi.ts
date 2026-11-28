@@ -1,24 +1,10 @@
+import type { TappResourceMode, TappResources } from '@myriad/tapp-runtime'
 import { API_URL } from '../../config'
 import { hostLocaleHeaders } from '../../i18n/hostLocaleHeaders'
 import { currentCopy } from '../../i18n/localeCopy'
 import { apiRequest } from './TappHttpClient'
 
-export interface TappResources {
-  modules: Record<string, string>
-  moduleResolutions?: Record<string, Record<string, string>>
-  coreEntry?: string
-  pageEntry?: string
-  widgetEntries?: Record<string, string>
-  coreStyles?: string
-  pageStyles?: string
-  widgetStyles?: Record<string, string>
-  /** 宿主预编译 Tailwind，与作者样式是两条通道。 */
-  widgetCSS?: string
-  pageCSS?: string
-  widgetTemplates?: Record<string, Record<string, string>>
-  pageTemplate?: string
-  i18n?: Record<string, unknown>
-}
+export type { TappResourceMode, TappResources }
 
 interface TappResourcesRaw {
   modules: Record<string, string>
@@ -26,6 +12,7 @@ interface TappResourcesRaw {
   core_entry?: string
   page_entry?: string
   widget_entries?: Record<string, string>
+  popup_entries?: Record<string, string>
   core_styles?: string
   page_styles?: string
   widget_styles?: Record<string, string>
@@ -35,8 +22,6 @@ interface TappResourcesRaw {
   page_template?: string
   i18n?: Record<string, unknown>
 }
-
-export type TappResourceMode = 'full' | 'core' | 'widget' | 'page'
 
 export async function getTappResources(
   tappId: string,
@@ -69,6 +54,7 @@ export async function getTappResources(
     coreEntry: raw.core_entry,
     pageEntry: raw.page_entry,
     widgetEntries: raw.widget_entries,
+    popupEntries: raw.popup_entries,
     coreStyles: raw.core_styles,
     pageStyles: raw.page_styles,
     widgetStyles: raw.widget_styles,

@@ -6,7 +6,7 @@ use crate::models::entities::media_references;
 use sea_orm::{ColumnTrait, Condition, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect};
 use std::collections::HashMap;
 
-/// Map live consumer types onto the catalog UI's notes/articles/site labels.
+/// Map live consumer types onto the catalog UI's reference labels.
 pub fn catalog_reference_labels(consumer_types: &[String]) -> Vec<String> {
     let mut labels = Vec::new();
     let push = |labels: &mut Vec<String>, label: &str| {
@@ -17,9 +17,10 @@ pub fn catalog_reference_labels(consumer_types: &[String]) -> Vec<String> {
     for kind in consumer_types {
         match kind.as_str() {
             "note_draft" | "note_published" | "note_history" => push(&mut labels, "notes"),
-            "rss_item" | "federation_activity" | "federation_outbox" => {
-                push(&mut labels, "articles")
-            }
+            "rss_item" | "federation_activity" => push(&mut labels, "articles"),
+            "sticker" | "merope_sticker" => push(&mut labels, "sticker"),
+            "channel_message" => push(&mut labels, "channel"),
+            "persona_outfit" | "persona_portrait" => push(&mut labels, "persona"),
             _ => push(&mut labels, "site"),
         }
     }
@@ -33,7 +34,7 @@ pub async fn catalog_labels_for_assets(
     if asset_ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let now = chrono::Utc::now().fixed_offset();
+    let now = crate::clock::now().fixed_offset();
     let rows = media_references::Entity::find()
         .select_only()
         .columns([
@@ -70,9 +71,19 @@ mod tests {
             catalog_reference_labels(&[
                 "note_draft".into(),
                 "note_history".into(),
-                "sticker".into()
+                "sticker".into(),
+                "merope_sticker".into(),
+                "channel_message".into(),
+                "persona_portrait".into(),
+                "site_wallpaper".into(),
             ]),
-            vec!["notes".to_string(), "site".to_string()]
+            vec![
+                "notes".to_string(),
+                "sticker".to_string(),
+                "channel".to_string(),
+                "persona".to_string(),
+                "site".to_string(),
+            ]
         );
     }
 

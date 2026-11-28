@@ -13,7 +13,7 @@ const { JSDOM } = require(require.resolve('jsdom', {
 }))
 const labels = {
   loadFailed: 'load', noteDeleteFailed: 'delete', unscheduleFailed: 'unschedule',
-  mediaLoadFailed: 'media load', mediaUploadFailed: 'upload', mediaDeleteFailed: 'media delete',
+  mediaLoadFailed: 'media load', mediaUploadFailed: 'upload', mediaUploadSkipped: 'skipped', mediaDeleteFailed: 'media delete',
   commentDeleteFailed: 'comment delete', reviewApproveFailed: 'approve',
   reviewRejectFailed: 'reject', reviewDeleteFailed: 'review delete',
 }
@@ -100,15 +100,10 @@ const demands: Array<[WorkbenchPane, string[], boolean]> = [
   ['notes', [notesPath], true],
   ['notesIo', [notesPath], false],
   ['noteCategories', [notesPath], true],
-  ['sourceCategories', [notesPath], true],
-  ['sources', [notesPath], true],
-  ['add', [notesPath], true],
   ['media', [mediaPath], false],
   ['comments', [commentsPath], false],
   ['reviews', [reviewsPath], false],
-  ['topics', [], false],
-  ['rsshub', [], false],
-  ['feedsIo', [], false],
+  ['blog', [], false],
 ]
 for (const [pane, paths, categories] of demands) {
   it(`${pane} requests only resources used by its visible content and category actions`, async () => {
@@ -151,7 +146,7 @@ for (const pane of ['comments', 'media', 'reviews'] as const) {
       try {
         await render(pane)
         assert.ok(signal)
-        await render('topics')
+        await render('blog')
         assert.equal(signal.aborted, true)
         globalThis.fetch = fetch
         await render(pane)
@@ -189,7 +184,7 @@ for (const [pane, reload] of [
     await withWorkbench(async ({ render, current, requested }) => {
       await render(pane)
       const reloadAfterMutation = current()[reload]
-      await render('topics')
+      await render('blog')
       requestCache.deleteByPrefix('phantasi:')
       requested.length = 0
       await act(async () => { await reloadAfterMutation() })
@@ -206,7 +201,7 @@ it('leaving notes discards a late shared-cache result without clearing previousl
     requestCache.deleteByPrefix('phantasi:')
     let pending!: Promise<void>
     await act(async () => { pending = current().reloadNotes() })
-    await render('topics')
+    await render('blog')
     await act(async () => {
       response.resolve(Response.json({ success: true, docs: [{ ...doc, title: 'Too late' }] }))
       await pending
@@ -249,7 +244,7 @@ it('appends cursor pages, preserves total, and cancels the old page on filter ch
     }
     let pending!: Promise<void>
     await act(async () => { pending = current().loadMoreMedia() })
-    await act(async () => { current().setMediaFilter({ kind: 'all', format: 'webp', query: '' }) })
+    await act(async () => { current().setMediaFilter({ origin: 'all', format: 'webp', query: '' }) })
     assert.equal(oldSignal?.aborted, true)
     await act(async () => {
       late.resolve(Response.json({ items: [{ ...asset, id: 48 }], next_cursor: cursor }))
@@ -258,6 +253,45 @@ it('appends cursor pages, preserves total, and cancels the old page on filter ch
     assert.deepEqual(current().media.map(row => row.id), [10])
     assert.equal(current().mediaTotal, 1)
     assert.equal(current().mediaHasMore, false)
+    assert.deepEqual(errors, [])
+  })
+})
+
+it('selecting a media origin or format filter does not hide the remaining origins or formats', async () => {
+  await withWorkbench(async ({ render, current, errors }) => {
+    const allItems = [
+      { id: 1, kind: 'upload', source: 'upload', url: '/1.png', mime: 'image/png', name: '1.png', size: 1, created_at: 1, references: [] },
+      { id: 2, kind: 'generated', source: 'generated', url: '/2.webp', mime: 'image/webp', name: '2.webp', size: 1, created_at: 2, references: [] },
+      { id: 3, kind: 'upload', source: 'kept', url: '/3.jpg', mime: 'image/jpeg', name: '3.jpg', size: 1, created_at: 3, references: [] },
+    ]
+    globalThis.fetch = async (input) => {
+      const url = new URL(String(input), 'https://test.invalid')
+      const origin = url.searchParams.get('origin')
+      const format = url.searchParams.get('format')
+      const items = allItems.filter((item) => {
+        if (origin && item.source !== origin) return false
+        if (format === 'png' && item.mime !== 'image/png') return false
+        return true
+      })
+      return Response.json({ items, total: items.length, next_cursor: null })
+    }
+    await render('media')
+    assert.deepEqual(current().mediaOrigins, ['upload', 'generated', 'kept'])
+    assert.deepEqual(current().mediaFormats, ['png', 'webp', 'jpeg'])
+
+    await act(async () => {
+      current().setMediaFilter({ origin: 'all', format: 'png', query: '' })
+    })
+    assert.deepEqual(current().media.map(row => row.id), [1])
+    assert.deepEqual(current().mediaOrigins, ['upload', 'generated', 'kept'])
+    assert.deepEqual(current().mediaFormats, ['png', 'webp', 'jpeg'])
+
+    await act(async () => {
+      current().setMediaFilter({ origin: 'upload', format: 'all', query: '' })
+    })
+    assert.deepEqual(current().media.map(row => row.id), [1])
+    assert.deepEqual(current().mediaOrigins, ['upload', 'generated', 'kept'])
+    assert.deepEqual(current().mediaFormats, ['png'])
     assert.deepEqual(errors, [])
   })
 })

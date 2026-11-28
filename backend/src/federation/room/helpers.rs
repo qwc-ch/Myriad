@@ -1,6 +1,6 @@
 //! Room helpers (membership, fanout, name validation).
 use axum::{Json, http::StatusCode};
-use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
+use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 use serde_json::json;
 
 use crate::federation::types::*;
@@ -68,7 +68,7 @@ pub(crate) async fn lock_room_capacity(
         .query_one_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
             r#"SELECT COUNT(*)::int AS cnt FROM federation_room_members
-               WHERE room_id = $1 AND COALESCE(membership_status, 'active') = 'active'"#,
+               WHERE room_id = $1 AND membership_status = 'active'"#,
             [room_id.into()],
         ))
         .await?;
@@ -137,11 +137,11 @@ pub(crate) async fn mark_room_read(
     db.execute_raw(Statement::from_sql_and_values(
         DatabaseBackend::Postgres,
         r#"UPDATE federation_room_members
-           SET last_read_at = NOW()
+           SET last_read_at = $3::timestamptz
            WHERE room_id = $1
              AND actor_url = $2
-             AND COALESCE(membership_status, 'active') = 'active'"#,
-        [room_id.into(), actor_url.into()],
+             AND membership_status = 'active'"#,
+        [room_id.into(), actor_url.into(), crate::clock::now().into()],
     ))
     .await?;
     Ok(())
@@ -156,16 +156,14 @@ pub(crate) async fn resolve_active_member_actor(
     let row = db
         .query_one_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            r#"SELECT actor_url, role, COALESCE(membership_status, 'active') AS membership_status
+            r#"SELECT actor_url, role, membership_status
                FROM federation_room_members
                WHERE room_id = $1 AND actor_url = $2"#,
             [room_id.into(), actor_url.into()],
         ))
         .await?;
     if let Some(r) = row {
-        let status: String = r
-            .try_get("", "membership_status")
-            .unwrap_or_else(|_| "active".into());
+        let status: String = r.try_get("", "membership_status")?;
         if status == "active" {
             let stored: String = r.try_get("", "actor_url").unwrap_or_default();
             let role: String = r.try_get("", "role").unwrap_or_else(|_| "member".into());
@@ -179,7 +177,7 @@ pub(crate) async fn resolve_active_member_actor(
     let rows = db
         .query_all_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            r#"SELECT actor_url, role, COALESCE(membership_status, 'active') AS membership_status
+            r#"SELECT actor_url, role, membership_status
                FROM federation_room_members WHERE room_id = $1"#,
             [room_id.into()],
         ))
@@ -187,9 +185,7 @@ pub(crate) async fn resolve_active_member_actor(
     for r in rows {
         let url: String = r.try_get("", "actor_url").unwrap_or_default();
         if same_actor_url(&url, actor_url) {
-            let status: String = r
-                .try_get("", "membership_status")
-                .unwrap_or_else(|_| "active".into());
+            let status: String = r.try_get("", "membership_status")?;
             if status != "active" {
                 return Ok(None);
             }
@@ -207,11 +203,10 @@ pub(crate) async fn get_member_role(
     actor_url: &str,
 ) -> Result<Option<String>, sea_orm::DbErr> {
     // Only *active* members can act (pending invites cannot send/download).
-    // NULL membership_status 当 `'active'`。
     let row = db
         .query_one_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            r#"SELECT role, COALESCE(membership_status, 'active') AS membership_status
+            r#"SELECT role, membership_status
                FROM federation_room_members
                WHERE room_id = $1 AND actor_url = $2"#,
             [room_id.into(), actor_url.into()],
@@ -219,9 +214,7 @@ pub(crate) async fn get_member_role(
         .await?;
 
     if let Some(r) = row {
-        let status: String = r
-            .try_get("", "membership_status")
-            .unwrap_or_else(|_| "active".into());
+        let status: String = r.try_get("", "membership_status")?;
         if status == "active" {
             if let Ok(role) = r.try_get::<String>("", "role") {
                 return Ok(Some(role));
@@ -235,7 +228,7 @@ pub(crate) async fn get_member_role(
     let rows = db
         .query_all_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            r#"SELECT actor_url, role, COALESCE(membership_status, 'active') AS membership_status
+            r#"SELECT actor_url, role, membership_status
                FROM federation_room_members WHERE room_id = $1"#,
             [room_id.into()],
         ))
@@ -243,9 +236,7 @@ pub(crate) async fn get_member_role(
     for r in rows {
         let url: String = r.try_get("", "actor_url").unwrap_or_default();
         if same_actor_url(&url, actor_url) {
-            let status: String = r
-                .try_get("", "membership_status")
-                .unwrap_or_else(|_| "active".into());
+            let status: String = r.try_get("", "membership_status")?;
             if status != "active" {
                 return Ok(None);
             }
@@ -257,7 +248,7 @@ pub(crate) async fn get_member_role(
 }
 
 /// Lookup membership role + status (any status, including pending).
-/// Returns `None` if no row; status defaults to `active` for legacy rows.
+/// Returns `None` if no row.
 pub(crate) async fn get_membership(
     db: &impl ConnectionTrait,
     room_id: &str,
@@ -266,7 +257,7 @@ pub(crate) async fn get_membership(
     let row = db
         .query_one_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            r#"SELECT role, COALESCE(membership_status, 'active') AS membership_status
+            r#"SELECT role, membership_status
                FROM federation_room_members
                WHERE room_id = $1 AND actor_url = $2"#,
             [room_id.into(), actor_url.into()],
@@ -275,16 +266,14 @@ pub(crate) async fn get_membership(
 
     if let Some(r) = row {
         let role: String = r.try_get("", "role").unwrap_or_else(|_| "member".into());
-        let status: String = r
-            .try_get("", "membership_status")
-            .unwrap_or_else(|_| "active".into());
+        let status: String = r.try_get("", "membership_status")?;
         return Ok(Some((role, status)));
     }
 
     let rows = db
         .query_all_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            r#"SELECT actor_url, role, COALESCE(membership_status, 'active') AS membership_status
+            r#"SELECT actor_url, role, membership_status
                FROM federation_room_members WHERE room_id = $1"#,
             [room_id.into()],
         ))
@@ -293,9 +282,7 @@ pub(crate) async fn get_membership(
         let url: String = r.try_get("", "actor_url").unwrap_or_default();
         if same_actor_url(&url, actor_url) {
             let role: String = r.try_get("", "role").unwrap_or_else(|_| "member".into());
-            let status: String = r
-                .try_get("", "membership_status")
-                .unwrap_or_else(|_| "active".into());
+            let status: String = r.try_get("", "membership_status")?;
             return Ok(Some((role, status)));
         }
     }
@@ -336,7 +323,7 @@ pub(crate) async fn upsert_remote_room_member_with_status(
         DatabaseBackend::Postgres,
         r#"INSERT INTO federation_room_members
            (room_id, actor_url, is_local, role, invited_by, joined_at, membership_status)
-           VALUES ($1, $2, false, $3, $4, NOW(), $5)
+           VALUES ($1, $2, false, $3, $4, $6::timestamptz, $5)
            ON CONFLICT (room_id, actor_url) DO UPDATE SET
                role = CASE
                    WHEN federation_room_members.role = 'owner' THEN federation_room_members.role
@@ -348,13 +335,14 @@ pub(crate) async fn upsert_remote_room_member_with_status(
                    WHEN federation_room_members.membership_status = 'active' THEN 'active'
                    ELSE EXCLUDED.membership_status
                END,
-               joined_at = COALESCE(federation_room_members.joined_at, NOW())"#,
+               joined_at = COALESCE(federation_room_members.joined_at, $6::timestamptz)"#,
         [
             room_id.into(),
             actor_url.into(),
             role.into(),
             invited_by.into(),
             status.into(),
+            crate::clock::now().into(),
         ],
     ))
     .await
@@ -444,8 +432,10 @@ pub(crate) fn is_admin_role(role: &str) -> bool {
 
 /// Synthetic fallback used when a real room name is unavailable.
 /// Matches the invite-receive and notify paths (`Room {first 8 of room_id}`).
+/// Characters, not bytes: a peer's room id need not be ASCII, and the
+/// invite-receive SQL's `left($1, 8)` counts characters too.
 pub(crate) fn fallback_room_name(room_id: &str) -> String {
-    format!("Room {}", &room_id[..8.min(room_id.len())])
+    format!("Room {}", room_id.chars().take(8).collect::<String>())
 }
 
 /// Public rooms are one-way: once public, they cannot become private again.
@@ -580,7 +570,7 @@ async fn fanout_to_remote_members_with(
             DatabaseBackend::Postgres,
             r#"INSERT INTO federation_activities
                (activity_id, user_id, activity_type, object_type, object_json, is_local, published_at)
-               VALUES ($1, $2, $3, $4, $5, true, NOW())
+               VALUES ($1, $2, $3, $4, $5, true, $6::timestamptz)
                RETURNING id"#,
             [
                 activity_id.into(),
@@ -588,6 +578,7 @@ async fn fanout_to_remote_members_with(
                 activity_type.into(),
                 object_type.into(),
                 activity_json.clone().into(),
+                crate::clock::now().into(),
             ],
         ))
         .await?;
@@ -606,7 +597,7 @@ async fn fanout_to_remote_members_with(
                FROM federation_room_members rm
                LEFT JOIN federation_remote_actors ra ON rm.actor_url = ra.actor_url
                WHERE rm.room_id = $1 AND rm.is_local = false
-                 AND COALESCE(rm.membership_status, 'active') = 'active'
+                 AND rm.membership_status = 'active'
                  AND ra.id IS NULL"#,
             [room_id.into()],
         ))
@@ -623,7 +614,7 @@ async fn fanout_to_remote_members_with(
                FROM federation_room_members rm
                JOIN federation_remote_actors ra ON rm.actor_url = ra.actor_url
                WHERE rm.room_id = $1 AND rm.is_local = false
-                 AND COALESCE(rm.membership_status, 'active') = 'active'"#,
+                 AND rm.membership_status = 'active'"#,
             [room_id.into()],
         ))
         .await?;
@@ -653,9 +644,14 @@ async fn fanout_to_remote_members_with(
                 DatabaseBackend::Postgres,
                 r#"INSERT INTO federation_delivery_queue
                    (activity_id, target_inbox, target_domain, status, created_at)
-                   VALUES ($1, $2, $3, 'pending', NOW())
+                   VALUES ($1, $2, $3, 'pending', $4::timestamptz)
                    ON CONFLICT (activity_id, target_inbox) DO NOTHING"#,
-                [act_db_id.into(), inbox.into(), domain.into()],
+                [
+                    act_db_id.into(),
+                    inbox.into(),
+                    domain.into(),
+                    crate::clock::now().into(),
+                ],
             ))
             .await?;
         result.enqueued += inserted.rows_affected() as u32;

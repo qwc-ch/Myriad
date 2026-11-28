@@ -277,13 +277,13 @@ fn backup_format_constants_stable() {
 async fn sealed_import_replace_then_merge_applies_table_semantics() {
     use super::backup_integrity::{content_hash, seal_integrity};
     use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
-    let Ok(url) = std::env::var("ANALYTICS_TEST_DATABASE_URL") else {
+    let Some(url) = crate::db::test_url(&["ANALYTICS_TEST_DATABASE_URL"]) else {
         return;
     };
     // `replace` truncates every analytics table: only ever run it in a private schema.
     let isolated = crate::db::IsolatedSchema::migrated(&url, "analytics_import_test").await;
     let db = isolated.db.clone();
-    let day = (chrono::Utc::now().date_naive() - chrono::Duration::days(1)).to_string();
+    let day = (crate::clock::now().date_naive() - chrono::Duration::days(1)).to_string();
     let hash = "0123456789abcdef";
     let tables = json!({
         "page_daily": [
@@ -371,7 +371,7 @@ async fn import_batch_chunks_splits_repeated_keys_and_counts_rows() {
     use sea_orm::{
         ConnectOptions, ConnectionTrait, Database, DatabaseBackend, Statement, Value as SeaValue,
     };
-    let Ok(url) = std::env::var("ANALYTICS_TEST_DATABASE_URL") else {
+    let Some(url) = crate::db::test_url(&["ANALYTICS_TEST_DATABASE_URL"]) else {
         return;
     };
     let mut options = ConnectOptions::new(url);
@@ -459,7 +459,7 @@ async fn import_batch_chunks_splits_repeated_keys_and_counts_rows() {
 #[tokio::test]
 async fn summary_cache_miss_aggregates_in_one_wave_and_fails_whole_on_error() {
     use sea_orm::ConnectionTrait;
-    let Ok(url) = std::env::var("ANALYTICS_TEST_DATABASE_URL") else {
+    let Some(url) = crate::db::test_url(&["ANALYTICS_TEST_DATABASE_URL"]) else {
         return;
     };
     let isolated = crate::db::IsolatedSchema::migrated(&url, "analytics_summary_test").await;
@@ -564,7 +564,7 @@ async fn analytics_scalar(db: &sea_orm::DatabaseConnection, sql: &str) -> i64 {
 #[tokio::test]
 async fn failed_counter_write_leaves_no_seen_row() {
     use sea_orm::ConnectionTrait;
-    let Ok(url) = std::env::var("ANALYTICS_TEST_DATABASE_URL") else {
+    let Some(url) = crate::db::test_url(&["ANALYTICS_TEST_DATABASE_URL"]) else {
         return;
     };
     let isolated = crate::db::IsolatedSchema::migrated(&url, "analytics_atomic_test").await;
@@ -646,7 +646,7 @@ CREATE TRIGGER fail_country BEFORE INSERT OR UPDATE ON analytics_country_daily
 
 #[tokio::test]
 async fn concurrent_duplicate_visits_count_once() {
-    let Ok(url) = std::env::var("ANALYTICS_TEST_DATABASE_URL") else {
+    let Some(url) = crate::db::test_url(&["ANALYTICS_TEST_DATABASE_URL"]) else {
         return;
     };
     let isolated = crate::db::IsolatedSchema::migrated(&url, "analytics_race_test").await;
@@ -756,10 +756,7 @@ fn intake_endpoints_share_one_gate_chain() {
             .unwrap_or_else(|| panic!("{name}"))
             .to_string()
     };
-    for (name, body) in [
-        ("collect", "CollectRequest"),
-        ("record_pageview", "PageviewRequest"),
-    ] {
+    for (name, body) in [("collect", "CollectRequest")] {
         let handler = handler(name);
         assert!(
             handler.contains(&format!("admit_intake::<{body}>(")),
@@ -787,20 +784,4 @@ fn intake_bodies_validate_into_items() {
     let (status, body) = collect.into_items().unwrap_err();
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
     assert_eq!(body.0["error"], "empty");
-
-    let pageview: PageviewRequest =
-        serde_json::from_value(json!({ "path": "relative", "vid": "0123456789abcdef" })).unwrap();
-    assert_eq!(pageview.vid(), Some("0123456789abcdef"));
-    let (status, body) = pageview.into_items().unwrap_err();
-    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
-    assert_eq!(body.0["error"], "invalid_path");
-
-    let pageview: PageviewRequest =
-        serde_json::from_value(json!({ "path": "/tapp/abc?x=1", "referrer": "example.com" }))
-            .unwrap();
-    let items = pageview.into_items().unwrap();
-    assert_eq!(items.len(), 1);
-    assert_eq!(items[0].kind, "pageview");
-    assert_eq!(items[0].path.as_deref(), Some("/tapp/:id"));
-    assert_eq!(items[0].referrer.as_deref(), Some("example.com"));
 }

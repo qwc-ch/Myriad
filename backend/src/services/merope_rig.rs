@@ -15,7 +15,6 @@ use myriad_merope::RigManifest;
 use once_cell::sync::Lazy;
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
@@ -39,58 +38,11 @@ pub fn normalize_asset_id(raw: &str) -> Option<String> {
     }
 }
 
-/// Content identity for the complete immutable package. Runtime asset URLs are
-/// normalized out so the package id does not recursively hash itself.
+/// Content identity for the complete immutable package
+/// ([`myriad_persona_sync::rig_package_id`]): every platform names a package
+/// by the same id.
 pub fn package_id_for_manifest(atlas: &[u8], manifest: &RigManifest) -> anyhow::Result<String> {
-    let mut normalized = manifest.clone();
-    for texture in &mut normalized.textures {
-        texture.url = format!("asset://atlas/{}", texture.id);
-    }
-    let value = serde_json::to_value(normalized)?;
-    let mut canonical_manifest = Vec::new();
-    write_canonical_json(&value, &mut canonical_manifest)?;
-
-    let mut hasher = Sha256::new();
-    hasher.update(b"myriad-rig-package-v1\0");
-    hasher.update((atlas.len() as u64).to_be_bytes());
-    hasher.update(atlas);
-    hasher.update((canonical_manifest.len() as u64).to_be_bytes());
-    hasher.update(canonical_manifest);
-    Ok(hex::encode(hasher.finalize()))
-}
-
-fn write_canonical_json(value: &Value, output: &mut Vec<u8>) -> serde_json::Result<()> {
-    match value {
-        Value::Null => output.extend_from_slice(b"null"),
-        Value::Bool(value) => output.extend_from_slice(if *value { b"true" } else { b"false" }),
-        Value::Number(value) => output.extend_from_slice(value.to_string().as_bytes()),
-        Value::String(_) => serde_json::to_writer(output, value)?,
-        Value::Array(values) => {
-            output.push(b'[');
-            for (index, value) in values.iter().enumerate() {
-                if index > 0 {
-                    output.push(b',');
-                }
-                write_canonical_json(value, output)?;
-            }
-            output.push(b']');
-        }
-        Value::Object(values) => {
-            output.push(b'{');
-            let mut keys = values.keys().collect::<Vec<_>>();
-            keys.sort_unstable();
-            for (index, key) in keys.into_iter().enumerate() {
-                if index > 0 {
-                    output.push(b',');
-                }
-                serde_json::to_writer(&mut *output, key)?;
-                output.push(b':');
-                write_canonical_json(&values[key], output)?;
-            }
-            output.push(b'}');
-        }
-    }
-    Ok(())
+    Ok(myriad_persona_sync::rig_package_id(atlas, manifest)?)
 }
 
 pub fn rig_root() -> PathBuf {
@@ -107,6 +59,17 @@ pub fn atlas_path(asset_id: &str) -> PathBuf {
 
 pub fn manifest_path(asset_id: &str) -> PathBuf {
     asset_dir(asset_id).join(MANIFEST_FILENAME)
+}
+
+/// The size an atlas may have, whether read from its PNG or only declared by
+/// the source a preview compiles from.
+pub fn check_atlas_size(width: u32, height: u32) -> Result<(), String> {
+    let side = 256..=8_192u32;
+    if side.contains(&width) && side.contains(&height) {
+        Ok(())
+    } else {
+        Err("Rig atlas must be between 256 and 8192 pixels on each side".to_string())
+    }
 }
 
 /// Validates the browser-produced RGBA8 atlas stream without materializing
@@ -162,9 +125,7 @@ pub fn png_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
     }
     let (width, height) =
         dimensions.ok_or_else(|| "Rig atlas PNG is missing an IHDR".to_string())?;
-    if width < 256 || height < 256 || width > 8_192 || height > 8_192 {
-        return Err("Rig atlas must be between 256 and 8192 pixels on each side".to_string());
-    }
+    check_atlas_size(width, height)?;
     if !saw_iend || compressed.is_empty() {
         return Err("Rig atlas PNG is incomplete".to_string());
     }
@@ -318,11 +279,15 @@ where
         DatabaseBackend::Postgres,
         r#"
 INSERT INTO configurations (key, value, updated_at)
-VALUES ($1, $2::jsonb, CURRENT_TIMESTAMP)
+VALUES ($1, $2::jsonb, $3::timestamptz)
 ON CONFLICT (key) DO UPDATE
-SET value = $2::jsonb, updated_at = CURRENT_TIMESTAMP
+SET value = $2::jsonb, updated_at = $3::timestamptz
 "#,
-        vec!["agent_rig_asset_id".into(), json!(normalized).into()],
+        vec![
+            "agent_rig_asset_id".into(),
+            json!(normalized).into(),
+            crate::clock::now().into(),
+        ],
     ))
     .await?;
     Ok(normalized)
@@ -340,8 +305,8 @@ mod tests {
     use super::*;
     use flate2::{Compression, write::ZlibEncoder};
     use myriad_merope::{
-        CHARACTER_ASSET_CONTRACT_VERSION, RIG_IR_VERSION, RIG_SCHEMA_VERSION, RigBone, RigManifest,
-        RigPart, RigPoint, RigQuality, RigTexture, RigVertex,
+        CharacterAssetProfile, RIG_IR_VERSION, RIG_SCHEMA_VERSION, RigBone, RigManifest, RigPart,
+        RigPoint, RigQuality, RigTexture, RigVertex,
     };
     use std::{collections::HashMap, io::Write};
 
@@ -444,7 +409,10 @@ mod tests {
         RigManifest {
             schema_version: RIG_SCHEMA_VERSION,
             rig_ir_version: Some(RIG_IR_VERSION),
-            character_asset_contract_version: Some(CHARACTER_ASSET_CONTRACT_VERSION),
+            character_asset_contract_version: Some(
+                CharacterAssetProfile::Bust.contract().contract_version,
+            ),
+            profile: CharacterAssetProfile::Bust,
             source_master_asset_id: Some(master.to_string()),
             source_generation_fingerprint: fingerprint,
             quality: RigQuality::Layered2d,

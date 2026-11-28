@@ -47,8 +47,14 @@ services:
     environment:
       MYRIAD_VOLUME_INIT_ONLY: "true"
     volumes:
-      - backend_cache:/app/cache
-      - backend_data:/app/data
+      - type: bind
+        source: ./cache
+        target: /app/cache
+        bind: { create_host_path: false }
+      - type: bind
+        source: ./data
+        target: /app/data
+        bind: { create_host_path: false }
     network_mode: none
     restart: "no"
     security_opt: [no-new-privileges:true]
@@ -79,6 +85,12 @@ services:
       CACHE_DIR: /app/cache
       JWT_SECRET: ${JWT_SECRET}
       MYRIAD_SETUP_SECRET: ${MYRIAD_SETUP_SECRET:?Set MYRIAD_SETUP_SECRET in .env}
+      # The site measures its host's clock (SNTP, then HTTPS Date) and keeps
+      # real time itself. See docs/deployment/DOCKER_DEPLOYMENT.md#clock.
+      CLOCK_CHECK_ENABLED: ${CLOCK_CHECK_ENABLED:-true}
+      CLOCK_CHECK_NTP_SERVERS: ${CLOCK_CHECK_NTP_SERVERS:-time.cloudflare.com,time.google.com,pool.ntp.org}
+      CLOCK_CHECK_HTTPS_URLS: ${CLOCK_CHECK_HTTPS_URLS:-https://www.cloudflare.com,https://www.google.com}
+      CLOCK_CHECK_THRESHOLD_SECS: ${CLOCK_CHECK_THRESHOLD_SECS:-60}
       # Required for weather/client-geo: honor proxy-rewritten X-Real-IP.
       TRUST_PROXY_HEADERS: "true"
       # Explicit second-hop trust: loopback + docker0 + fixed compose myriad-net,
@@ -108,8 +120,14 @@ services:
       retries: 3
       start_period: 60s
     volumes:
-      - backend_cache:/app/cache
-      - backend_data:/app/data
+      - type: bind
+        source: ./cache
+        target: /app/cache
+        bind: { create_host_path: false }
+      - type: bind
+        source: ./data
+        target: /app/data
+        bind: { create_host_path: false }
     networks: [myriad-net, myriad-admin-net, myriad-backend-ext]
     restart: unless-stopped
     security_opt: [no-new-privileges:true]
@@ -156,23 +174,27 @@ services:
       retries: 3
       start_period: 60s
     volumes:
-      - backend_data:/app/data:ro
-      - type: volume
-        source: backend_data
+      - type: bind
+        source: ./data
+        target: /app/data
+        read_only: true
+        bind: { create_host_path: false }
+      - type: bind
+        source: ./data/federation
         target: /app/data/federation
-        volume: { subpath: federation, nocopy: true }
-      - type: volume
-        source: backend_data
+        bind: { create_host_path: false }
+      - type: bind
+        source: ./data/federation_media
         target: /app/data/federation_media
-        volume: { subpath: federation_media, nocopy: true }
-      - type: volume
-        source: backend_data
+        bind: { create_host_path: false }
+      - type: bind
+        source: ./data/media
         target: /app/data/media
-        volume: { subpath: media, nocopy: true }
-      - type: volume
-        source: backend_cache
+        bind: { create_host_path: false }
+      - type: bind
+        source: ./cache/images
         target: /tmp/cache/images
-        volume: { subpath: images, nocopy: true }
+        bind: { create_host_path: false }
     networks: [myriad-net, myriad-backend-ext]
     # Geographic disablement exits 0; do not loop an idle worker.
     restart: on-failure
@@ -224,8 +246,14 @@ services:
       retries: 3
       start_period: 60s
     volumes:
-      - backend_data:/app/data
-      - backend_cache:/app/cache
+      - type: bind
+        source: ./data
+        target: /app/data
+        bind: { create_host_path: false }
+      - type: bind
+        source: ./cache
+        target: /app/cache
+        bind: { create_host_path: false }
     networks: [myriad-net, myriad-backend-ext]
     stop_grace_period: 45s
     restart: unless-stopped
@@ -420,9 +448,7 @@ services:
       driver: "json-file"
       options: { max-size: "10m", max-file: "3" }
 
-volumes:
-  backend_cache: { driver: local }
-  backend_data: { driver: local }
+# Runtime storage is declared on each service; no Docker volume registration.
 
 networks:
   # Existing shared network; the external PostgreSQL container must also join it.

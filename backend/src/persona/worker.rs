@@ -2,7 +2,7 @@
 use std::{sync::Arc, time::Duration};
 
 use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
-use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection};
+use sea_orm::{ConnectOptions, Database, DatabaseConnection};
 use serde_json::json;
 use tokio::sync::watch;
 
@@ -56,9 +56,16 @@ pub async fn run() -> anyhow::Result<()> {
         drift.summary()
     );
     crate::SCHEMA_READY.store(true, Ordering::Release);
-    crate::services::tapp_registry::set_process_database(db.clone());
-    *crate::GLOBAL_DYNAMIC_CONFIG.write().await =
-        ConfigService::new(db.clone()).load_config().await?;
+    crate::services::process_db::set_process_database(db.clone());
+    let dynamic_config = ConfigService::new(db.clone()).load_config().await?;
+    crate::services::config_service::install_dynamic_config(
+        &crate::GLOBAL_DYNAMIC_CONFIG,
+        dynamic_config,
+    )
+    .await;
+    // This process's own clock check: the routes it answers read the
+    // site's clock (after the outbound proxy is loaded).
+    crate::services::server_clock::start();
     crate::services::agent::notifications::init_notifications(db.clone()).await;
     super::start(db.clone()).await?;
 
@@ -80,6 +87,9 @@ pub async fn run() -> anyhow::Result<()> {
         .layer(axum::middleware::from_fn(
             crate::middleware::security::security_headers_middleware,
         ))
+        .layer(axum::middleware::from_fn(
+            crate::middleware::cookie_secure::cookie_secure_middleware,
+        ))
         .layer(axum::extract::DefaultBodyLimit::max(50 * 1024 * 1024))
         .layer(crate::router::http_cors_layer())
         .layer(axum::middleware::from_fn_with_state(
@@ -90,6 +100,8 @@ pub async fn run() -> anyhow::Result<()> {
         db: db.clone(),
         configured: configured.clone(),
     };
+    #[cfg(feature = "hotpath")]
+    let domain = domain.layer(hotpath::AxumLayer::new());
     let address = format!("{}:{}", config.server_host, config.server_port);
     let listener = tokio::net::TcpListener::bind(&address).await?;
     let (shutdown, mut stopped) = watch::channel(false);
@@ -107,30 +119,29 @@ pub async fn run() -> anyhow::Result<()> {
         })
         .await
     });
-    let mut refresh = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(15));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            interval.tick().await;
-            // Public domain changes persist in the shared read-only data mount.
-            // Reload both origin and DB settings independently of the web process.
-            crate::api::site_domain::load_durable_site_public_env();
-            let core = AppConfig::from_env()?;
-            crate::middleware::cors_runtime::set_cors_origins(core.cors_origins.clone());
-            *crate::GLOBAL_CONFIG.write().await = core;
-            match ConfigService::new(db.clone()).load_config().await {
-                Ok(config) => {
-                    *crate::GLOBAL_DYNAMIC_CONFIG.write().await = config;
-                    configured.store(true, Ordering::Release);
-                }
-                Err(error) => {
-                    configured.store(false, Ordering::Release);
-                    // Stop claims instead of continuing indefinitely with stale policy.
-                    return Err::<(), anyhow::Error>(error);
-                }
+    let refresh_db = db.clone();
+    let mut refresh = tokio::spawn(keep_config_fresh(
+        configured.clone(),
+        Pace::LIVE,
+        move || {
+            let db = refresh_db.clone();
+            async move {
+                // Public domain changes persist in the shared read-only data mount.
+                // Reload both origin and DB settings independently of the web process.
+                crate::services::site_public_env::load_durable_site_public_env();
+                let core = AppConfig::from_env()?;
+                crate::middleware::cors_runtime::set_cors_origins(core.cors_origins.clone());
+                *crate::GLOBAL_CONFIG.write().await = core;
+                let config = ConfigService::new(db).load_config().await?;
+                crate::services::config_service::install_dynamic_config(
+                    &crate::GLOBAL_DYNAMIC_CONFIG,
+                    config,
+                )
+                .await;
+                Ok(())
             }
-        }
-    });
+        },
+    ));
     tracing::info!(%address, "Persona HTTP and background process ready");
     let result = tokio::select! {
         signal = termination_signal() => signal,
@@ -139,6 +150,8 @@ pub async fn run() -> anyhow::Result<()> {
         result = &mut refresh => Err(anyhow::anyhow!("persona config refresh stopped: {result:?}")),
     };
     super::request_stop().await;
+    // Children reconnect with backoff; their links are not drained.
+    crate::services::agent::link::disconnect_all(crate::services::agent::link::Close::Unavailable);
     let _ = shutdown.send(true);
     refresh.abort();
     if !http.is_finished() {
@@ -149,9 +162,94 @@ pub async fn run() -> anyhow::Result<()> {
             http.abort();
         }
     }
+    // No request is answered any more: the rig jobs still running here are
+    // let go, so that a page polling one starts it again on the next process.
+    crate::services::rig_jobs::release_at_exit(&db).await;
     super::shutdown().await;
     crate::services::jobs::shutdown(crate::services::jobs::SHUTDOWN_DRAIN).await;
     result
+}
+
+/// How often the worker reads its settings again, and how soon after a
+/// failed read.
+#[derive(Clone, Copy)]
+struct Pace {
+    every: Duration,
+    /// The first wait after a failed read; it doubles up to `every`.
+    retry: Duration,
+}
+
+impl Pace {
+    const LIVE: Pace = Pace {
+        every: Duration::from_secs(15),
+        retry: Duration::from_secs(1),
+    };
+
+    fn wait(self, failures: u32) -> Duration {
+        if failures == 0 {
+            return self.every;
+        }
+        self.retry
+            .saturating_mul(1 << (failures - 1).min(4))
+            .min(self.every)
+    }
+}
+
+/// Keeps the worker's settings fresh for as long as it runs: `load` at the
+/// usual pace. A failed read (the database pool timing out under load, say)
+/// does not stop the worker: it reports not ready (`configured` false, so
+/// `/health` is 503) and tries again after a short backoff that doubles up to
+/// the usual interval, ready again on the first good read.
+async fn keep_config_fresh<F, Fut>(
+    configured: Arc<std::sync::atomic::AtomicBool>,
+    pace: Pace,
+    mut load: F,
+) where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<()>>,
+{
+    use std::sync::atomic::Ordering;
+    let mut failures: u32 = 0;
+    loop {
+        let wait = pace.wait(failures);
+        tokio::time::sleep(wait).await;
+        match load().await {
+            Ok(()) => {
+                if failures > 0 {
+                    tracing::info!(failures, "[persona] settings read again");
+                }
+                failures = 0;
+                configured.store(true, Ordering::Release);
+            }
+            Err(error) => {
+                failures = failures.saturating_add(1);
+                configured.store(false, Ordering::Release);
+                tracing::warn!(%error, failures, "[persona] could not read settings; trying again");
+            }
+        }
+    }
+}
+
+/// Time persona HTTP work has to answer with headers. The proxy in front waits
+/// one minute longer for each (`proxy/src/main.rs`), so this one answers first.
+const WORK_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// Merope rig work and persona onboarding wait on image and vision providers
+/// for up to 15 minutes (`get_long_running_client`, `ONBOARDING_AI_TIMEOUT`),
+/// and the browser waits as long.
+const LONG_WORK_TIMEOUT: Duration = Duration::from_secs(17 * 60);
+
+fn work_timeout(path: &str) -> Duration {
+    let long = ["/api/merope/rig", "/api/agent/persona"]
+        .iter()
+        .any(|prefix| {
+            path.strip_prefix(prefix)
+                .is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
+        });
+    if long {
+        LONG_WORK_TIMEOUT
+    } else {
+        WORK_TIMEOUT
+    }
 }
 
 /// Admission is immediate and capacity stays held until the response stream is
@@ -164,6 +262,17 @@ async fn limit_http_work(
     use axum::response::IntoResponse;
     use futures::StreamExt;
     let path = request.uri().path();
+    // Her link: the handshake takes its own small budget; the upgraded
+    // connection then lives outside the response, so its body is not held.
+    if path == "/api/agent/link" {
+        let Ok(_permit) = budgets.links.try_acquire_owned() else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        return match tokio::time::timeout(Duration::from_secs(30), next.run(request)).await {
+            Ok(response) => response,
+            Err(_) => StatusCode::GATEWAY_TIMEOUT.into_response(),
+        };
+    }
     let passive_stream = request.method() == axum::http::Method::GET
         && (path.ends_with("/stream") || path == "/api/speech/convo/events");
     let control = path == "/api/agent/presence"
@@ -182,7 +291,7 @@ async fn limit_http_work(
     let Ok(permit) = budget.try_acquire_owned() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let response = match tokio::time::timeout(Duration::from_secs(600), next.run(request)).await {
+    let response = match tokio::time::timeout(work_timeout(path), next.run(request)).await {
         Ok(response) => response,
         Err(_) => return StatusCode::GATEWAY_TIMEOUT.into_response(),
     };
@@ -224,7 +333,7 @@ async fn health(State(state): State<HealthState>) -> (StatusCode, Json<serde_jso
         },
         Json(json!({
             "role": "persona-worker", "ready": ready, "database": database,
-            "version": crate::api::build_version(), "commit_sha": crate::api::build_commit_sha(),
+            "version": myriad_process_info::build_version(), "commit_sha": myriad_process_info::build_commit_sha(),
             "persona_background": super::background_status(),
         })),
     )
@@ -246,6 +355,7 @@ struct Budgets {
     requests: Arc<tokio::sync::Semaphore>,
     streams: Arc<tokio::sync::Semaphore>,
     controls: Arc<tokio::sync::Semaphore>,
+    links: Arc<tokio::sync::Semaphore>,
 }
 impl Default for Budgets {
     fn default() -> Self {
@@ -253,6 +363,7 @@ impl Default for Budgets {
             requests: Arc::new(tokio::sync::Semaphore::new(8)),
             streams: Arc::new(tokio::sync::Semaphore::new(32)),
             controls: Arc::new(tokio::sync::Semaphore::new(8)),
+            links: Arc::new(tokio::sync::Semaphore::new(4)),
         }
     }
 }
@@ -265,12 +376,145 @@ mod tests {
         extract::Request,
     };
     use tower::ServiceExt;
+
+    /// Her link upgrades through the worker's admission, and once open it
+    /// holds neither the request budget nor its own handshake budget.
+    #[tokio::test]
+    async fn her_link_upgrades_and_holds_no_request_budget() {
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as Sent;
+        let budget = Budgets {
+            requests: Arc::new(tokio::sync::Semaphore::new(1)),
+            streams: Arc::new(tokio::sync::Semaphore::new(1)),
+            controls: Arc::new(tokio::sync::Semaphore::new(1)),
+            links: Arc::new(tokio::sync::Semaphore::new(1)),
+        };
+        let app = Router::new()
+            .route(
+                "/api/agent/link",
+                get(|upgrade: axum::extract::ws::WebSocketUpgrade| async move {
+                    upgrade.on_upgrade(|mut socket| async move {
+                        while let Some(Ok(message)) = socket.recv().await {
+                            if socket.send(message).await.is_err() {
+                                break;
+                            }
+                        }
+                    })
+                }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                budget.clone(),
+                limit_http_work,
+            ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let mut links = Vec::new();
+        for _ in 0..2 {
+            let (mut link, response) =
+                tokio_tungstenite::connect_async(format!("ws://{address}/api/agent/link"))
+                    .await
+                    .unwrap();
+            assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+            link.send(Sent::Text("hi".into())).await.unwrap();
+            let echoed = tokio::time::timeout(Duration::from_secs(5), link.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(echoed, Sent::Text("hi".into()));
+            links.push(link);
+        }
+        assert_eq!(budget.requests.available_permits(), 1);
+        assert_eq!(budget.links.available_permits(), 1);
+        server.abort();
+    }
+
+    /// A settings read that fails under load (the pool timing out) leaves the
+    /// worker running and not ready; it backs off, tries again, and is ready
+    /// on the first good read.
+    #[tokio::test]
+    async fn a_failed_settings_read_is_tried_again_not_fatal() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        // Every 15 s; after a failure 1 s, then 2 s, 4 s, 8 s, and 15 s at most.
+        let live: Vec<u64> = (0..7).map(|n| Pace::LIVE.wait(n).as_secs()).collect();
+        assert_eq!(live, [15, 1, 2, 4, 8, 15, 15]);
+
+        let configured = Arc::new(AtomicBool::new(true));
+        let reads = Arc::new(AtomicU32::new(0));
+        let (ok, failing) = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        let pace = Pace {
+            every: Duration::from_millis(400),
+            retry: Duration::from_millis(20),
+        };
+        let refresh = tokio::spawn(keep_config_fresh(configured.clone(), pace, {
+            let (reads, ok, failing) = (reads.clone(), ok.clone(), failing.clone());
+            move || {
+                let n = reads.fetch_add(1, Ordering::SeqCst) + 1;
+                let (ok, failing) = (ok.clone(), failing.clone());
+                async move {
+                    // The second to fourth reads time out, as under load.
+                    if (2..=4).contains(&n) {
+                        failing.notify_one();
+                        anyhow::bail!("pool timed out while waiting for an open connection")
+                    }
+                    ok.notify_one();
+                    Ok(())
+                }
+            }
+        }));
+        let within = |notify: Arc<tokio::sync::Notify>| async move {
+            tokio::time::timeout(Duration::from_secs(5), notify.notified())
+                .await
+                .expect("in time")
+        };
+        within(ok.clone()).await;
+        assert!(configured.load(Ordering::SeqCst));
+        within(failing.clone()).await;
+        tokio::task::yield_now().await;
+        let started = std::time::Instant::now();
+        // Three failed reads, then the backoff brings the next good one soon,
+        // well before the usual interval would.
+        within(ok.clone()).await;
+        assert!(started.elapsed() < Duration::from_millis(390));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(reads.load(Ordering::SeqCst), 5);
+        assert!(
+            configured.load(Ordering::SeqCst),
+            "ready again on a good read"
+        );
+        assert!(
+            !refresh.is_finished(),
+            "a failed read never stops the worker"
+        );
+        refresh.abort();
+    }
+
+    /// Rig and onboarding work outlast the 15 minutes the browser and the
+    /// image client wait.
+    #[test]
+    fn long_work_outlasts_the_browser_wait() {
+        let browser = Duration::from_secs(15 * 60);
+        assert!(work_timeout("/api/merope/rig/import/preview") > browser);
+        assert!(work_timeout("/api/merope/rig") > browser);
+        assert!(work_timeout("/api/agent/persona/draft") > browser);
+        assert_eq!(work_timeout("/api/merope/rigs"), WORK_TIMEOUT);
+        assert_eq!(work_timeout("/api/agent/personas"), WORK_TIMEOUT);
+        assert_eq!(work_timeout("/api/agent/process"), WORK_TIMEOUT);
+    }
+
     #[tokio::test]
     async fn stalled_work_and_sse_leave_cancel_admission_available() {
         let budget = Budgets {
             requests: Arc::new(tokio::sync::Semaphore::new(1)),
             streams: Arc::new(tokio::sync::Semaphore::new(1)),
             controls: Arc::new(tokio::sync::Semaphore::new(1)),
+            links: Arc::new(tokio::sync::Semaphore::new(1)),
         };
         let app = Router::new()
             .route(

@@ -8,7 +8,7 @@ import type { WorkbenchNoteStatusFilter, WorkbenchNoteStatusKey } from '../logic
 import { LuClipboardList, LuNotebookPen, LuTag, LuUser } from '@lib/icons'
 import { useEffect, useMemo, useState } from 'react'
 import { useI18n } from '../../../contexts/I18nContext'
-import { InputItem, ManagedList } from '../../settings'
+import { ManagedList } from '../../settings'
 import { BatchCategoryPick } from '../BatchCategoryPick'
 import { getImageUrl } from '../constants'
 import {
@@ -19,14 +19,14 @@ import {
   workbenchNoteCover,
   workbenchNoteListExcerpt,
   workbenchNoteOpen,
+  workbenchNoteStatusFilter,
   workbenchNoteStatusKey,
   workbenchNoteWhen,
 } from '../logic/workbench'
 import { noteScheduleLabel } from '../notes/noteBoard'
-import { PhantasiWorkbenchIcon } from '../ui/PhantasiWorkbenchIcon'
 import { listSelectChrome, useListSelection } from '../useListSelection'
-import { PageAction, WorkbenchPage } from './PhantasiWorkbenchChrome'
-import { Thumb } from './PhantasiWorkbenchHome'
+import { PageAction, WorkbenchPage, WorkbenchSearch } from './PhantasiWorkbenchChrome'
+import { WorkbenchThumb } from './WorkbenchThumb'
 
 function noteTone(
   key: WorkbenchNoteStatusKey,
@@ -45,8 +45,6 @@ export function WorkbenchNotesPane({
   notesLoading,
   busy,
   noteCategories,
-  guide,
-  guidePath,
   onWrite,
   onOpenNote,
   onDeleteNotes,
@@ -60,8 +58,6 @@ export function WorkbenchNotesPane({
   notesLoading: boolean
   busy: boolean
   noteCategories: readonly string[]
-  guide?: ReactNode
-  guidePath?: string
   onWrite: () => void
   onOpenNote: (open: ReturnType<typeof workbenchNoteOpen>) => void
   onDeleteNotes: (docs: PhantasiNoteDoc[]) => void | Promise<boolean>
@@ -75,6 +71,12 @@ export function WorkbenchNotesPane({
   const [noteStatus, setNoteStatus] = useState<WorkbenchNoteStatusFilter>('all')
   const [noteTopic, setNoteTopic] = useState('all')
   const [noteAuthor, setNoteAuthor] = useState('all')
+  const noteStatuses = useMemo(() => {
+    const present = new Set(docs.map(workbenchNoteStatusFilter))
+    return (['draft', 'scheduled', 'published'] as const).filter(
+      (key) => present.has(key) || key === noteStatus,
+    )
+  }, [docs, noteStatus])
   const noteTopics = useMemo(() => collectWorkbenchNoteTopics(docs), [docs])
   const noteTopicOptions = useMemo(
     () => [
@@ -172,7 +174,7 @@ export function WorkbenchNotesPane({
             ? 'phantasi-workbench__note'
             : 'phantasi-workbench__note phantasi-workbench__hover-actions',
           leading: (
-            <Thumb
+            <WorkbenchThumb
               cover
               src={getImageUrl(workbenchNoteCover(doc)) || undefined}
             />
@@ -237,22 +239,12 @@ export function WorkbenchNotesPane({
   return (
     <WorkbenchPage
       title={phantasi.workbenchNotes}
-      icon={<PhantasiWorkbenchIcon kind="notes" />}
       back={back}
-      guide={guide}
-      guidePath={guidePath}
       search={
-        <InputItem
-          itemKey="workbench-note-search"
-          label={phantasi.workbenchSearchNotes}
+        <WorkbenchSearch
           value={noteQuery}
           onChange={setNoteQuery}
           placeholder={phantasi.workbenchSearchNotes}
-          inputType="search"
-          size="sm"
-          layout="vertical"
-          autoComplete="off"
-          className="phantasi-workbench__title-search"
         />
       }
       action={
@@ -261,6 +253,7 @@ export function WorkbenchNotesPane({
             label={phantasi.noteWrite}
             description={phantasi.workbenchWriteHint}
             icon={<LuNotebookPen />}
+            primary
             disabled={busy}
             onPick={onWrite}
           />
@@ -296,27 +289,42 @@ export function WorkbenchNotesPane({
           ) : null
         }
         filterGroups={[
-          {
-            label: phantasi.workbenchNoteStatus,
-            icon: <LuClipboardList />,
-            ariaLabel: phantasi.workbenchNoteStatus,
-            options: [
-              { key: 'all', label: phantasi.workbenchMediaAll },
-              { key: 'draft', label: phantasi.noteStatusDraft },
-              { key: 'scheduled', label: phantasi.noteStatusScheduled },
-              { key: 'published', label: phantasi.noteStatusPublished },
-            ],
-            value: noteStatus,
-            onChange: (key) => setNoteStatus(key as WorkbenchNoteStatusFilter),
-          },
-          {
-            label: phantasi.noteTopic,
-            icon: <LuTag />,
-            ariaLabel: phantasi.noteTopic,
-            options: noteTopicOptions,
-            value: resolvedNoteTopic,
-            onChange: setNoteTopic,
-          },
+          ...(noteStatuses.length > 0
+            ? [
+                {
+                  label: phantasi.workbenchNoteStatus,
+                  icon: <LuClipboardList />,
+                  ariaLabel: phantasi.workbenchNoteStatus,
+                  options: [
+                    { key: 'all', label: phantasi.workbenchMediaAll },
+                    ...noteStatuses.map((key) => ({
+                      key,
+                      label:
+                        key === 'scheduled'
+                          ? phantasi.noteStatusScheduled
+                          : key === 'published'
+                            ? phantasi.noteStatusPublished
+                            : phantasi.noteStatusDraft,
+                    })),
+                  ],
+                  value: noteStatus,
+                  onChange: (key: string) =>
+                    setNoteStatus(key as WorkbenchNoteStatusFilter),
+                },
+              ]
+            : []),
+          ...(noteTopics.length > 0
+            ? [
+                {
+                  label: phantasi.noteTopic,
+                  icon: <LuTag />,
+                  ariaLabel: phantasi.noteTopic,
+                  options: noteTopicOptions,
+                  value: resolvedNoteTopic,
+                  onChange: setNoteTopic,
+                },
+              ]
+            : []),
           ...(noteAuthors.length > 0
             ? [
                 {

@@ -9,9 +9,10 @@ use sea_orm::{
 use serde_json::Value;
 
 pub use myriad_tapp_contract::storage::{
-    HostNamespace, is_host_storage_key, is_reserved_storage_route_key,
-    validate_sandbox_storage_key, validate_storage_key,
+    HostNamespace, validate_sandbox_storage_key, validate_storage_key,
 };
+#[cfg(test)]
+pub use myriad_tapp_contract::storage::{is_host_storage_key, is_reserved_storage_route_key};
 
 /// Per-install soft quota for sandbox + host-managed keys combined.
 pub const TAPP_STORAGE_QUOTA_BYTES: i64 = 8 * 1024 * 1024;
@@ -388,6 +389,20 @@ pub async fn write_storage_value(
     key: &str,
     value: Value,
 ) -> Result<(), TappStorageError> {
+    write_storage_value_as(db, user_id, Some(user_id), tapp_id, key, value).await
+}
+
+/// [`write_storage_value`] into `user_id`'s namespace on behalf of `writer`,
+/// whose media the value may cite. Installation-shared and private areas live
+/// under the owner, but any member may write them with images they generated.
+pub async fn write_storage_value_as(
+    db: &DatabaseConnection,
+    user_id: i32,
+    writer: Option<i32>,
+    tapp_id: &str,
+    key: &str,
+    value: Value,
+) -> Result<(), TappStorageError> {
     use sea_orm::TransactionTrait;
     // One transaction: the upsert's row lock orders concurrent writes of a
     // key, so the recorded references always match the stored value.
@@ -397,10 +412,10 @@ pub async fn write_storage_value(
             DatabaseBackend::Postgres,
             r#"
 INSERT INTO tapp_storage (tapp_id, user_id, key, value, created_at, updated_at)
-VALUES ($1, $2, $3, $4, NOW(), NOW())
+VALUES ($1, $2, $3, $4, $5::timestamptz, $5::timestamptz)
 ON CONFLICT (user_id, tapp_id, key) DO UPDATE SET
     value = EXCLUDED.value,
-    updated_at = NOW()
+    updated_at = $5::timestamptz
 RETURNING id
 "#,
             vec![
@@ -408,6 +423,7 @@ RETURNING id
                 user_id.into(),
                 key.into(),
                 value.clone().into(),
+                crate::clock::now().into(),
             ],
         ))
         .await
@@ -419,28 +435,54 @@ RETURNING id
             }
         })?;
     if let Some(id) = row.and_then(|row| row.try_get::<i32>("", "id").ok()) {
-        bind_storage_media(&txn, id, user_id, &value).await;
+        bind_storage_media(&txn, id, writer, &value).await;
     }
     txn.commit().await.map_err(|_| TappStorageError::Database)
 }
 
+/// [`bind_storage_media`] for writers that insert or update rows themselves
+/// (reports, components, Agent-created resources). Binds the value as stored
+/// under the row lock, so a racing write never leaves stale references.
+pub async fn record_storage_media(db: &DatabaseConnection, row_id: i32, writer: Option<i32>) {
+    use sea_orm::TransactionTrait;
+    let result = async {
+        let txn = db.begin().await?;
+        let row = txn
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT value FROM tapp_storage WHERE id = $1 FOR UPDATE",
+                [row_id.into()],
+            ))
+            .await?;
+        if let Some(row) = row {
+            let value: Value = row.try_get("", "value")?;
+            bind_storage_media(&txn, row_id, writer, &value).await;
+        }
+        txn.commit().await
+    }
+    .await;
+    if let Err(error) = result {
+        tracing::warn!(%error, row_id, "tapp storage media references not recorded");
+    }
+}
+
 /// Apps keep generated results (and any media URL) in storage long after the
 /// task that produced them expired. Protect what the stored value shows, as
-/// the namespace's user: an app cannot pin someone else's media and guest
-/// namespaces bind nothing. Never fails the write. Deleted rows are pruned by
-/// media maintenance, so the many delete paths need no hook.
+/// its writer: an app cannot pin someone else's media and guests bind
+/// nothing. Never fails the write. Deleted rows are pruned by media
+/// maintenance, so the many delete paths need no hook.
 async fn bind_storage_media(
     txn: &sea_orm::DatabaseTransaction,
     row_id: i32,
-    user_id: i32,
+    writer: Option<i32>,
     value: &Value,
 ) {
     use crate::services::media::{Authority, Citations, Consumer, MediaActor, Unresolved, bind};
     use sea_orm::TransactionTrait;
-    let origins = crate::services::media::upgrade::configured_origins().await;
+    let origins = crate::services::media::configured_origins().await;
     let citations = Citations::strings(&origins, value, |i| format!("value:{i}"));
     let consumer = Consumer::tapp_storage(row_id);
-    let actor = MediaActor::user(user_id).ok();
+    let actor = writer.and_then(|id| MediaActor::user(id).ok());
     let authority = actor
         .as_ref()
         .map_or(Authority::Anonymous, Authority::Actor);
@@ -537,10 +579,10 @@ mod tests {
     fn write_storage_value_lets_the_trigger_own_quota() {
         let src = include_str!("tapp_storage.rs");
         let write = src
-            .split("pub async fn write_storage_value")
+            .split("pub async fn write_storage_value_as")
             .nth(1)
             .and_then(|rest| rest.split("#[cfg(test)]").next())
-            .expect("write_storage_value");
+            .expect("write_storage_value_as");
         assert!(
             !write.contains("pg_advisory_xact_lock"),
             "app-layer lock duplicates the quota trigger"
@@ -572,16 +614,22 @@ mod tests {
 
     #[tokio::test]
     async fn postgres_sandbox_queries_exclude_and_preserve_host_rows() {
-        let Ok(url) = std::env::var("MYRIAD_TAPP_STORAGE_GUARD_DB") else {
+        let Some(url) = crate::db::test_url(&["MYRIAD_TAPP_STORAGE_GUARD_DB"]) else {
             eprintln!("skipping: set MYRIAD_TAPP_STORAGE_GUARD_DB for the PostgreSQL guard test");
             return;
         };
-        use sea_orm::{ConnectionTrait, Database, DatabaseBackend, Statement};
+        use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 
-        let db = Database::connect(&url)
-            .await
-            .expect("connect guard database");
+        // A migrated schema of its own in the test database: nothing is
+        // written to `public` there.
+        let schema = crate::db::IsolatedSchema::migrated(&url, "tapp_storage_guard").await;
+        let db = schema.db.clone();
         let user_id = 2_147_483_600_i32;
+        db.execute_unprepared(&format!(
+            "INSERT INTO users (id, username) VALUES ({user_id}, 'guard')"
+        ))
+        .await
+        .expect("guard user");
         let tapp_id = "codex.storage.guard";
         let delete_rows = || {
             Statement::from_sql_and_values(
@@ -658,6 +706,7 @@ VALUES
         db.execute_raw(delete_rows())
             .await
             .expect("remove guard rows");
+        schema.drop().await;
     }
 
     #[test]
@@ -743,7 +792,7 @@ mod media_reference_tests {
 
     #[tokio::test]
     async fn stored_app_values_protect_media_until_the_row_is_gone() {
-        let Ok(url) = std::env::var("MYRIAD_MEDIA_TEST_DATABASE_URL") else {
+        let Some(url) = crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"]) else {
             return;
         };
         let isolated = crate::db::IsolatedSchema::migrated(&url, "tapp_storage_media").await;
@@ -790,5 +839,6 @@ mod media_reference_tests {
         prune_references(&db, 100).await.unwrap();
         assert_eq!(active_count(&db, image.id).await.unwrap(), 0);
         let _ = tokio::fs::remove_dir_all(service.store().root()).await;
+        isolated.drop().await;
     }
 }

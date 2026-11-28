@@ -1,7 +1,7 @@
 /** 展示元数据。级别在 permissionConfig PERMISSION_LEVELS。 */
 
+import type { TappPermission } from '@myriad/tapp-runtime'
 import type { ComponentType } from 'react'
-import type { TappPermission } from '../types'
 import {
   FaBell,
   FaBrain,
@@ -22,6 +22,7 @@ import {
   FaHdd,
   FaHeart,
   FaImage,
+  FaImages,
   FaList,
   FaLock,
   FaMagic,
@@ -75,6 +76,7 @@ const PERMISSION_ICONS: Record<TappPermission, PermissionIcon> = {
   'media:control': FaPlay,
   'media:read': FaMusic,
   'media:audio': FaVolumeUp,
+  'media:remote': FaImages,
   'component:theme': FaPaintBrush,
   'component:agent': FaRobot,
   'shortcut:register': LuKeyboard,

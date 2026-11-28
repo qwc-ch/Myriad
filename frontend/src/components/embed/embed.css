@@ -1,0 +1,1245 @@
+html.embed-frame,
+html.embed-frame body,
+html.embed-frame #app-root {
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  background: transparent !important;
+}
+
+/* 明暗由 embedFrame.tsx 按外面那页定成 dark/light 类，color-scheme 在 styles/page-loader.css 里
+   （第一帧就要）；这里的颜色都用 light-dark() 跟着走。 */
+
+html.embed-frame .embed-root {
+  position: fixed;
+  inset: 0;
+  height: auto;
+  overflow: auto;
+}
+
+/* 按内容定高的窗口（评论）：量自己的高度去调 iframe，不能铺满再滚动。 */
+html.embed-frame .embed-root--fit {
+  position: static;
+  overflow: visible;
+}
+
+.embed-root {
+  box-sizing: border-box;
+  overflow: auto;
+  padding: 12px 14px 24px;
+  color: light-dark(#1c1917, #f5f5f4);
+  background: transparent;
+  font: 14px/1.45 ui-sans-serif, system-ui, sans-serif;
+}
+
+.embed-root h1 {
+  margin: 0 0 0.75rem;
+  font-size: 1rem;
+}
+
+.embed-root button,
+.embed-root input,
+.embed-root textarea {
+  font: inherit;
+  color: inherit;
+}
+
+.embed-root input,
+.embed-root textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 0.4rem 0.55rem;
+  border-radius: 0.5rem;
+  border: 1px solid color-mix(in srgb, currentcolor 22%, transparent);
+  background: color-mix(in srgb, canvas 88%, transparent);
+}
+
+.embed-root:not(.cm) button {
+  padding: 0.3rem 0.65rem;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, currentcolor 25%, transparent);
+  background: transparent;
+  text-decoration: none;
+  color: inherit;
+}
+
+.embed-error {
+  color: light-dark(#b91c1c, #fca5a5);
+}
+
+/* 博客正文里的小组件：框由博客页按 data-size 定大小，小组件铺满它。 */
+html.embed-frame .embed-root.embed-widget {
+  padding: 0;
+  overflow: hidden;
+}
+
+/* 小组件里能竖着滚的列表（主站网格里设了 overscroll-contain，免得带着整页走）：在文章里滚到头，
+   滚动接着交给文章页，不在一个小框上卡住。 */
+html.embed-frame .embed-widget * {
+  overscroll-behavior-y: auto;
+}
+
+.embed-widget__missing {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  height: 100%;
+  margin: 0;
+  padding: 0.75rem;
+  border: 1px dashed color-mix(in srgb, currentcolor 25%, transparent);
+  border-radius: 0.85rem;
+  font-size: 0.85rem;
+  text-align: center;
+  opacity: 0.7;
+}
+
+/* ---- 评论区 ----
+   底是透明的，坐在文章页上；字色、线条、强调色从文章页取（EmbedComments.tsx 的 useHostPalette 写 --p-*），
+   取不到时用 light-dark 后备。不画卡片：每条评论是头像 + 一段字，条与条之间一根细线。 */
+
+.cm {
+  --cm-fg: var(--p-fg, light-dark(#1c1917, #f5f5f4));
+  --cm-soft: var(--p-soft, light-dark(#78716c, #a8a29e));
+  --cm-line: var(--p-line, light-dark(rgb(28 25 23 / 10%), rgb(245 245 244 / 12%)));
+  --cm-hover: var(--p-hover, light-dark(rgb(28 25 23 / 5%), rgb(245 245 244 / 7%)));
+  --cm-accent: var(--p-accent, light-dark(#8a6508, #fbbf24));
+  --cm-on-accent: var(--p-on-accent, light-dark(#fff, #000));
+  --cm-danger: light-dark(#b91c1c, #fca5a5);
+  --cm-ease: cubic-bezier(0.16, 1, 0.3, 1);
+
+  padding: 4px 2px 24px;
+  color: var(--cm-fg);
+  font-size: 15px;
+  line-height: 1.6;
+  font-family: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
+}
+
+.cm svg {
+  flex: none;
+  width: 1em;
+  height: 1em;
+}
+
+.cm button {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  cursor: pointer;
+}
+
+.cm button:disabled {
+  cursor: default;
+}
+
+.cm :focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--cm-accent) 70%, transparent);
+  outline-offset: 2px;
+}
+
+/* 标题和条数 */
+.cm-head {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+  margin-bottom: 1rem;
+}
+
+.cm .cm-head h1 {
+  margin: 0;
+  font-size: 1.125rem;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.cm-head__count {
+  color: var(--cm-soft);
+  font-size: 0.875rem;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 写评论：输入框和底栏始终展开 */
+.cm-composer {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.75rem;
+  margin-bottom: 1.25rem;
+}
+
+/* 输入框是一整块：字和底栏在同一个面上，聚焦只有外框变色，里面不再套框。 */
+.cm-composer__box {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid var(--cm-line);
+  border-radius: 0.875rem;
+  background: color-mix(in srgb, var(--cm-fg) 2.5%, transparent);
+  transition: border-color 160ms ease, box-shadow 160ms ease, background 160ms ease;
+}
+
+.cm-composer__box:hover {
+  border-color: color-mix(in srgb, var(--cm-fg) 22%, transparent);
+}
+
+.cm-composer__box:focus-within {
+  border-color: color-mix(in srgb, var(--cm-accent) 60%, transparent);
+  background: transparent;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--cm-accent) 12%, transparent);
+}
+
+/* 全局样式（overrides.css）给所有 textarea 上底色、聚焦描边和光晕，这里全部收回。 */
+.cm .cm-composer textarea,
+.cm .cm-composer textarea:focus {
+  display: block;
+  width: 100%;
+  min-height: 4.75rem;
+  max-height: 16rem;
+  margin: 0;
+  padding: 0.7rem 0.95rem 0.25rem;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--cm-fg);
+  font-size: 0.9375rem;
+  line-height: 1.6;
+  resize: none;
+  outline: none;
+  transition: none;
+}
+
+.cm .cm-composer textarea::placeholder {
+  color: var(--cm-soft);
+}
+
+.cm-composer__foot {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.2rem 0.45rem 0.45rem 0.95rem;
+}
+
+/* Markdown 标记：一个淡淡的小徽记，悬停才说明。 */
+.cm .cm-composer__md {
+  display: inline-flex;
+  margin-inline-end: auto;
+  color: var(--cm-soft);
+  opacity: 0.55;
+  cursor: help;
+  transition: opacity 160ms ease;
+}
+
+.cm .cm-composer__md svg {
+  width: 1.1rem;
+  height: 1.1rem;
+}
+
+.cm-composer__box:focus-within .cm-composer__md,
+.cm .cm-composer__md:hover {
+  opacity: 0.85;
+}
+
+/* 图标按钮：圆的，只有图标 */
+.cm .cm-icon-btn {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 2rem;
+  height: 2rem;
+  border-radius: 999px;
+  color: var(--cm-soft);
+  transition: background 160ms ease, color 160ms ease, transform 160ms var(--cm-ease);
+}
+
+.cm .cm-icon-btn svg {
+  width: 1rem;
+  height: 1rem;
+}
+
+.cm .cm-icon-btn:hover:not(:disabled) {
+  background: var(--cm-hover);
+  color: var(--cm-fg);
+}
+
+.cm .cm-icon-btn:active:not(:disabled) {
+  transform: scale(0.92);
+}
+
+/* 发表：纸飞机 + 字 + 快捷键。没字时是中性的浅底，写了字整颗填上强调色。 */
+.cm .cm-send {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 0.45rem;
+  height: 2.25rem;
+  padding: 0 0.45rem 0 0.8rem;
+  border-radius: 0.6rem;
+  background: color-mix(in srgb, var(--cm-fg) 6%, transparent);
+  color: color-mix(in srgb, var(--cm-soft) 75%, transparent);
+  font-size: 0.8125rem;
+  font-weight: 650;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  transition: background 180ms ease, color 180ms ease, box-shadow 180ms ease, transform 160ms var(--cm-ease);
+}
+
+.cm .cm-send > svg {
+  width: 1.05rem;
+  height: 1.05rem;
+  transition: transform 220ms var(--cm-ease);
+}
+
+.cm .cm-send:not(:disabled) {
+  background: var(--cm-accent);
+  box-shadow: 0 2px 10px -3px color-mix(in srgb, var(--cm-accent) 60%, transparent);
+  color: var(--cm-on-accent);
+}
+
+.cm .cm-send:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--cm-accent) 88%, var(--cm-fg));
+}
+
+.cm .cm-send:hover:not(:disabled) > svg {
+  transform: translate(1px, -1px) rotate(-8deg);
+}
+
+.cm .cm-send:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+/* 快捷键：按钮里的两颗小键帽，颜色跟着按钮的字走。 */
+.cm-send__keys {
+  display: inline-flex;
+  gap: 0.15rem;
+  margin-inline-start: 0.1rem;
+}
+
+.cm .cm-send kbd {
+  display: inline-grid;
+  place-items: center;
+  min-width: 1.3rem;
+  height: 1.3rem;
+  padding: 0 0.3rem;
+  border-radius: 0.35rem;
+  background: color-mix(in srgb, currentcolor 14%, transparent);
+  font: 600 0.6875rem/1 ui-sans-serif, system-ui, sans-serif;
+  letter-spacing: 0;
+}
+
+@media (hover: none) {
+  .cm-send__keys { display: none; }
+
+  .cm .cm-send { padding-inline-end: 0.9rem; }
+}
+
+.cm .cm-icon-btn--danger {
+  background: color-mix(in srgb, var(--cm-danger) 14%, transparent);
+  color: var(--cm-danger);
+}
+
+.cm .cm-icon-btn--danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--cm-danger) 24%, transparent);
+  color: var(--cm-danger);
+}
+
+.cm .cm-spin {
+  animation: cm-spin 0.8s linear infinite;
+}
+
+@keyframes cm-spin {
+  to { transform: rotate(360deg); }
+}
+
+/* 没登录：一整行可点 */
+.cm .cm-login {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  margin-bottom: 1.25rem;
+  padding: 0.75rem 0.75rem 0.75rem 1rem;
+  border: 1px dashed var(--cm-line);
+  border-radius: 1rem;
+  color: var(--cm-soft);
+  font-size: 0.875rem;
+  text-decoration: none;
+  transition: border-color 180ms ease, background 180ms ease;
+}
+
+.cm .cm-login:hover {
+  border-color: color-mix(in srgb, var(--cm-accent) 50%, var(--cm-line));
+  background: var(--cm-hover);
+}
+
+.cm .cm-login > span:first-of-type {
+  flex: 1;
+}
+
+.cm .cm-login__go {
+  margin-inline-end: 0.4rem;
+  color: var(--cm-accent);
+  transition: transform 200ms var(--cm-ease);
+}
+
+.cm .cm-login:hover .cm-login__go {
+  transform: translateX(3px);
+}
+
+.cm-note,
+.cm-error {
+  margin: 0 0 1rem;
+  font-size: 0.875rem;
+}
+
+.cm-note {
+  color: var(--cm-soft);
+}
+
+.cm-error {
+  padding: 0.5rem 0.75rem;
+  border-radius: 0.6rem;
+  background: color-mix(in srgb, var(--cm-danger) 10%, transparent);
+  color: var(--cm-danger);
+}
+
+.cm-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.4rem;
+  margin: 0;
+  padding: 1.75rem 0 0.5rem;
+  color: var(--cm-soft);
+  font-size: 0.875rem;
+}
+
+.cm-empty svg {
+  width: 1.5rem;
+  height: 1.5rem;
+  opacity: 0.6;
+}
+
+/* 列表 */
+.cm-list,
+.cm-replies {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.cm-item {
+  padding: 1rem 0;
+  border-top: 1px solid var(--cm-line);
+  animation: cm-rise 320ms var(--cm-ease) backwards;
+}
+
+.cm-item:nth-child(2) { animation-delay: 30ms; }
+.cm-item:nth-child(3) { animation-delay: 60ms; }
+.cm-item:nth-child(n + 4) { animation-delay: 90ms; }
+
+.cm-entry {
+  display: flex;
+  gap: 0.75rem;
+}
+
+.cm-entry.is-fresh {
+  animation: cm-fresh 1.6s var(--cm-ease);
+  border-radius: 0.75rem;
+}
+
+.cm-entry__main {
+  flex: 1;
+  min-width: 0;
+}
+
+.cm-entry__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.15rem 0.5rem;
+  line-height: 1.3;
+}
+
+.cm-entry__name {
+  font-size: 0.875rem;
+  font-weight: 650;
+}
+
+.cm-entry__you {
+  padding: 0 0.4rem;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--cm-accent) 16%, transparent);
+  color: var(--cm-accent);
+  font-size: 0.6875rem;
+  font-weight: 700;
+  line-height: 1.5;
+}
+
+.cm-entry__time {
+  color: var(--cm-soft);
+  font-size: 0.75rem;
+}
+
+.cm .cm-entry__body {
+  margin: 0.2rem 0 0;
+  font-size: 0.9375rem;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+
+/* 评论里的 Markdown：间距收紧，一切按评论的字号来，不沿用文章正文那套大排版。 */
+.cm .cm-entry__body > * {
+  margin: 0.35em 0 0;
+}
+
+.cm .cm-entry__body > :first-child {
+  margin-top: 0;
+}
+
+.cm .cm-entry__body p {
+  white-space: pre-wrap;
+}
+
+.cm .cm-entry__body strong {
+  font-weight: 600;
+}
+
+.cm .cm-md-link {
+  color: var(--cm-accent);
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--cm-accent) 35%, transparent);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.2em;
+  transition: text-decoration-color 160ms ease;
+}
+
+.cm .cm-md-link:hover {
+  text-decoration-color: currentcolor;
+}
+
+.cm .cm-md-code,
+.cm .cm-md-pre {
+  font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+  background: var(--cm-hover);
+}
+
+.cm .cm-md-code {
+  padding: 0.1em 0.35em;
+  border-radius: 0.3rem;
+  font-size: 0.86em;
+}
+
+.cm .cm-md-pre {
+  max-height: 20rem;
+  margin-top: 0.5em;
+  padding: 0.65rem 0.85rem;
+  overflow: auto;
+  border: 1px solid var(--cm-line);
+  border-radius: 0.6rem;
+  font-size: 0.8125rem;
+  line-height: 1.6;
+  white-space: pre;
+}
+
+.cm .cm-md-pre code {
+  font: inherit;
+  background: none;
+}
+
+.cm .cm-md-quote {
+  padding: 0.05em 0 0.05em 0.8rem;
+  border-inline-start: 2px solid var(--cm-line);
+  color: var(--cm-soft);
+}
+
+.cm .cm-md-quote p {
+  margin: 0;
+}
+
+.cm .cm-md-list {
+  padding-inline-start: 1.3em;
+}
+
+.cm ul.cm-md-list { list-style: disc; }
+.cm ol.cm-md-list { list-style: decimal; }
+
+.cm .cm-md-list li + li {
+  margin-top: 0.15em;
+}
+
+.cm .cm-md-list li::marker {
+  color: var(--cm-soft);
+}
+
+/* 访客看没有回复的评论：动作行是空的，不留高度。 */
+.cm-entry__actions:empty {
+  display: none;
+}
+
+.cm-entry__actions,
+.cm-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem 1rem;
+  min-height: 1.75rem;
+  margin-top: 0.3rem;
+}
+
+/* 删除只在悬停这条时露出，触屏上一直在 */
+.cm .cm-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  min-height: 1.75rem;
+  color: var(--cm-soft);
+  font-size: 0.8125rem;
+  font-weight: 600;
+  transition: color 150ms ease;
+}
+
+.cm .cm-link:hover,
+.cm .cm-link.is-on {
+  color: var(--cm-fg);
+}
+
+.cm .cm-link svg {
+  width: 1rem;
+  height: 1rem;
+}
+
+.cm-link__count {
+  font-variant-numeric: tabular-nums;
+}
+
+.cm-link__chev {
+  width: 0.8em !important;
+  height: 0.8em !important;
+  opacity: 0.7;
+  transition: transform 200ms var(--cm-ease);
+}
+
+.cm-link[aria-expanded='true'] .cm-link__chev {
+  transform: rotate(180deg);
+}
+
+.cm .cm-link--danger {
+  align-self: center;
+  margin-inline-start: auto;
+  opacity: 0;
+  transition: opacity 150ms ease, color 150ms ease;
+}
+
+.cm .cm-link--danger:hover {
+  color: var(--cm-danger);
+}
+
+.cm-entry:hover .cm-link--danger,
+.cm .cm-link--danger:focus-visible {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .cm .cm-link--danger { opacity: 1; }
+}
+
+.cm-confirm {
+  gap: 0.4rem;
+  color: var(--cm-danger);
+  font-size: 0.8125rem;
+  font-weight: 600;
+  animation: cm-rise 200ms var(--cm-ease);
+}
+
+.cm-confirm > span {
+  margin-inline-end: auto;
+}
+
+.cm-confirm .cm-icon-btn {
+  width: 1.75rem;
+  height: 1.75rem;
+}
+
+/* 回复：缩进，左边一根线把它们和楼主连起来 */
+.cm-replies {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+  margin: 0.75rem 0 0 1rem;
+  padding-left: 1.5rem;
+  border-left: 2px solid var(--cm-line);
+  animation: cm-rise 240ms var(--cm-ease);
+}
+
+.cm-reply-box {
+  margin: 0.75rem 0 0 2.75rem;
+}
+
+.cm-reply-box .cm-composer {
+  margin: 0;
+}
+
+/* 头像 */
+.cm-avatar {
+  --cm-face: hsl(var(--cm-hue, 30) 55% 50%);
+
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 2.25rem;
+  height: 2.25rem;
+  border-radius: 50%;
+
+  /* 跟着文章页的深浅：色相每人一个，深浅从字色和底色里调出来。 */
+  background: color-mix(in oklab, var(--cm-face) 22%, transparent);
+  color: color-mix(in oklab, var(--cm-face) 55%, var(--cm-fg));
+  font-size: 0.875rem;
+  font-weight: 700;
+  object-fit: cover;
+}
+
+img.cm-avatar {
+  background: var(--cm-hover);
+  box-shadow: 0 0 0 1px var(--cm-line);
+}
+
+.cm-avatar.is-small {
+  width: 1.75rem;
+  height: 1.75rem;
+  font-size: 0.75rem;
+}
+
+/* 加载：三行占位，形状和真的一样 */
+.cm-skeleton__row {
+  display: flex;
+  gap: 0.75rem;
+  padding: 1rem 0;
+  border-top: 1px solid var(--cm-line);
+}
+
+.cm-skeleton__dot,
+.cm-skeleton__lines > span {
+  background: linear-gradient(90deg, var(--cm-hover), color-mix(in srgb, var(--cm-fg) 10%, transparent), var(--cm-hover));
+  background-size: 200% 100%;
+  animation: cm-shimmer 1.4s linear infinite;
+}
+
+.cm-skeleton__dot {
+  flex: none;
+  width: 2.25rem;
+  height: 2.25rem;
+  border-radius: 50%;
+}
+
+.cm-skeleton__lines {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding-top: 0.2rem;
+}
+
+.cm-skeleton__lines > span {
+  height: 0.7rem;
+  border-radius: 999px;
+}
+
+.cm-skeleton__lines > span:first-child { width: 28%; }
+.cm-skeleton__lines > span:last-child { width: 72%; }
+
+@keyframes cm-rise {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+
+@keyframes cm-fresh {
+  from { background: color-mix(in srgb, var(--cm-accent) 16%, transparent); }
+  to { background: transparent; }
+}
+
+@keyframes cm-shimmer {
+  to { background-position: -200% 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cm *,
+  .cm-item {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
+@media (width <= 480px) {
+  .cm-replies {
+    margin-left: 0.5rem;
+    padding-left: 0.9rem;
+  }
+
+  .cm-reply-box { margin-left: 0; }
+}
+
+/* ---- 友链申请 ----
+   和评论区一套底子（.cm 的 --cm-* 配色、按钮手感），坐在友链页上。表单旁边一张预览卡，
+   按填的内容实时画出在友链页上大致的样子；联系方式和留言收在下面，要写再展开。 */
+
+.fa {
+  container-type: inline-size;
+}
+
+/* 表单 */
+.fa-lede {
+  margin: -0.5rem 0 1.25rem;
+  color: var(--cm-soft);
+  font-size: 0.875rem;
+}
+
+.fa-layout {
+  display: grid;
+  gap: 1.25rem;
+}
+
+@container (width >= 600px) {
+  .fa-layout {
+    grid-template-columns: minmax(0, 1fr) 15rem;
+    align-items: start;
+    gap: 1.75rem;
+  }
+}
+
+.fa-group {
+  display: flex;
+  flex-direction: column;
+  gap: 0.95rem;
+  min-width: 0;
+}
+
+.fa-group__title,
+.fa-preview > figcaption {
+  margin-bottom: -0.2rem;
+  padding: 0;
+  color: var(--cm-soft);
+  font-size: 0.6875rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.fa-row {
+  display: grid;
+  gap: 0.95rem;
+}
+
+@container (width >= 480px) {
+  .fa-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.fa-field {
+  min-width: 0;
+}
+
+.fa-field__top {
+  display: flex;
+  align-items: baseline;
+  gap: 0.4rem;
+  margin-bottom: 0.35rem;
+}
+
+.fa-field__top label {
+  font-size: 0.8125rem;
+  font-weight: 600;
+}
+
+.fa-field__optional {
+  padding: 0 0.4rem;
+  border-radius: 999px;
+  background: var(--cm-hover);
+  color: var(--cm-soft);
+  font-size: 0.6875rem;
+  font-weight: 600;
+  line-height: 1.55;
+}
+
+.fa-field__count {
+  margin-inline-start: auto;
+  color: var(--cm-soft);
+  font-size: 0.6875rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.fa-field__count.is-over {
+  color: var(--cm-danger);
+}
+
+.fa-control {
+  position: relative;
+}
+
+.fa-control__icon {
+  position: absolute;
+  top: 50%;
+  left: 0.8rem;
+  display: inline-flex;
+  color: var(--cm-soft);
+  pointer-events: none;
+  transform: translateY(-50%);
+  transition: color 160ms ease;
+}
+
+.fa-control__icon svg {
+  width: 0.95rem;
+  height: 0.95rem;
+}
+
+.fa-control:focus-within .fa-control__icon {
+  color: var(--cm-accent);
+}
+
+/* 全局样式（overrides.css）给所有输入框上底色、聚焦描边和光晕，这里按评论框的样子收回来。 */
+.cm.fa .fa-control input,
+.cm.fa .fa-control textarea {
+  display: block;
+  width: 100%;
+  margin: 0;
+  padding: 0.6rem 0.85rem;
+  border: 1px solid var(--cm-line);
+  border-radius: 0.75rem;
+  background: color-mix(in srgb, var(--cm-fg) 2.5%, transparent);
+  box-shadow: none;
+  color: var(--cm-fg);
+  font-size: 0.9375rem;
+  line-height: 1.5;
+  outline: none;
+  transition: border-color 160ms ease, box-shadow 160ms ease, background 160ms ease;
+}
+
+.cm.fa .fa-control.has-icon input {
+  padding-inline-start: 2.25rem;
+}
+
+.cm.fa .fa-control textarea {
+  min-height: 4.25rem;
+  max-height: 12rem;
+  resize: none;
+  field-sizing: content;
+}
+
+.cm.fa .fa-control input::placeholder,
+.cm.fa .fa-control textarea::placeholder {
+  color: color-mix(in srgb, var(--cm-soft) 70%, transparent);
+}
+
+.cm.fa .fa-control input:hover,
+.cm.fa .fa-control textarea:hover {
+  border-color: color-mix(in srgb, var(--cm-fg) 22%, transparent);
+}
+
+/* 输入框聚焦时外框和光晕已经够清楚，不再叠 .cm 的焦点描边。 */
+.cm.fa .fa-control :focus-visible {
+  outline: none;
+}
+
+.cm.fa .fa-control input:focus,
+.cm.fa .fa-control textarea:focus {
+  border-color: color-mix(in srgb, var(--cm-accent) 60%, transparent);
+  background: transparent;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--cm-accent) 12%, transparent);
+}
+
+.cm.fa .fa-field.is-invalid input,
+.cm.fa .fa-field.is-invalid textarea {
+  border-color: color-mix(in srgb, var(--cm-danger) 55%, transparent);
+}
+
+.cm.fa .fa-field.is-invalid input:focus,
+.cm.fa .fa-field.is-invalid textarea:focus {
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--cm-danger) 14%, transparent);
+}
+
+.fa-field__problem,
+.fa-field__hint {
+  margin: 0.35rem 0 0;
+  font-size: 0.75rem;
+  line-height: 1.45;
+}
+
+.fa-field__problem {
+  color: var(--cm-danger);
+  animation: cm-rise 180ms var(--cm-ease);
+}
+
+.fa-field__hint {
+  color: var(--cm-soft);
+}
+
+/* 预览卡：虚线框，表示还不是真的 */
+.fa-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  min-width: 0;
+  margin: 0;
+}
+
+.fa-preview__card {
+  display: flex;
+  gap: 0.75rem;
+  padding: 0.9rem;
+  border: 1px dashed var(--cm-line);
+  border-radius: 0.9rem;
+}
+
+.fa-mark {
+  --fa-face: hsl(var(--fa-hue, 30) 55% 50%);
+
+  position: relative;
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 2.5rem;
+  height: 2.5rem;
+  overflow: hidden;
+  border-radius: 0.7rem;
+  background: color-mix(in oklab, var(--fa-face) 22%, transparent);
+  color: color-mix(in oklab, var(--fa-face) 55%, var(--cm-fg));
+  font-size: 1rem;
+  font-weight: 700;
+}
+
+.fa-mark svg {
+  width: 1.1rem;
+  height: 1.1rem;
+}
+
+/* 图标加载出来以前是透明的，底下的首字照常显示。 */
+.fa-mark img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  padding: 0.4rem;
+
+  /* 不透明的底（文章页取色里的实心面），透明的图标也不会透出底下的首字。 */
+  background: var(--p-solid, Canvas);
+  box-shadow: inset 0 0 0 1px var(--cm-line);
+  border-radius: inherit;
+  object-fit: contain;
+  opacity: 0;
+  transition: opacity 200ms ease;
+}
+
+.fa-mark img.is-loaded {
+  opacity: 1;
+}
+
+.fa-preview__text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 0.1rem;
+  min-width: 0;
+}
+
+.fa-preview__name {
+  overflow: hidden;
+  font-size: 0.9375rem;
+  font-weight: 650;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fa-preview__name.is-empty {
+  color: var(--cm-soft);
+  font-weight: 600;
+}
+
+.fa-preview__url {
+  overflow: hidden;
+  color: var(--cm-soft);
+  font-size: 0.75rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fa-preview__desc {
+  display: -webkit-box;
+  margin-top: 0.3rem;
+  overflow: hidden;
+  font-size: 0.8125rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+
+/* 联系方式和留言：收在一根细线下面，要写再展开 */
+.fa-more {
+  margin-top: 1.25rem;
+  border-top: 1px solid var(--cm-line);
+}
+
+.cm .fa-more__toggle {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  width: 100%;
+  padding: 0.85rem 0 0.15rem;
+  color: var(--cm-fg);
+  font-size: 0.875rem;
+  font-weight: 600;
+  text-align: start;
+}
+
+.cm .fa-more__chev {
+  width: 0.95rem;
+  height: 0.95rem;
+  margin-inline-start: auto;
+  color: var(--cm-soft);
+  transition: transform 200ms var(--cm-ease);
+}
+
+.fa-more.is-open .fa-more__chev {
+  transform: rotate(180deg);
+}
+
+.fa-more__body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.95rem;
+  padding-top: 0.85rem;
+  animation: cm-rise 220ms var(--cm-ease);
+}
+
+.fa .cm-error {
+  margin: 1rem 0 0;
+}
+
+/* 底栏 */
+.fa-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.5rem;
+  margin-top: 1.25rem;
+}
+
+.cm .fa-text-btn {
+  min-height: 2.25rem;
+  padding: 0 0.8rem;
+  border-radius: 0.6rem;
+  color: var(--cm-soft);
+  font-size: 0.875rem;
+  font-weight: 600;
+  transition: background 160ms ease, color 160ms ease;
+}
+
+.cm .fa-text-btn:hover {
+  background: var(--cm-hover);
+  color: var(--cm-fg);
+}
+
+/* 提交：没填完是中性的浅底，必填都对了整颗填上强调色。 */
+.cm .fa-submit {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  height: 2.4rem;
+  padding: 0 1.05rem 0 0.9rem;
+  border-radius: 0.7rem;
+  background: color-mix(in srgb, var(--cm-fg) 6%, transparent);
+  color: var(--cm-soft);
+  font-size: 0.875rem;
+  font-weight: 650;
+  white-space: nowrap;
+  transition: background 180ms ease, color 180ms ease, box-shadow 180ms ease, transform 160ms var(--cm-ease);
+}
+
+.cm .fa-submit svg {
+  width: 1.05rem;
+  height: 1.05rem;
+  transition: transform 220ms var(--cm-ease);
+}
+
+.cm .fa-submit.is-ready {
+  background: var(--cm-accent);
+  box-shadow: 0 2px 10px -3px color-mix(in srgb, var(--cm-accent) 60%, transparent);
+  color: var(--cm-on-accent);
+}
+
+.cm .fa-submit.is-ready:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--cm-accent) 88%, var(--cm-fg));
+}
+
+.cm .fa-submit.is-ready:hover:not(:disabled) > svg:not(.cm-spin) {
+  transform: translate(1px, -1px) rotate(-8deg);
+}
+
+.cm .fa-submit:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.cm .fa-submit:disabled {
+  opacity: 1;
+  cursor: progress;
+}
+
+/* 提交成功 */
+.fa-done {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 1.25rem 0 0.25rem;
+  text-align: center;
+}
+
+.fa-done__badge {
+  display: inline-grid;
+  place-items: center;
+  width: 2.75rem;
+  height: 2.75rem;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--cm-accent) 16%, transparent);
+  color: var(--cm-accent);
+  animation: fa-pop 420ms var(--cm-ease);
+}
+
+.fa-done__badge svg {
+  width: 1.3rem;
+  height: 1.3rem;
+  stroke-width: 2.5;
+}
+
+.cm .fa-done h1 {
+  margin: 0.85rem 0 0.25rem;
+  font-size: 1.125rem;
+  font-weight: 700;
+  outline: none;
+}
+
+.fa-done > p {
+  max-width: 28rem;
+  margin: 0;
+  color: var(--cm-soft);
+  font-size: 0.875rem;
+}
+
+.fa-done .fa-preview {
+  width: min(100%, 22rem);
+  margin: 1.25rem 0 0.75rem;
+  text-align: start;
+}
+
+@keyframes fa-pop {
+  0% {
+    opacity: 0;
+    transform: scale(0.6);
+  }
+
+  60% {
+    transform: scale(1.08);
+  }
+}

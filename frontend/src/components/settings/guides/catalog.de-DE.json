@@ -161,7 +161,7 @@
     "visibility": {
       "what": "Welche Funktionstüren jede Zielgruppe sieht: alle, angemeldete Nutzer oder nur Admins.",
       "chain": "1) Sichtbarkeit eines Moduls ändern → zugehörige Einstellungen auf dieser Seite speichern.\n2) Die Navigationsleiste blendet Einträge nach Rolle ein oder aus; ohne Zugang kommt man auch per URL nicht hinein.\n3) Das ist nicht dasselbe wie „Berechtigungen“: hier = „sehen Sie die Tür“; Berechtigungen = „was Sie drinnen tun können“.\n4) Der Assistenteneinstieg braucht weiterhin Berechtigungen und Kontingent zusammen, bevor jemand ihn wirklich nutzen kann.",
-      "frontend": "Bibliothek, Lesen, Berichte, Apps, Assistent und ähnliche Einträge in der unteren oder seitlichen Navigation.\nMit einem privaten Fenster oder einem anderen Konto prüfen, was gewöhnliche Personen noch sehen.",
+      "frontend": "Bibliothek, Lesen, Apps, Assistent und ähnliche Einträge in der unteren oder seitlichen Navigation.\nMit einem privaten Fenster oder einem anderen Konto prüfen, was gewöhnliche Personen noch sehen.",
       "notes": "Admins können Systemkonfiguration meist weiter öffnen. Speichern nicht vergessen und mit einem Nicht-Admin-Konto prüfen."
     },
     "visibilityItem": {
@@ -172,7 +172,7 @@
     },
     "library": {
       "what": "Wie Bibliothekskarten gelegt sind und welche Plattformeinträge in jeder Kategorie erscheinen.",
-      "chain": "1) „Kartenlayout“ oben wählt Liste oder unendliche Leinwand; schwache Geräte fallen automatisch auf Liste zurück.\n2) Zuerst Konten unter „Datenplattformen“ verbinden und synchronisieren — erst dann erscheinen hier Quellen und Zahlen.\n3) Quellenhaken sind nur Anzeigefilter: nicht angehakte Plattformen erscheinen nicht in der Bibliothek, synchronisierte Daten liegen meist weiter auf dem Server.\n4) Berichtsseiten nutzen ebenfalls Plattformdaten, aber Ablauf und Neuerzeugen von Berichten liegen in der Gruppe „Bericht“ darunter.\n5) Getrennt von der Navigationssichtbarkeit der Bibliothek: Sichtbarkeit lässt Sie eintreten; innen werden Layout und Quellen hier gesetzt.\n6) Layout und Quellen speichern sich mit dieser Seite in den Bibliothekseinstellungen.",
+      "chain": "1) „Kartenlayout“ oben wählt Liste oder unendliche Leinwand; schwache Geräte fallen automatisch auf Liste zurück.\n2) Zuerst Konten unter „Datenplattformen“ verbinden und synchronisieren — erst dann erscheinen hier Quellen und Zahlen.\n3) Quellenhaken sind nur Anzeigefilter: nicht angehakte Plattformen erscheinen nicht in der Bibliothek, synchronisierte Daten liegen meist weiter auf dem Server.\n4) Die Berichtsbühne nutzt ebenfalls Plattformdaten; Ablauf und Neuerzeugen von Berichten legt der Site-Inhaber in den Einstellungen der Bühne fest (Zahnrad in der Bühne).\n5) Getrennt von der Navigationssichtbarkeit der Bibliothek: Sichtbarkeit lässt Sie eintreten; innen werden Layout und Quellen hier gesetzt.\n6) Layout und Quellen speichern sich mit dieser Seite in den Bibliothekseinstellungen.",
       "frontend": "Listen-/Leinwandmodus der Bibliothek, Karten unter jeder Kategorie und die angezeigten / vor dem Filter gezählten Werte.\nNach der Änderung die Bibliothek öffnen und vergleichen.",
       "notes": "Ohne Daten zuerst Plattformen synchronisieren. Nichts für eine Kategorie zu wählen kann die Liste leeren. Leinwand ist schwerer — bei Ruckeln zur Liste zurück."
     },
@@ -187,30 +187,6 @@
       "chain": "1) Filtert nur diese Kategorie.\n2) Vorgelagert bleibt das Sync-Ergebnis jeder Plattform.\n3) Andere Kategorien sind unabhängig und beeinflussen sich nicht.",
       "frontend": "Einträge unter diesem Kategorie-Tab. Nach Häkchen-Änderung die Kategorie aktualisieren und nachsehen.",
       "notes": "Nichts angehakt kann diese Kategorie leeren."
-    },
-    "report": {
-      "what": "Wie lange ein Bericht gültig bleibt und ob nach Ablauf automatisch ein neuer entsteht.",
-      "chain": "1) Berichtsinhalt hängt ab von: bereits synchronisierten Plattformdaten + funktionierender „KI-Konfiguration“ + erlaubten Berechtigungen/Kontingent.\n2) Mit „Ablauf“ an gelten Berichte nach der Tageszahl als abgelaufen; mit zusätzlich „automatisch neu erzeugen“ werden sie fällig im Hintergrund neu gebaut (nutzt KI-Kontingent).\n3) Den Navigationseintrag „Berichte“ auszublenden macht ihn nur schwer anklickbar — alte Berichte bleiben meist.\n4) Bei Fehler können Aufgaben oder Benachrichtigungen einen Hinweis zeigen.",
-      "frontend": "Ablaufhinweise auf der Berichtsseite und ob Inhalt aktualisiert wirkt.\nBerichtsseite für den Status öffnen oder nach dem automatischen Auftrag aktualisieren.",
-      "notes": "Automatisch neu erzeugen kostet Kontingent; zuerst Ablauf, dann automatisch neu erzeugen. Ohne eingerichtete KI scheitert es weiter."
-    },
-    "reportExpiry": {
-      "what": "Ob Berichte „ablaufen“ dürfen.",
-      "chain": "1) Aus = die Tageszahl und das automatische Neuerzeugen darunter tun im Wesentlichen nichts.\n2) An = der Ablauf wird nach der Tageszahl beurteilt.\n3) Schreibt KI- oder Plattformeinstellungen nicht um — nur „gilt dieser Bericht als alt“.",
-      "frontend": "Ob Berichte einen abgelaufenen Zustand zeigen. Nach dem Umschalten die Berichtsseite öffnen und bestätigen.",
-      "notes": "Bei ausgeschaltetem Ablauf ist automatisches Neuerzeugen meist ebenfalls nicht verfügbar."
-    },
-    "reportAutoRegen": {
-      "what": "Nach Ablauf automatisch einen neuen Bericht erzeugen.",
-      "chain": "1) „Ablauf“ muss zuerst an sein.\n2) Wenn fällig → Hintergrundwarteschlange baut neu → KI und Plattformdaten müssen beide gesund sein.\n3) Bei Erfolg zeigt die Berichtsseite neuen Inhalt; bei Fehler bleibt oft der alte Bericht mit Fehlerhinweis.",
-      "frontend": "Berichtsinhalt wird nach dem Auftrag neu. Benachrichtigungen auf zugehörige Aufgabenmeldungen achten.",
-      "notes": "Scheitert, wenn KI nicht eingerichtet oder das Kontingent aufgebraucht ist; nicht „klicken und sofort fertig“ erwarten."
-    },
-    "reportExpiryDays": {
-      "what": "Wie viele Tage ein Bericht gültig bleibt.",
-      "chain": "1) Gezählt ab dem Erzeugungstag.\n2) Nach den Tagen bei Ablauf an → als abgelaufen markiert; bei automatisch neu erzeugen an → kann einen Neuaufbau auslösen.\n3) Die Zahl zu ändern baut nicht sofort neu — sie wirkt nur auf künftige Prüfungen.",
-      "frontend": "Ablaufbezogene Hinweise und Zeitpunkte. Nach der Änderung mit der Erzeugungszeit des Berichts vergleichen.",
-      "notes": "Meist 1–365 Tage; beim Verlassen des Feldes rastet es in einen gültigen Bereich ein."
     },
     "music": {
       "what": "Der eingebaute Musikplayer der Site: an oder aus und welche Playlist-Quelle.",
@@ -282,7 +258,7 @@
   "platforms": {
     "list": {
       "what": "Überblick Daten & Statistik: verbundene Plattformen, Besucherstatistik (Seiten / Ereignisse / Referrer) und KI-Nutzungsstatistik.",
-      "chain": "1) Unter Verbundene Plattformen GitHub, Steam, Bilibili usw. verknüpfen und Autoaktualisierung setzen.\n2) Unter Besucherstatistik KPIs, Trends und Abschnitte Seiten/Ereignisse/Referrer prüfen.\n3) Unter KI-Nutzungsstatistik den siteweiten Text-, Bild- und Sprachverbrauch prüfen.\n4) Kartenschalter steuern nur die Sichtbarkeit der Berichtsseite; Autoaktualisierung synchronisiert konfigurierte Plattformen.",
+      "chain": "1) Unter Verbundene Plattformen GitHub, Steam, Bilibili usw. verknüpfen und Autoaktualisierung setzen.\n2) Unter Besucherstatistik KPIs, Trends und Abschnitte Seiten/Ereignisse/Referrer prüfen.\n3) Unter KI-Nutzungsstatistik den siteweiten Text-, Bild- und Sprachverbrauch prüfen.\n4) Kartenschalter steuern nur die Sichtbarkeit auf der Berichtsbühne; Autoaktualisierung synchronisiert konfigurierte Plattformen.",
       "frontend": "Einstellungen → Daten & Statistik. Plattformdaten speisen Bibliothek und Berichte; Besucher- und KI-Buch-Aggregate sind nur für Admins.",
       "notes": "Die Besucherstatistik speichert keine Roh-IPs; Plattformgeheimnisse privat halten. KI-Nutzung ist nur für Admins."
     },
@@ -306,7 +282,7 @@
     },
     "eventAnalytics": {
       "what": "Wie oft Produktereignisse im gewählten Zeitraum feuern und wie viele Besucher sie treffen.",
-      "chain": "1) Teilt Erfassungsschalter, Zeitraum und Ausschlüsse der Besucherstatistik (Admin/Inhaber nicht gezählt).\n2) Anzahl = Summe im Zeitraum; Besucher = eindeutige Personen, die das Ereignis ausgelöst haben.\n3) Eingebaute decken Anmeldung/OAuth, Musik, Bibliothek, Phantasi, Berichtsstufe, Agent, Tapp, Freundeslinks, Design/Sprache/Steuerpanel ab; target für Aufteilung je Entität übergeben (tapp id, Plattform-Slug, …).\n4) Hauptzeile = Ereignissumme; Unterzeilen = Zielaufschlüsselung (bis etwa 20).\n5) Erfassung aus stoppt neue Schreibvorgänge; der Verlauf bleibt lesbar.",
+      "chain": "1) Teilt Erfassungsschalter, Zeitraum und Ausschlüsse der Besucherstatistik (Admin/Inhaber nicht gezählt).\n2) Anzahl = Summe im Zeitraum; Besucher = eindeutige Personen, die das Ereignis ausgelöst haben.\n3) Eingebaute decken Anmeldung/OAuth, Musik, Bibliothek, Phantasi, Berichtsbühne, Agent, Tapp, Freundeslinks, Design/Sprache/Steuerpanel ab; target für Aufteilung je Entität übergeben (tapp id, Plattform-Slug, …).\n4) Hauptzeile = Ereignissumme; Unterzeilen = Zielaufschlüsselung (bis etwa 20).\n5) Erfassung aus stoppt neue Schreibvorgänge; der Verlauf bleibt lesbar.",
       "frontend": "Daten & Statistik → Besucherstatistik → Abschnitt Ereignisse (neben Referrer).",
       "notes": "Eigene Ereignisnamen stabil und kurz halten; laute hochfrequente Ereignisse verdrängen die Rangliste. Export/Import-Sicherungen enthalten Ereignisaggregate und sind mit einem Instanz-Integritätstoken versiegelt, damit handbearbeitete Kennzahlen abgelehnt werden."
     },
@@ -318,7 +294,7 @@
     },
     "aiUsage": {
       "what": "Siteweite KI-Nutzung (einschließlich Admins/Inhaber): Tagestrend, Ränge nach Nutzer/Modell/Quelle, mit Filtern.",
-      "chain": "1) Jeder Anbieteraufruf (Text, Bild, Sprache) schreibt tapp_ai_cost_ledger. Tapp / geplante Jobs rechnen Kontingent weiter auf dem geregelten Pfad ab; Agent, Berichte, Agent-Persona, Playground und Sprache sind gekennzeichnet; unbeschriftete Aufrufe landen als intern.\n2) Admin GET /api/analytics/ai-usage aggregiert nach lokalem Kalendertag des Servers und schließt Personal nicht aus.\n3) Balken = Aufrufe (linke Achse), Linie = Tokens (rechte Achse, unabhängige Skala); Listen nach Nutzer, Modell und Quelle.\n4) Unabhängig vom Erfassungsschalter der Besucherstatistik.",
+      "chain": "1) Jeder Anbieteraufruf (Text, Bild, Sprache) schreibt ai_cost_ledger. Tapp / geplante Jobs rechnen Kontingent weiter auf dem geregelten Pfad ab; Agent, Berichte, Agent-Persona, Playground und Sprache sind gekennzeichnet; unbeschriftete Aufrufe landen als intern.\n2) Admin GET /api/analytics/ai-usage aggregiert nach lokalem Kalendertag des Servers und schließt Personal nicht aus.\n3) Balken = Aufrufe (linke Achse), Linie = Tokens (rechte Achse, unabhängige Skala); Listen nach Nutzer, Modell und Quelle.\n4) Unabhängig vom Erfassungsschalter der Besucherstatistik.",
       "frontend": "Einstellungen → Daten & Statistik → „KI-Nutzungsstatistik“ (KPIs, Diagramm, nach Nutzer / Modell / Quelle).",
       "notes": "Tokens sind oft Schätzungen (Bilder nach Auflösung, Sprache nach Text-/Audiolänge). Das Panel ist nur für Admins."
     },
@@ -348,25 +324,25 @@
     },
     "connected": {
       "what": "Externe Konten verbinden und Autoaktualisierung für konfigurierte Plattformen einrichten.",
-      "chain": "1) Eine Plattformkarte öffnen → Konto/Schlüssel ausfüllen und speichern (konfiguriert reicht zum Synchronisieren).\n2) Der Kartenschalter steuert nur, ob diese Plattform auf der Berichtsseite erscheint — nicht Aktualisieren oder Lesen.\n3) Autoaktualisierung darunter plant Sync für alle konfigurierten Plattformen.\n4) Karten nach links/rechts ziehen, um die Kartenreihenfolge der Berichtsseite zu setzen.",
+      "chain": "1) Eine Plattformkarte öffnen → Konto/Schlüssel ausfüllen und speichern (konfiguriert reicht zum Synchronisieren).\n2) Der Kartenschalter steuert nur, ob der Bericht dieser Plattform auf der Berichtsbühne erscheint (auch beim Nacheinander-Abspielen) — nicht Aktualisieren oder Lesen.\n3) Autoaktualisierung darunter plant Sync für alle konfigurierten Plattformen.\n4) Karten nach links/rechts ziehen, um die Plattformreihenfolge auf der Bühne zu setzen (die Bibliotheksquellen folgen ihr auch).",
       "frontend": "Bibliothekseinträge, Berichtsmaterial (wenn aktiviert), plattformabhängige Widgets und der Datenverwaltungsbereich jeder Plattform.",
-      "notes": "Pflichtfelder vor dem Sync ausfüllen; der Schalter steuert nur die Sichtbarkeit der Berichtsseite."
+      "notes": "Pflichtfelder vor dem Sync ausfüllen; der Schalter steuert nur die Sichtbarkeit auf der Berichtsbühne."
     },
     "autoRefresh": {
       "what": "Wie oft Daten für bereits konfigurierte Plattformen automatisch geholt werden.",
-      "chain": "1) Einschalten und Intervall wählen.\n2) Hintergrund synchronisiert alle konfigurierten Plattformen nach Zeitplan (unabhängig vom Berichtsseitenschalter; gestaffelt, um APIs nicht zu überlasten).\n3) Bibliothek und Berichte wirken beim nächsten Öffnen frischer.\n4) Ohne konfigurierte Plattformen hat Autoaktualisierung nichts Nützliches zu tun.\n5) Ein zu kurzes Intervall kann Sie vorübergehend von der anderen Plattform begrenzen.",
+      "chain": "1) Einschalten und Intervall wählen.\n2) Hintergrund synchronisiert alle konfigurierten Plattformen nach Zeitplan (unabhängig vom Bühnenschalter; gestaffelt, um APIs nicht zu überlasten).\n3) Bibliothek und Berichte wirken beim nächsten Öffnen frischer.\n4) Ohne konfigurierte Plattformen hat Autoaktualisierung nichts Nützliches zu tun.\n5) Ein zu kurzes Intervall kann Sie vorübergehend von der anderen Plattform begrenzen.",
       "frontend": "Daten & Statistik → Verbundene Plattformen → „Aktualisierungsfrequenz“. Aktualisierungszeiten auf der Plattformdetailseite oder in der Bibliothek prüfen.",
       "notes": "Manueller Sync auf der Detailseite funktioniert daneben weiter. Produktionsintervalle nicht zu kurz setzen."
     },
     "platformCard": {
-      "what": "Verbindungsfelder plus Sichtbarkeitsschalter der Berichtsseite; zum Konfigurieren und für Datenoperationen öffnen.",
-      "chain": "1) Pflichtfelder müssen ausgefüllt sein, bevor der Schalter angehen kann.\n2) Einmal konfiguriert können Sie auf der Detailseite aktualisieren/verarbeiten und an der Autoaktualisierung teilnehmen.\n3) Der Schalter zeigt/versteckt nur die Karte der Berichtsseite; Aus stoppt den Datensync nicht.\n4) Ziehreihenfolge wirkt auf die Kartenreihenfolge der Berichtsseite.",
+      "what": "Verbindungsfelder plus Sichtbarkeitsschalter für die Berichtsbühne; zum Konfigurieren und für Datenoperationen öffnen.",
+      "chain": "1) Pflichtfelder müssen ausgefüllt sein, bevor der Schalter angehen kann.\n2) Einmal konfiguriert können Sie auf der Detailseite aktualisieren/verarbeiten und an der Autoaktualisierung teilnehmen.\n3) Der Schalter zeigt/versteckt nur den Bericht dieser Plattform auf der Berichtsbühne; Aus stoppt den Datensync nicht.\n4) Die Ziehreihenfolge bestimmt die Plattformreihenfolge auf der Bühne.",
       "frontend": "Daten & Statistik → Listen karten verbundener Plattformen; Schalter auf der Karte, Klick öffnet Detail und Datenverwaltung.",
       "notes": "Ein ausgegrauter Schalter bedeutet meist unvollständige Pflichtfelder."
     },
     "platformFields": {
       "what": "Nutzername, Geheimschlüssel und andere Verbindungsdetails.",
-      "chain": "1) Den Schritten auf der Seite folgen, Schlüssel von der offiziellen Site kopieren → hier einfügen → speichern.\n2) Einmal konfiguriert können Sie synchronisieren, ohne den Berichtsseitenschalter einzuschalten.\n3) Erfolgreicher Sync → nachgelagerte Module haben Daten; falsch oder abgelaufen → Sync scheitert, Bibliothek/Berichte können alt oder leer bleiben.\n4) Manche Plattformen hängen auch mit Drittanbieter-Anmeldung zusammen — die Schritte sagen das.",
+      "chain": "1) Den Schritten auf der Seite folgen, Schlüssel von der offiziellen Site kopieren → hier einfügen → speichern.\n2) Einmal konfiguriert können Sie synchronisieren, ohne den Bühnenschalter einzuschalten.\n3) Erfolgreicher Sync → nachgelagerte Module haben Daten; falsch oder abgelaufen → Sync scheitert, Bibliothek/Berichte können alt oder leer bleiben.\n4) Manche Plattformen hängen auch mit Drittanbieter-Anmeldung zusammen — die Schritte sagen das.",
       "frontend": "Indirekt: ob Daten erscheinen und ob Fehler gezeigt werden. Nach dem Sync die Bibliothek oder den Datenverwaltungsbereich dieser Plattform prüfen.",
       "notes": "Geheimschlüssel nicht teilen; nach dem Rotieren eines Schlüssels hierher zurückkommen und ihn aktualisieren."
     },
@@ -448,33 +424,33 @@
   "ai": {
     "llm": {
       "what": "Die drei Textmodellstufen: Standard für den Alltag, Lite zum Sparen, Pro für schwere Aufgaben.",
-      "chain": "1) Schlüssel liegen oben bei Anbietern; hier wählen Sie nur Quelle und Modellname.\n2) Standard ist der Vorgabe. Pro fällt auf Standard zurück, wenn aus. Lite-Jobs stoppen, wenn Lite aus ist — sie fallen nicht zurück.\n3) Agent-Persona braucht Pro. Lite wählt Bewegung und schreibt proaktive Zeilen und Stimmungshinweise.\n4) Berechtigungen und Kontingent gelten weiter.",
+      "chain": "1) Schlüssel liegen oben bei Anbietern; hier wählen Sie nur Quelle und Modellname.\n2) Standard ist der Vorgabe. Pro fällt auf Standard zurück, wenn aus. Lite-Jobs stoppen, wenn Lite kein Modell hat — sie fallen nicht zurück.\n3) Agent-Persona braucht Pro. Lite wählt Bewegung und schreibt proaktive Zeilen und Stimmungshinweise.\n4) Berechtigungen und Kontingent gelten weiter.",
       "frontend": "Assistenten-Chat, Berichte und Hintergrund-Textaufträge nutzen diese Stufen. Zuerst eine Zeile im Assistenten senden, um Standard zu testen.",
       "notes": "Standard zum Laufen bringen, bevor Sie die anderen beiden einschalten."
     },
     "standard": {
       "what": "Die standardmäßige intelligente Einrichtung für Alltagschat, Analyse und Berichte erzeugen.",
-      "chain": "1) Anbieter wählen, Geheimschlüssel (und Adresse/Modell falls nötig) ausfüllen → unten speichern.\n2) Assistenten-Chat, Berichterzeugung und intelligente Funktionen in manchen kleinen Apps nutzen dieses Set standardmäßig.\n3) Wenn „Lite / Hohe Qualität“ aus oder unbrauchbar ist, fällt Arbeit ebenfalls auf dieses Set zurück.\n4) Hängt auch davon ab, dass „Berechtigungen“ KI-Nutzung erlauben und Kontingent bleibt.\n5) Wenn der Server für das offene Internet einen Proxy braucht, unter „Erweitert“ setzen, sonst verbinden intelligente Dienste möglicherweise nicht.",
+      "chain": "1) Einen der Anbieter oben wählen und das Modell eintragen → unten speichern. Schlüssel und Adressen liegen beim Anbieter.\n2) Assistenten-Chat, Berichterzeugung und intelligente Funktionen in manchen kleinen Apps nutzen dieses Set standardmäßig.\n3) Ist Pro aus oder ohne Modell, kommt seine Arbeit ebenfalls zu diesem Set.\n4) Hängt auch davon ab, dass „Berechtigungen“ KI-Nutzung erlauben und Kontingent bleibt.\n5) Wenn der Server für das offene Internet einen Proxy braucht, unter „Erweitert“ setzen, sonst verbinden intelligente Dienste möglicherweise nicht.",
       "frontend": "Ob das Assistentenpanel normal antworten kann und ob Berichte erzeugt werden können.\nZuerst eine einfache Nachricht im Assistenten als Verbindungstest senden.",
       "notes": "Zuerst Standard zum Laufen bringen, dann andere Stufen einschalten. Geheimschlüssel nicht preisgeben."
     },
     "lite": {
       "what": "Eine günstigere Einrichtung für einfache, wiederholte Aufgaben (optional).",
-      "chain": "1) Lite einschalten und konfigurieren (ist der Geheimschlüssel leer, leiht es den von Standard).\n2) Als „lite“ markierte Aufgaben bevorzugen diese Einrichtung.\n3) Aus → nutzt weiter Standard.\n4) Dieselben Berechtigungs- und Kontingentgrenzen gelten.",
+      "chain": "1) Modell eintragen, dann ist Lite in Gebrauch; einen eigenen Schalter gibt es nicht (nie gewählt, ist sein Anbieter der von Standard).\n2) Als „lite“ markierte Aufgaben bevorzugen diese Einrichtung.\n3) Modell leer → Lite wird nicht genutzt: diese Aufgaben laufen nicht, statt auf Standard auszuweichen. Die Agent-Persona geht trotzdem, aber proaktive Zeilen bleiben kurz, Stimmungshinweise aus.\n4) Dieselben Berechtigungs- und Kontingentgrenzen gelten.",
       "frontend": "Nutzer sehen meist keine eigene Seite — vor allem, welche Einrichtung einfache Hintergrundaufgaben nutzen.",
       "notes": "Kann einen anderen Anbieter als Standard nutzen; sicherer, zuerst Standard zum Laufen zu bringen."
     },
-    "liteEnable": {
-      "what": "Ob die Lite-Stufe aktiviert wird.",
-      "chain": "1) Aus = Lite-Jobs stoppen. Sie fallen nicht auf Standard zurück.\n2) An = Bewegungsauswahl und andere Lite-Aufgaben nutzen die Lite-Einrichtung.\n3) Ausschalten löscht nicht, was Sie bereits ausgefüllt haben.\n4) Agent-Persona kann ohne Lite an; es bleibt nur lokale Umgebungsphysik, proaktive Zeilen bleiben kurz, Stimmungshinweise bleiben aus.",
-      "frontend": "Wirkt indirekt darauf, welches Modell genutzt wird; einfache Aufgaben können Kosten-/Geschwindigkeitsunterschiede zeigen.",
-      "notes": "Wenn Standard noch nicht funktioniert, Lite nicht überstürzen."
-    },
     "pro": {
       "what": "Eine stärkere, meist teurere Stufe für schwerere Aufgaben.",
-      "chain": "1) Wenn an und konfiguriert, gehen Aufgaben, die hohe Qualität brauchen, hierhin.\n2) Aus → fällt auf Standard zurück.\n3) Meist teurer; dieselben Berechtigungs- und Kontingentgrenzen.",
+      "chain": "1) Wenn an und konfiguriert, gehen Aufgaben, die hohe Qualität brauchen, hierhin.\n2) Aus oder ohne Modell → fällt auf Standard zurück.\n3) Meist teurer; dieselben Berechtigungs- und Kontingentgrenzen.",
       "frontend": "Die Erzeugungsqualität kann besser sein. Schwere Fragen im Assistenten vergleichen.",
       "notes": "Nur bei Bedarf aktivieren; nicht jede Aufgabe braucht diese Stufe."
+    },
+    "aux": {
+      "what": "Auf welchem Anbieter ihre kleinen Urteile (Gefühle, ob sie spricht, was sie behält) und die Einbettungen fürs Erinnern laufen.",
+      "chain": "1) Nie gewählt: Lites aktueller Anbieter, wie bisher; einmal gespeichert bleibt er.\n2) Eine Anbieterquelle gewählt: Urteils- und Einbettungsmodell laufen dort, mit deren Adresse und Schlüssel, und bleiben, wenn Lite woanders hinzieht (etwa zu DashScopes Omni).\n3) Leeres Urteilsmodell: Lites eigenes Modell; leeres Einbettungsmodell: Erinnern nur nach Wörtern.\n4) Unabhängig von Lite: Hat Lite kein Modell, laufen sie weiter auf dieser Quelle; nur ein leeres Urteilsmodell (also Lites eigenes) stoppt die Urteile.",
+      "frontend": "Einstellungen → KI → Modelle → Urteil & Einbettung.",
+      "notes": "Modellnamen müssen der Quelle bekannt sein, z. B. openai/gpt-6-luna über OpenRouter."
     },
     "proEnable": {
       "what": "Ob die hochwertige Modellstufe aktiviert wird.",
@@ -508,7 +484,7 @@
     },
     "provider": {
       "what": "Welches Intelligenz-Unternehmen genutzt wird.",
-      "chain": "1) Anbieterwechsel ändert die Felder darunter.\n2) Anfragen gehen an diesen Anbieter.\n3) Nach dem Wechsel erneut prüfen, ob Geheimschlüssel und Modellname noch passen.",
+      "chain": "1) Anbieterwechsel heißt: ein Modellname, den dieser Anbieter kennt.\n2) Anfragen gehen an diesen Anbieter.\n3) Nach dem Wechsel erneut prüfen, ob Geheimschlüssel und Modellname noch passen.",
       "frontend": "Formularfelder auf der Einstellungsseite ändern sich; falsche Einrichtung zeigt Fehler bei der Nutzung.",
       "notes": "Nicht den Anbieter wechseln, aber den Modellnamen eines anderen Anbieters behalten."
     },
@@ -558,15 +534,21 @@
   "agent": {
     "agentPersona": {
       "what": "Den Agent mit der Site-Persona sprechen lassen, Stimmung und Tagebuch je Person halten und nach benannten Ereignissen sprechen.",
-      "chain": "1) Standardmäßig aus. Aus bedeutet nur Chat und Aufgaben — kein Ereignishören, keine versteckte Sprache, Persona ungenutzt.\n2) Der Schalter braucht Pro. Chat injiziert die Persona nur als Systemtext; er nutzt die Planer-/Antwortstufen.\n3) Lite wählt semantische Bewegung und schreibt proaktive Zeilen und Stimmungshinweise. Ohne Lite stoppt semantische Bewegung und es bleiben nur lokales Blinzeln, Atem, Haar und andere Umgebungsphysik; es gibt keinen Standard-Rückfall.\n4) An: Persona auf der Unterseite dieses Punkts schreiben. Tags, Name und Persona laufen über Pro.\n5) MEROPE_ENABLED kann den gespeicherten Schalter überschreiben, braucht aber weiter Pro.\n6) Autonome Sprache bleibt versteckt; wertvolle Ereignisse benachrichtigen auch, wenn die Person nicht chattet.",
+      "chain": "1) Standardmäßig aus. Aus bedeutet nur Chat und Aufgaben — kein Ereignishören, keine versteckte Sprache, Persona ungenutzt.\n2) Der Schalter braucht Pro. Chat injiziert die Persona nur als Systemtext; er nutzt die Planer-/Antwortstufen.\n3) Lite wählt semantische Bewegung und schreibt proaktive Zeilen und Stimmungshinweise. Ohne Lite-Modell stoppt semantische Bewegung und es bleiben nur lokales Blinzeln, Atem, Haar und andere Umgebungsphysik; es gibt keinen Standard-Rückfall.\n4) An: Persona auf der Unterseite dieses Punkts schreiben. Tags, Name und Persona laufen über Pro.\n5) MEROPE_ENABLED kann den gespeicherten Schalter überschreiben, braucht aber weiter Pro.\n6) Autonome Sprache bleibt versteckt; wertvolle Ereignisse benachrichtigen auch, wenn die Person nicht chattet.",
       "frontend": "Chat nutzt diese Persona. Schreiben Sie sie auf der Unterseite dieses Punkts. Die erste Zeile zeigt Ihr Stimmungsband und die aktuelle Aktivität. Gäste sehen keine Stimmung.",
       "notes": "Nur der Site-Inhaber kann die Persona schreiben. Persona löschen leert auch Stimmung und Tagebuch. Heartbeat wird nie durch Stimmung blockiert. Laut sprechen ist ein eigener Schalter auf dieser Karte, standardmäßig aus."
     },
     "agentPersonaSpeech": {
       "what": "Ob das Persona-Gesicht Chat-Antworten laut spricht.",
-      "chain": "1) Standardmäßig aus. Aus: Antworten bleiben Text; das Gesicht formt die Zeile weiter, ohne Stimme.\n2) An, mit konfigurierter Sprache: Antworten laufen durch die Sprachpipeline; echtes Audio treibt den Mund; Text-Viseme nur, wenn TTS scheitert.\n3) Braucht Agent-Persona an und einen Sprachanbieter auf der KI-Seite. Der Schalter zählt nicht, solange Persona aus ist.\n4) Push-to-listen bleibt manuell und getrennt.\n5) Reader-/Podcast-TTS nutzt den Sprachanbieter, nicht diesen Schalter.",
+      "chain": "1) Standardmäßig aus. Aus: Antworten bleiben Text; das Gesicht formt die Zeile weiter, ohne Stimme.\n2) An, mit konfigurierter Sprache: Antworten laufen durch die Sprachpipeline; echtes Audio treibt den Mund; Text-Viseme nur, wenn TTS scheitert.\n3) Zuerst oben die Persona einschalten. Welche ganze Stimme sie nutzt (TTS / Agora / Omni), wird unten unter Ihre Stimme gewählt; solange die Persona nicht wirkt, zählt dieser Schalter nicht als an.\n4) Push-to-listen bleibt manuell und getrennt.\n5) Reader-/Podcast-TTS nutzt den Sprachanbieter, nicht diesen Schalter.",
       "frontend": "Einstellungen → Agent → Sprechen. Wirkt auf den nächsten Chat-Zug nach dem Speichern.",
       "notes": "Stimme nutzt Kontingent. Diesen aus schaltet die Persona nicht aus."
+    },
+    "agentPersonaVoice": {
+      "what": "Welche ganze Stimme sie hat: wie sie hört, wer denkt, wie sie spricht.",
+      "chain": "1) TTS: Der Browser nimmt auf, die ASR des Sprachdiensts (KI-Seite) schreibt mit, Lite denkt, die TTS des Sprachdiensts liest vor.\n2) Agora: Sprachgespräche laufen über Agora (Agora schreibt mit und spricht, dazwischen Lite); der Textchat wird weiter per TTS vorgelesen. Zuerst auf der KI-Seite eine Agora-Quelle anlegen.\n3) Omni: Alles übernimmt Lites Omni-Modell: Es hört deine Stimme selbst und spricht, während es denkt, ohne Agora, ASR oder TTS. Lite muss eine DashScope-Quelle direkt nutzen (Singapur) mit einem Omni-Modell (z. B. qwen3.8-omni-flash, ohne qwen/-Präfix).\n4) Ist ein Modus nicht erfüllbar, fällt sie auf TTS zurück, und diese Seite nennt den Grund. Seiten ohne Wahl: Agora, wenn eingerichtet, sonst TTS.",
+      "frontend": "Einstellungen → Agent → Sprechen → Ihre Stimme. Die Stimme gilt nur für Omni: leer für die Standardstimme des Modells, ein Preset-Name (z. B. Tina) oder eine auf DashScope geklonte Stimm-ID.",
+      "notes": "Das Klonen erfolgt auf DashScope, nicht auf dieser Seite: eine klare Aufnahme von 10–60 s (WAV/MP3/M4A) mit qwen-voice-enrollment hochladen, target_model auf Lites Modell setzen; die zurückgegebene voice ist die Stimm-ID. Die Aufnahme muss eine Stimme sein, die du verwenden darfst. Nur qwen3.5-omni-plus und qwen3.5-omni-flash nehmen geklonte Stimmen an (Snapshot-Versionen nicht); qwen3.8-omni-flash hat nur Preset-Stimmen – für eine geklonte Stimme Lite auf qwen3.5-omni-flash umstellen. Stimmen aus Voice Design gelten nur für Qwen-TTS, nicht direkt für Omni."
     },
     "channels": {
       "what": "Einen Privatchat-Arbeitsbot hinzufügen, damit Agent Anfragen von QQ, Telegram, Discord oder Feishu entgegennimmt.",
@@ -597,6 +579,12 @@
       "chain": "1) Turn on, fill the internal-app AppID / AppSecret, then save. The title tag is messaging: offline / connecting / online / rejected / reconnecting.\n2) Test saved credentials hits the stored values, not unsaved form fields. Treat that separately from messaging being online.\n3) The secret is write-only: reads come back masked, empty clears it, a mask resubmit keeps the stored value.\n4) Off, incomplete credentials, or auth rejects stop the worker. Network jitter reconnects.\n5) After connect succeeds, bind your Feishu here: copy the pairing code and send it in a private chat. Codes expire; regenerate after expiry.\n6) After pairing, send a request. Buttons belong to that step only. You can send 停止 / 新对话 / 当前任务.",
       "frontend": "Einstellungen → Agent → Bots. Feishu oben rechts hinzufügen.",
       "notes": "Use an internal company app, not a group custom-bot webhook. AppSecret never appears in page plaintext or error text."
+    },
+    "onebotBot": {
+      "what": "Send one request through the QQ account connected to SnowLuma and get the result back in the same private chat.",
+      "chain": "① In SnowLuma's WebUI, enable a WebSocket server under OneBot connections (role Universal, message format array). Turn on, paste its URL and access token, then save. The tag is the worker: offline / connecting / online / rejected / reconnecting.\n② There is no separate test button. SnowLuma refuses a bad token when connecting, and the tag shows rejected.\n③ The token is write-only: reads come back masked, empty clears it, and submitting the mask does not overwrite the stored value. The URL can be cleared.\n④ Off, a missing URL, or a rejected token stops the worker. Network drops reconnect.\n⑤ Once online, bind your QQ here: copy the code and send it to that account. Codes expire; generate another.\n⑥ After pairing, send a request. You can send stop, new chat, and current task.",
+      "frontend": "Settings → Agent → Bots. Add OneBot from the top right.",
+      "notes": "This is not the official QQ bot and it is not QQ login. The URL and token do not appear in errors. The token is never read back in clear text. Groups stay off until enabled; a group allowlist keeps her to the groups you name, and groups outside it are neither recorded nor answered."
     },
     "heartbeat": {
       "what": "Den Agent eine Aufgabe nach Zeitplan ausführen lassen, ohne dass Sie zusehen.",
@@ -865,6 +853,12 @@
       "chain": "1) Hosts auf der Liste erreicht der Server direkt.\n2) Oft für inländische Dienste, um einen langen Umweg zu vermeiden.\n3) Wirkt mit dem Proxy-Hauptschalter: bei Schalter aus zählt die Liste kaum.",
       "frontend": "Keine. Glatterer inländischer Plattform-Sync kann daran liegen.",
       "notes": "Mehrere Einträge durch Kommas trennen; lokale Adressen können enthalten sein."
+    },
+    "outboundFakeIpRanges": {
+      "what": "Benutzerdefinierte Fake-IP-DNS-Bereiche für ausgehende Sicherheitsprüfungen.",
+      "chain": "1) Die vom Proxy vergebenen IPv4/IPv6-CIDRs eingeben, pro Zeile einen oder durch Kommas getrennt.\n2) Nur passende DNS-Antworten werden zugelassen; nicht aufgeführte nicht öffentliche Adressen bleiben gesperrt.\n3) Speichern wirkt sofort; Leeren stellt die Standardprüfung öffentlicher Adressen wieder her.",
+      "frontend": "Der Bild-Proxy liefert kein „Cannot proxy unsafe URLs“ mehr.",
+      "notes": "Ein vertrauenswürdiger Proxy muss diese Bereiche übernehmen. Die Plattform kann das endgültige Verbindungsziel nicht nachweisen; ohne Fake-IP-Proxy leer lassen. Überschneidungen mit Loopback-, Link-Local-, Multicast- oder reservierten Adressen werden abgelehnt. Nicht öffentliche IP-Adressen direkt in URLs bleiben gesperrt."
     },
     "geminiBaseUrl": {
       "what": "Stamm-URL für Google-Gemini-API-Aufrufe (die meisten lassen leer).",

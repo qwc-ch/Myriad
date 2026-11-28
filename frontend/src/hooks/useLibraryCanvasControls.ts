@@ -2,7 +2,6 @@ import type {
   KeyboardEvent as ReactKeyboardEvent,
   MouseEvent as ReactMouseEvent,
   PointerEvent as ReactPointerEvent,
-  RefObject,
 } from 'react'
 import type { LibraryCanvasTransform } from '../utils/libraryCanvas'
 
@@ -43,12 +42,43 @@ export function getLibraryCanvasKeyboardAction(
   }
 }
 
+export interface LibraryCanvasPinchStart {
+  /** 两指中点，相对画布中心。 */
+  midX: number
+  midY: number
+  distance: number
+  transform: LibraryCanvasTransform
+}
+
+/**
+ * 双指缩放：始终从按下那一刻的姿态算，不逐帧累乘，免得漂移。
+ * 按下时两指中点下的那一点，跟着中点走；缩放比按两指距离。
+ */
+export function pinchCanvasTransform(
+  start: LibraryCanvasPinchStart,
+  midX: number,
+  midY: number,
+  distance: number,
+  minScale: number,
+  maxScale: number,
+): LibraryCanvasTransform {
+  const raw = start.transform.scale * (distance / Math.max(1, start.distance))
+  const scale = Math.min(maxScale, Math.max(minScale, raw))
+  const ratio = scale / start.transform.scale
+  return {
+    scale,
+    x: midX - (start.midX - start.transform.x) * ratio,
+    y: midY - (start.midY - start.transform.y) * ratio,
+  }
+}
+
 interface LibraryCanvasControlsOptions {
   active: boolean
   defaultScale: number
   maxScale: number
   minScale: number
-  surfaceRef: RefObject<HTMLDivElement | null>
+  /** 画布节点本身。换分类时它会卸载重建，监听要跟着节点走，所以不传 ref。 */
+  surface: HTMLDivElement | null
 
   /** 每帧已提交的视觉。世界变换/焦点/标签写这里，不得走 React。 */
   onPaint?: (transform: LibraryCanvasTransform) => void
@@ -65,7 +95,7 @@ export function useLibraryCanvasControls({
   defaultScale,
   maxScale,
   minScale,
-  surfaceRef,
+  surface,
   onPaint,
   shouldCommit,
 }: LibraryCanvasControlsOptions) {
@@ -104,6 +134,12 @@ export function useLibraryCanvasControls({
     dragging: boolean
   } | null>(null)
   const suppressClickUntilRef = useRef(0)
+
+  /** 画布上按着的手指；第二根落下时转入双指缩放。 */
+  const pointersRef = useRef(new Map<number, { x: number; y: number }>())
+  const pinchRef = useRef<
+    (LibraryCanvasPinchStart & { ids: [number, number]; centerX: number; centerY: number }) | null
+  >(null)
 
   const applyFrame = useCallback(
     (next: LibraryCanvasTransform, forceCommit: boolean) => {
@@ -278,12 +314,56 @@ export function useLibraryCanvasControls({
   const handlePointerDown = useCallback(
     (event: ReactPointerEvent<HTMLDivElement>) => {
       if (event.button !== 0) return
+      const pointers = pointersRef.current
+      if (event.isPrimary) {
+        // 新手势的第一根手指：漏掉的抬起事件不能留下幽灵触点，把下一次单指当成双指。
+        // 放在交互元素判断之前：第一根手指落在按钮上时也要清。
+        // 残留捏合留下的「吞点击」和拖动标记一起复位，否则下一下点卡片打不开。
+        if (pinchRef.current || pointers.size > 0) {
+          if (suppressClickUntilRef.current === Number.POSITIVE_INFINITY) {
+            suppressClickUntilRef.current = 0
+          }
+          delete event.currentTarget.dataset.dragging
+        }
+        pointers.clear()
+        pinchRef.current = null
+      }
       const target = event.target as Element
       const primaryCardAction = target.closest('[data-canvas-card-action]')
       const interactive = target.closest(
         'button, a, input, textarea, select, [role="button"], [contenteditable="true"]',
       )
       if (interactive && interactive !== primaryCardAction) return
+      pointers.set(event.pointerId, { x: event.clientX, y: event.clientY })
+      if (pinchRef.current) return
+      if (pointers.size === 2) {
+        // 第二根手指落下：放弃单指拖动，从此刻的姿态开始双指缩放。
+        const [[idA, a], [idB, b]] = pointers.entries()
+        const rect = event.currentTarget.getBoundingClientRect()
+        const centerX = rect.left + rect.width / 2
+        const centerY = rect.top + rect.height / 2
+        pinchRef.current = {
+          ids: [idA, idB],
+          centerX,
+          centerY,
+          midX: (a.x + b.x) / 2 - centerX,
+          midY: (a.y + b.y) / 2 - centerY,
+          distance: Math.hypot(a.x - b.x, a.y - b.y),
+          transform: transformRef.current,
+        }
+        dragRef.current = null
+        suppressClickUntilRef.current = Number.POSITIVE_INFINITY
+        event.currentTarget.dataset.dragging = 'true'
+        for (const id of [idA, idB]) {
+          try {
+            event.currentTarget.setPointerCapture(id)
+          } catch {
+            /* the pointer may already be gone */
+          }
+        }
+        return
+      }
+      if (pointers.size > 2) return
       dragRef.current = {
         pointerId: event.pointerId,
         startX: event.clientX,
@@ -298,6 +378,29 @@ export function useLibraryCanvasControls({
 
   const handlePointerMove = useCallback(
     (event: ReactPointerEvent<HTMLDivElement>) => {
+      const tracked = pointersRef.current.get(event.pointerId)
+      if (tracked) {
+        tracked.x = event.clientX
+        tracked.y = event.clientY
+      }
+      const pinch = pinchRef.current
+      if (pinch) {
+        if (!pinch.ids.includes(event.pointerId)) return
+        const a = pointersRef.current.get(pinch.ids[0])
+        const b = pointersRef.current.get(pinch.ids[1])
+        if (!a || !b) return
+        event.preventDefault()
+        const next = pinchCanvasTransform(
+          pinch,
+          (a.x + b.x) / 2 - pinch.centerX,
+          (a.y + b.y) / 2 - pinch.centerY,
+          Math.hypot(a.x - b.x, a.y - b.y),
+          minScale,
+          maxScale,
+        )
+        scheduleTransform(() => next)
+        return
+      }
       const drag = dragRef.current
       if (!drag || drag.pointerId !== event.pointerId) return
       const dx = event.clientX - drag.startX
@@ -324,11 +427,40 @@ export function useLibraryCanvasControls({
         y: drag.originY + dy,
       }))
     },
-    [scheduleTransform],
+    [maxScale, minScale, scheduleTransform],
   )
 
   const finishPointer = useCallback(
     (event: ReactPointerEvent<HTMLDivElement>) => {
+      const pointers = pointersRef.current
+      pointers.delete(event.pointerId)
+      const pinch = pinchRef.current
+      if (pinch) {
+        if (!pinch.ids.includes(event.pointerId)) return
+        pinchRef.current = null
+        // 捏合松手后紧跟的那次点击不能打开卡片。
+        suppressClickUntilRef.current = performance.now() + 250
+        if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+          event.currentTarget.releasePointerCapture(event.pointerId)
+        }
+        const rest = pointers.entries().next()
+        if (!rest.done) {
+          // 剩下那根手指从当前姿态接着拖，画面不跳。
+          const [pointerId, at] = rest.value
+          dragRef.current = {
+            pointerId,
+            startX: at.x,
+            startY: at.y,
+            originX: transformRef.current.x,
+            originY: transformRef.current.y,
+            dragging: true,
+          }
+          return
+        }
+        delete event.currentTarget.dataset.dragging
+        flushCommit()
+        return
+      }
       const drag = dragRef.current
       if (!drag || drag.pointerId !== event.pointerId) return
       const wasDragging = drag.dragging
@@ -360,10 +492,9 @@ export function useLibraryCanvasControls({
   const handleWheel = useCallback(
     (event: WheelEvent) => {
       event.preventDefault()
-      const surface = surfaceRef.current
-      if (!surface) return
+      const target = event.currentTarget as HTMLElement
       if (event.ctrlKey || event.metaKey) {
-        const rect = surface.getBoundingClientRect()
+        const rect = target.getBoundingClientRect()
         const pointerX = event.clientX - rect.left - rect.width / 2
         const pointerY = event.clientY - rect.top - rect.height / 2
         const factor = Math.exp(-event.deltaY * 0.002)
@@ -387,27 +518,37 @@ export function useLibraryCanvasControls({
         }))
       }
     },
-    [maxScale, minScale, scheduleTransform, surfaceRef],
+    [maxScale, minScale, scheduleTransform],
   )
 
   useEffect(() => {
-    if (!active) return
-    const surface = surfaceRef.current
-    if (!surface) return
+    if (!active || !surface) return
     surface.addEventListener('wheel', handleWheel, { passive: false })
     return () => surface.removeEventListener('wheel', handleWheel)
-  }, [active, handleWheel, surfaceRef])
+  }, [active, handleWheel, surface])
 
+  const focusedSinceActiveRef = useRef(false)
   useEffect(() => {
-    if (!active) return
+    if (!active) {
+      focusedSinceActiveRef.current = false
+      return
+    }
+    if (!surface) return
     const frame = requestAnimationFrame(() => {
-      surfaceRef.current?.focus({ preventScroll: true })
+      // 进入画布时接管焦点；之后节点重建（换分类）只在焦点随旧节点丢到 body 时接回，
+      // 用户已经点到别处（比如分类按钮）就不抢。
+      const lost =
+        document.activeElement == null || document.activeElement === document.body
+      if (!focusedSinceActiveRef.current || lost) {
+        surface.focus({ preventScroll: true })
+      }
+      focusedSinceActiveRef.current = true
 
       // 即使还没有手势，也要画出第一帧画布。
       applyFrame(transformRef.current, true)
     })
     return () => cancelAnimationFrame(frame)
-  }, [active, applyFrame, surfaceRef])
+  }, [active, applyFrame, surface])
 
   const handleKeyDown = useCallback(
     (event: ReactKeyboardEvent<HTMLDivElement>) => {

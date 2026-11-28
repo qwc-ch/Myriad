@@ -8,7 +8,6 @@
 
 use std::collections::HashSet;
 
-use chrono::Utc;
 use myriad_tapp_contract::manifest::TappEventsManifest;
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement, TransactionTrait};
 use serde::{Deserialize, Serialize};
@@ -16,7 +15,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::services::tapp_registry::{self as shared_registry, RegistryIdentity};
+use crate::services::runtime_registry::{self as shared_registry, RegistryIdentity};
 
 const MAX_EVENT_TOPIC_BYTES: usize = 128;
 const MAX_INSTANCE_PAYLOAD_BYTES: usize = 64 * 1024;
@@ -371,7 +370,7 @@ async fn enqueue_event(
         EVENT_MAILBOX_CHANNEL,
         runtime_id,
         event,
-        Utc::now().timestamp() + 30,
+        crate::clock::now().timestamp() + 30,
     )
     .await
     .map_err(|_| EventError::Unavailable {
@@ -425,7 +424,7 @@ pub async fn publish_event(
             runtime_id: runtime.runtime_id.clone(),
         },
         payload: request.payload,
-        occurred_at: Utc::now().to_rfc3339(),
+        occurred_at: crate::clock::now().to_rfc3339(),
         dedupe_key: request.dedupe_key,
     };
 
@@ -465,7 +464,7 @@ pub async fn publish_event(
         }
 
         let delivered = deliver_event(&txn, runtime, &event).await?;
-        let expires_at = Utc::now().timestamp() + DEDUPE_TTL_SECONDS;
+        let expires_at = crate::clock::now().timestamp() + DEDUPE_TTL_SECONDS;
         shared_registry::put(
             &txn,
             EVENT_DEDUPE_NAMESPACE,
@@ -550,14 +549,14 @@ pub async fn drain_events(db: &DatabaseConnection, runtime_id: &str) -> Vec<Tapp
 
 /// Drop online presence when the SSE stream ends.
 pub async fn clear_subscription(runtime_id: &str) {
-    if let Ok(db) = shared_registry::database() {
+    if let Ok(db) = crate::services::process_db::database() {
         let _ = shared_registry::delete(&db, EVENT_PRESENCE_NAMESPACE, runtime_id).await;
     }
 }
 
 /// Disconnect one runtime's event presence (grant revoke).
 pub async fn disconnect_runtime_events(runtime_id: &str) -> bool {
-    match shared_registry::database() {
+    match crate::services::process_db::database() {
         Ok(db) => shared_registry::delete(&db, EVENT_PRESENCE_NAMESPACE, runtime_id)
             .await
             .unwrap_or(false),
@@ -566,7 +565,7 @@ pub async fn disconnect_runtime_events(runtime_id: &str) -> bool {
 }
 
 pub async fn disconnect_tapp_events(subject_id: i32, tapp_id: &str) -> usize {
-    match shared_registry::database() {
+    match crate::services::process_db::database() {
         Ok(db) => shared_registry::delete_matching(
             &db,
             EVENT_PRESENCE_NAMESPACE,
@@ -582,7 +581,7 @@ pub async fn disconnect_tapp_events(subject_id: i32, tapp_id: &str) -> usize {
 }
 
 pub async fn disconnect_all_tapp_events(owner_id: i32, tapp_id: &str) -> usize {
-    match shared_registry::database() {
+    match crate::services::process_db::database() {
         Ok(db) => shared_registry::delete_matching(
             &db,
             EVENT_PRESENCE_NAMESPACE,
@@ -701,19 +700,24 @@ mod delivery_db_tests {
     /// Connect to `MYRIAD_RUNTIME_ISOLATION_TEST_DB` inside a fresh UUID schema.
     async fn isolated_db(
         prefix: &str,
-    ) -> (
+    ) -> Option<(
         sea_orm::DatabaseConnection,
         sea_orm::DatabaseConnection,
         String,
-    ) {
+    )> {
         use sea_orm::{ConnectOptions, ConnectionTrait, Database};
-        let url = std::env::var("MYRIAD_RUNTIME_ISOLATION_TEST_DB").unwrap();
+        let url = crate::db::test_url(&["MYRIAD_RUNTIME_ISOLATION_TEST_DB"])?;
         let admin = Database::connect(&url).await.unwrap();
         let schema_name = format!("{prefix}_{}", uuid::Uuid::new_v4().simple());
+        let turn = crate::db::SCHEMA_WORK
+            .acquire()
+            .await
+            .expect("never closed");
         admin
             .execute_unprepared(&format!("CREATE SCHEMA {schema_name}"))
             .await
             .unwrap();
+        drop(turn);
         let mut options = ConnectOptions::new(url);
         options.max_connections(2).map_sqlx_postgres_opts({
             let schema_name = schema_name.clone();
@@ -721,12 +725,12 @@ mod delivery_db_tests {
         });
         let db = Database::connect(options).await.unwrap();
         db.execute_unprepared(
-            "CREATE TABLE tapp_runtime_registry (namespace VARCHAR(64) NOT NULL, \
+            "CREATE TABLE runtime_registry (namespace VARCHAR(64) NOT NULL, \
              record_id VARCHAR(160) NOT NULL, subject_id INTEGER, owner_id INTEGER, \
              tapp_id VARCHAR(255), runtime_id VARCHAR(160), payload JSONB NOT NULL, \
              expires_at BIGINT NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), \
              PRIMARY KEY (namespace, record_id)); \
-             CREATE TABLE tapp_runtime_mailbox (message_id BIGSERIAL PRIMARY KEY, \
+             CREATE TABLE runtime_mailbox (message_id BIGSERIAL PRIMARY KEY, \
              channel TEXT NOT NULL, runtime_id TEXT NOT NULL, payload JSONB NOT NULL, \
              expires_at BIGINT NOT NULL); \
              CREATE TABLE users (id INTEGER PRIMARY KEY, is_admin BOOLEAN); \
@@ -735,15 +739,20 @@ mod delivery_db_tests {
         )
         .await
         .unwrap();
-        (admin, db, schema_name)
+        Some((admin, db, schema_name))
     }
 
     async fn drop_schema(admin: &sea_orm::DatabaseConnection, schema_name: &str) {
         use sea_orm::ConnectionTrait;
+        let turn = crate::db::SCHEMA_WORK
+            .acquire()
+            .await
+            .expect("never closed");
         admin
             .execute_unprepared(&format!("DROP SCHEMA {schema_name} CASCADE"))
             .await
             .unwrap();
+        drop(turn);
     }
 
     fn runtime(runtime_id: &str, subject_id: i32) -> EventRuntime {
@@ -766,7 +775,7 @@ mod delivery_db_tests {
                 runtime_id: source.runtime_id.clone(),
             },
             payload: serde_json::json!({}),
-            occurred_at: Utc::now().to_rfc3339(),
+            occurred_at: crate::clock::now().to_rfc3339(),
             dedupe_key: None,
         }
     }
@@ -775,7 +784,7 @@ mod delivery_db_tests {
         let rows = db
             .query_all_raw(Statement::from_string(
                 DatabaseBackend::Postgres,
-                "SELECT runtime_id FROM tapp_runtime_mailbox WHERE channel = 'event' ORDER BY runtime_id",
+                "SELECT runtime_id FROM runtime_mailbox WHERE channel = 'event' ORDER BY runtime_id",
             ))
             .await
             .unwrap();
@@ -785,10 +794,11 @@ mod delivery_db_tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires a disposable MYRIAD_RUNTIME_ISOLATION_TEST_DB"]
     async fn delivery_targets_live_subscribed_presence_only() {
-        let (admin, db, schema_name) = isolated_db("events").await;
-        let live = Utc::now().timestamp() + 600;
+        let Some((admin, db, schema_name)) = isolated_db("events").await else {
+            return;
+        };
+        let live = crate::clock::now().timestamp() + 600;
         let topic = "tapp.com.example.events.changed";
         let subscribed = HashSet::from([topic.to_string()]);
         for (runtime_id, subject_id, topics, expires_at) in [
@@ -800,7 +810,7 @@ mod delivery_db_tests {
                 "rt_expired",
                 7,
                 subscribed.clone(),
-                Utc::now().timestamp() - 1,
+                crate::clock::now().timestamp() - 1,
             ),
         ] {
             register_subscription(&db, &runtime(runtime_id, subject_id), topics, expires_at)
@@ -840,13 +850,14 @@ mod delivery_db_tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires a disposable MYRIAD_RUNTIME_ISOLATION_TEST_DB"]
     async fn instance_delivery_surfaces_presence_errors() {
-        let (admin, db, schema_name) = isolated_db("events_err").await;
+        let Some((admin, db, schema_name)) = isolated_db("events_err").await else {
+            return;
+        };
         db.execute_unprepared(&format!(
-            "INSERT INTO tapp_runtime_registry (namespace, record_id, subject_id, payload, expires_at)
+            "INSERT INTO runtime_registry (namespace, record_id, subject_id, payload, expires_at)
              VALUES ('{EVENT_PRESENCE_NAMESPACE}', 'rt_bad', 7, '\"garbage\"'::jsonb, {})",
-            Utc::now().timestamp() + 600
+            crate::clock::now().timestamp() + 600
         ))
         .await
         .unwrap();
@@ -861,7 +872,7 @@ mod delivery_db_tests {
             }
         ));
 
-        db.execute_unprepared("DROP TABLE tapp_runtime_registry")
+        db.execute_unprepared("DROP TABLE runtime_registry")
             .await
             .unwrap();
         let error = deliver_event(&db, &rt, &event(EventScope::Instance, "tapp.x.y", &rt))

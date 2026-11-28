@@ -3,6 +3,7 @@
  *  Proxy stays a dumb hop. Crawler / share HTML is backend SEO, not this process.
  */
 import { Buffer } from 'node:buffer'
+import { randomBytes } from 'node:crypto'
 import { createReadStream, existsSync, statSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import http from 'node:http'
@@ -17,14 +18,29 @@ import {
   stampDocumentHtml,
   stampWebManifest,
 } from './siteBrandingStamp.mjs'
-import { STATIC_ASSET_PATTERN as ASSET_EXT, DOCUMENT_PERMISSIONS_POLICY } from './vite/constants.mjs'
+import {
+  STATIC_ASSET_PATTERN as ASSET_EXT,
+  CSP_NONCE_PLACEHOLDER,
+  DEFAULT_CSP_CONNECT_SRC,
+  DOCUMENT_PERMISSIONS_POLICY,
+  documentContentSecurityPolicy,
+  EMBED_DOCUMENT,
+  EMBED_FRAME_HEADERS,
+  isEmbedDocumentPath,
+  isRetiredPath,
+  RETIRED_PAGE_HEADERS,
+  RETIRED_PAGE_HTML,
+} from './vite/constants.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const DIST = path.resolve(process.env.DIST_DIR || path.join(HERE, '..', 'dist'))
 const PORT = Number(process.env.PORT || 1102)
 const HOST = process.env.HOST || '0.0.0.0'
 const INDEX = path.join(DIST, 'index.html')
+const EMBED = path.join(DIST, EMBED_DOCUMENT)
 const MANIFEST_NAME = 'manifest.webmanifest'
+// 不沿用 compose 里给 backend 的 CSP_CONNECT_SRC：那份默认值没有 wss，文档上会挡掉实时通话。
+const CSP_CONNECT_SRC = process.env.FRONTEND_CSP_CONNECT_SRC || DEFAULT_CSP_CONNECT_SRC
 
 const MIME = new Map([
   ['.html', 'text/html; charset=utf-8'],
@@ -48,6 +64,8 @@ const MIME = new Map([
 ])
 
 const loadBrand = createBrandLoader(process.env.BRANDING_METADATA_URL || '')
+
+const GONE_HTML = Buffer.from(RETIRED_PAGE_HTML)
 
 function requestPathname(rawUrl) {
   const pathOnly = String(rawUrl || '/').split('?')[0]
@@ -113,6 +131,11 @@ function lookup(urlPath) {
   }
 
   if (ASSET_EXT.test(urlPath)) return { status: 404 }
+  // 嵌入页用自己的文档。
+  if (isEmbedDocumentPath(urlPath)) {
+    if (!existsSync(EMBED)) return { status: 404 }
+    return { status: 200, file: EMBED, rel: EMBED_DOCUMENT, stampHtml: true, stampManifest: false }
+  }
   if (!existsSync(INDEX)) return { status: 404 }
   return {
     status: 200,
@@ -224,6 +247,16 @@ async function handle(req, res) {
     return
   }
 
+  if (isRetiredPath(urlPath)) {
+    send(res, {
+      status: 410,
+      headers: { ...RETIRED_PAGE_HEADERS, 'Content-Length': GONE_HTML.length },
+      body: GONE_HTML,
+      method,
+    })
+    return
+  }
+
   const found = lookup(urlPath)
   if (found.status !== 200) {
     send(res, { status: found.status, headers: { 'Cache-Control': 'no-cache' }, method })
@@ -241,8 +274,17 @@ async function handle(req, res) {
     const brand = await loadBrand()
     let body = raw
     if (found.stampHtml) {
+      // 嵌入页只给本站 /blog 框住，主站文档谁也不能框。
+      const embed = isEmbedDocumentPath(urlPath)
+      const nonce = randomBytes(16).toString('base64')
       headers['Permissions-Policy'] = DOCUMENT_PERMISSIONS_POLICY
-      if (brand) body = Buffer.from(stampDocumentHtml(raw.toString('utf8'), brand))
+      headers['Content-Security-Policy'] = documentContentSecurityPolicy({ nonce, embed, connectSrc: CSP_CONNECT_SRC })
+      headers['X-Frame-Options'] = embed ? 'SAMEORIGIN' : 'DENY'
+      if (embed) headers['X-Robots-Tag'] = EMBED_FRAME_HEADERS['X-Robots-Tag']
+      headers['Referrer-Policy'] = 'strict-origin-when-cross-origin'
+      let html = raw.toString('utf8').replaceAll(CSP_NONCE_PLACEHOLDER, nonce)
+      if (brand) html = stampDocumentHtml(html, brand)
+      body = Buffer.from(html)
     } else if (found.stampManifest && brand) {
       const parsed = JSON.parse(raw.toString('utf8'))
       body = Buffer.from(JSON.stringify(stampWebManifest(parsed, brand)))

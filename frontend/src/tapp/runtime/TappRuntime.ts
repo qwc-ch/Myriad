@@ -1,4 +1,3 @@
-import type { TappPlaygroundCode } from '../services/TappPlaygroundService'
 import type {
   BackgroundRequirement,
   CustomPlatformConfig,
@@ -8,13 +7,15 @@ import type {
   TappPermission,
   TappStatus,
   WidgetRegistration,
-} from '../types'
+} from '@myriad/tapp-runtime'
+import type { TappPlaygroundCode } from '../services/TappPlaygroundService'
+import { TappPermissionController } from '@myriad/tapp-runtime'
 import { getDynamicContentProvider } from '../../services/DynamicContentProvider'
 import { installFromCode, uninstallTapp } from '../services/TappInstallationApi'
 import { getTapp, listTappDetails, startTapp, stopTapp } from '../services/TappLifecycleApi'
 import { getAllWidgets, registerTappWidget, unregisterTappWidget } from '../services/TappWidgetApi'
-import { getResourceLoader } from './sandbox/resourceLoader'
-import { TappPermissionController } from './TappPermission'
+import { tappKernel } from '../tappKernel'
+import { kernelIssueText } from '../utils/kernelIssueText'
 
 type RuntimeEvent =
   | 'tapp:installed'
@@ -37,8 +38,8 @@ function runtimeError(message: string, code: string): Error {
 }
 
 function samePermissions(
-  left: TappPermission[],
-  right: TappPermission[],
+  left: readonly string[],
+  right: readonly string[],
 ): boolean {
   return (
     left.length === right.length &&
@@ -136,7 +137,7 @@ export class TappRuntime {
   static reset(): void {
     TappRuntime.instance?.dispose()
     TappRuntime.instance = null
-    getResourceLoader().clearCache()
+    tappKernel.resources.clearCache()
   }
 
   private dispose(): void {
@@ -226,6 +227,8 @@ export class TappRuntime {
             installedAt: detail.installed_at,
             lastRunAt: detail.last_run_at,
             grantedPermissions: detail.granted_permissions as TappPermission[],
+            grantedRemoteMedia: detail.granted_remote_media ?? [],
+            approvedRemoteMedia: detail.approved_remote_media,
             needsReauthorization,
             userRole,
             isTemporary: detail.is_temporary ?? false,
@@ -237,10 +240,14 @@ export class TappRuntime {
           this.installedTapps.set(detail.id, instance)
           if (
             previous &&
-            !samePermissions(
+            (!samePermissions(
               previous.grantedPermissions,
               instance.grantedPermissions,
-            )
+            ) ||
+              !samePermissions(
+                previous.grantedRemoteMedia ?? [],
+                instance.grantedRemoteMedia ?? [],
+              ))
           ) {
             permissionChanges.push(instance)
           }
@@ -327,7 +334,9 @@ export class TappRuntime {
     const validation =
       TappPermissionController.validateManifestPermissions(manifest)
     if (!validation.valid) {
-      throw new Error(`Invalid manifest: ${validation.errors.join(', ')}`)
+      throw new Error(
+        `Invalid manifest: ${validation.errors.map(kernelIssueText).join(', ')}`,
+      )
     }
 
     if (this.installedTapps.has(manifest.id)) {
@@ -351,6 +360,8 @@ export class TappRuntime {
       installedAt: detail.installed_at,
       lastRunAt: detail.last_run_at,
       grantedPermissions: backendPerms,
+      grantedRemoteMedia: detail.granted_remote_media ?? [],
+      approvedRemoteMedia: detail.approved_remote_media,
       needsReauthorization: detail.needs_reauthorization ?? false,
       userRole,
       isTemporary: detail.is_temporary ?? result.isTemporary ?? false,
@@ -361,7 +372,7 @@ export class TappRuntime {
 
     this.installedTapps.set(manifest.id, instance)
 
-    getResourceLoader().clearCache(manifest.id)
+    tappKernel.resources.clearCache(manifest.id)
 
     await this.syncFromBackend(true)
     this.assertActive()
@@ -403,7 +414,7 @@ export class TappRuntime {
         }
       }
 
-      getResourceLoader().clearCache(tappId)
+      tappKernel.resources.clearCache(tappId)
       this.dropStoppedTappHostState(tappId)
 
       this.installedTapps.delete(tappId)
@@ -517,9 +528,14 @@ export class TappRuntime {
   private getEffectiveBackgroundRequirements(
     tappId: string,
   ): Set<BackgroundRequirement> {
-    return new Set(
+    const requirements = new Set(
       this.manifestBackgroundRequirements.get(tappId) ?? [],
     ).union(new Set(this.backgroundRequirements.get(tappId) ?? []))
+    // 游客没有通知中心，Tapp 通知无处投递；只为通知常驻是空转。
+    if (this.installedTapps.get(tappId)?.userRole === 'guest') {
+      requirements.delete('notification')
+    }
+    return requirements
   }
 
   async stopTapp(tappId: string): Promise<void> {
@@ -560,7 +576,7 @@ export class TappRuntime {
   }
 
   clearCodeCache(tappId?: string): void {
-    getResourceLoader().clearCache(tappId)
+    tappKernel.resources.clearCache(tappId)
   }
 
   async refreshTapp(tappId: string): Promise<void> {

@@ -41,7 +41,6 @@
   "nav": {
     "home": "Start",
     "library": "Bibliothek",
-    "reports": "Plattformberichte",
     "config": "Einstellungen",
     "login": "Anmelden",
     "backToHome": "Zurück zum Start",
@@ -63,8 +62,9 @@
     "book": "Bücher",
     "showBook": "Bücher zeigen",
     "expandFilters": "Filter aufklappen",
-    "phantasi": "Journal",
-    "phantasiReading": "Journal",
+    "phantasi": "Blog",
+    "phantasiReading": "Blog",
+    "studio": "Studio",
     "agent": "Agent",
     "tapp": "Tapp-Apps",
     "openTapp": "Tapp-Apps öffnen"
@@ -131,7 +131,7 @@
     "steps": {
       "nav": {
         "title": "Navigation",
-        "body": "Wechseln Sie zwischen Start, Bibliothek, Journal, Plattformberichten und Tapp-Apps."
+        "body": "Wechseln Sie zwischen Start, Bibliothek, Blog, Plattformberichten und Tapp-Apps."
       },
       "home-grid": {
         "title": "Widget-Raster",
@@ -181,22 +181,6 @@
         "title": "Bedienfeld",
         "body": "Aussehen, Animation und Sprache. Systemeinstellungen öffnen. Musik auf dieser Website abspielen. Zwischen Steuerung und Hinweisen wechseln."
       },
-      "journal-search": {
-        "title": "Suche",
-        "body": "Filtere die angezeigten Inhalte nach Stichwort. Das Tastatursymbol zeigt die Tastenkürzel."
-      },
-      "journal-sources": {
-        "title": "Quellen",
-        "body": "Durchsuche Feeds oder befreundete Websites. Wähle eine Quelle, um ihre Inhalte anzuzeigen."
-      },
-      "journal-articles": {
-        "title": "Artikel",
-        "body": "Klicke auf eine Artikelkarte, um den Reader zu öffnen."
-      },
-      "journal-notes": {
-        "title": "Notizen",
-        "body": "Durchsuche deine Notizen und klicke auf eine Karte, um sie zu öffnen."
-      },
       "library-filters": {
         "title": "Filter",
         "body": "Filtern nach Alle, Spiele, Videos, Musik, Anime, Serien oder Bücher. Wenn eingeklappt, Bibliothek erneut öffnen."
@@ -216,22 +200,6 @@
       "library-canvas": {
         "title": "Fläche",
         "body": "Die unendliche Fläche zoomen oder zur Mitte zurücksetzen."
-      },
-      "reports-status": {
-        "title": "Statusleiste",
-        "body": "Wechselt auf dieser Seite durch Plattform- und Wiedergabestatus."
-      },
-      "reports-play": {
-        "title": "Abspielen",
-        "body": "Vorhandene Berichte nacheinander abspielen."
-      },
-      "reports-cards": {
-        "title": "Plattformkarten",
-        "body": "Eine Karte pro Plattform. Einen vorhandenen Bericht öffnen."
-      },
-      "reports-cards-owner": {
-        "title": "Plattformkarten",
-        "body": "Eine Karte pro Plattform. Einen vorhandenen Bericht öffnen oder hier erzeugen."
       },
       "tapp-store-entry": {
         "title": "Store",
@@ -543,19 +511,15 @@
     "tappShortcut": "Tapp-Verknüpfung",
     "gamePresence": "HoYoverse-Spielkarte",
     "visitorStats": "Besucherstatistik",
-    "phantasiFeatured": "Journal",
     "githubRepos": "GitHub-Repos",
     "githubReposField": "Repository",
     "githubReposFieldHint": "GitHub-URL oder owner/repo",
     "library": "Bibliothek",
-    "dataReport": "Plattformberichte",
     "multiPlatformAggregation": "Inhalte mehrerer Plattformen an einem Ort",
-    "dualLayerAnalysis": "Profile und Einblicke je Plattform",
     "libraryFeature": "Spiele, Filme und Musik an einem Ort",
-    "platformProfile": "Plattformprofile und Berichte erzeugen",
-    "phantasiReading": "Journal",
-    "phantasiDesc": "RSS-Abo",
-    "phantasiFeature": "Mehrere Quellen, KI-Hilfe",
+    "phantasiReading": "Blog",
+    "phantasiDesc": "Öffentliche Notizen",
+    "phantasiFeature": "Beiträge und Links",
     "tappApps": "Tapp-Apps",
     "tappDesc": "Erweiterungen",
     "tappFeature": "Widgets, Werkzeuge, Erweiterungen"
@@ -563,9 +527,9 @@
   "friendLinksWidget": {
     "siteCount": "{count, plural, one {# Seite} other {# Seiten}}",
     "emptyTitle": "Noch keine Freundelinks",
-    "emptyDescription": "In Journal hinzufügen",
+    "emptyDescription": "In Studio hinzufügen",
     "loadFailed": "Freundelinks sind gerade nicht verfügbar",
-    "openPhantasi": "Freundelinks in Journal ansehen",
+    "openPhantasi": "Freundelinks in Blog ansehen",
     "visitSite": "{name} besuchen",
     "samplePersonalBlog": "Blog einer Freundin",
     "sampleLifeAndNotes": "Leben und Notizen",
@@ -667,8 +631,8 @@
     "emptyLibrary": "Bibliothek ist leer. Zuerst Plattformdaten in den Einstellungen holen",
     "loadFailed": "Bibliothek ließ sich nicht laden.",
     "emptyCategory": "Nichts in dieser Kategorie, eine andere versuchen",
-    "canvasPanHint": "Karten oder Leerraum ziehen · Pfeiltasten schieben · + / − zoomen · 0 setzt zurück",
-    "canvasPanHintMobile": "Karten oder Leerraum ziehen · Seitenschalter zum Zoomen und Zurücksetzen",
+    "canvasPanHint": "Karten oder Leerraum ziehen · Pfeiltasten schieben · + / − oder Strg/⌘+Mausrad zoomen · 0 setzt zurück",
+    "canvasPanHintMobile": "Karten oder Leerraum ziehen · Mit zwei Fingern zoomen · Seitenschalter zum Zoomen und Zurücksetzen",
     "canvasDismissHint": "Flächen-Tipps für diese Sitzung ausblenden",
     "canvasResetView": "Zur Mitte",
     "canvasZoomIn": "Vergrößern",
@@ -692,10 +656,21 @@
     "statusOnHold": "Pausiert",
     "statusDropped": "Abgebrochen"
   },
-  "reports": {
-    "title": "Datenberichte"
-  },
   "agentPanel": {
+    "away": {
+      "toWork": "Zum Arbeitsmodus",
+      "elsewhere": "Sie wohnt auf „{name}“; sprich auf diesem Mac mit ihr. Der Arbeitsmodus hier funktioniert weiter: Das ist der einfache Assistent, ohne sie.",
+      "elsewhereUnknown": "Sie wohnt auf einem anderen Gerät; sprich dort mit ihr. Der Arbeitsmodus hier funktioniert weiter: Das ist der einfache Assistent, ohne sie.",
+      "moving": "Sie zieht gerade um: Bis der Umzug fertig oder abgebrochen ist, hat sie kein Ende.",
+      "vacant": "Sie ist jetzt nicht auf dieser Website.",
+      "movedOut": "Sie ist von dieser Website ausgezogen.",
+      "member": "Sie ist jetzt nicht auf dieser Website.",
+      "mindElsewhere": "Sie ist gerade auf „{name}“.",
+      "mindElsewhereUnknown": "Sie ist gerade auf einem anderen deiner Geräte.",
+      "mindElsewhereLeave": "Sie ist gerade auf „{name}“; was du hier sagst, sieht sie dort.",
+      "mindElsewhereLeaveUnknown": "Sie ist gerade auf einem anderen deiner Geräte; was du hier sagst, sieht sie dort.",
+      "mindBack": "Sie ist gerade hierher zurückgekommen und holt noch nach, was sie auf deinem anderen Gerät geschrieben hat; gleich ist es so weit."
+    },
     "status": {
       "idle": "Bereit",
       "listening": "Hört zu",
@@ -715,10 +690,9 @@
       "routes": {
         "home": "Start",
         "library": "Bibliothek",
-        "phantasi": "Journal",
-        "reports": "Berichte",
         "config": "Einstellungen",
         "tapp": "Tapp",
+        "studio": "Studio",
         "other": "diese Seite"
       }
     },
@@ -734,19 +708,36 @@
       "translateSelection": "Übersetze diesen Abschnitt ins Deutsche: \"{text}\""
     },
     "inputPlaceholder": "Fragen Sie etwas…",
+    "residentPlaceholder": "Sag, wie diese Notiz geändert werden soll …",
     "chatPlaceholder": "Mit ihm sprechen…",
     "mode": {
-      "label": "Modus",
-      "work": "Hilfe",
-      "chat": "Chat",
-      "shortcut": "Tab"
+      "work": "Hilfe"
+    },
+    "pieces": {
+      "title": "Abgegeben",
+      "label": "#{number}: {asked}",
+      "kicker": "Aufgabe",
+      "doing": "Läuft",
+      "confirming": "Wartet auf dein OK",
+      "waiting": "Wartet auf deine Antwort",
+      "done": "Erledigt",
+      "stopped": "Gestoppt",
+      "failed": "Hat nicht geklappt",
+      "stop": "Nur das stoppen",
+      "answer": "Antworten",
+      "answerPlaceholder": "Hierauf antworten",
+      "backToHer": "Zurück zum Gespräch"
     },
     "intention": {
       "kicker": "Mir ist etwas aufgefallen",
       "accept": "Kümmere dich drum",
       "continue": "Weiter",
       "dismiss": "Nicht jetzt",
-      "failed": "Das ist nicht durchgegangen. Bitte erneut versuchen."
+      "failed": "Das ist nicht durchgegangen. Bitte erneut versuchen.",
+      "onMac": "Auf deinem Mac",
+      "sentToMac": "An deinen Mac übergeben",
+      "macUnavailable": "Dein Mac ist nicht verbunden oder lässt keine Aufträge der Website zu.",
+      "macBusy": "Dein Mac erledigt gerade etwas anderes. Versuch es danach noch einmal."
     },
     "workOffer": {
       "kicker": "Hilfe",
@@ -758,6 +749,12 @@
       "kicker": "Stimmung"
     },
     "send": "Senden",
+    "search": {
+      "label": "Suche auf der Website",
+      "placeholder": "Auf der Website suchen…",
+      "posts": "Beiträge",
+      "library": "Bibliothek"
+    },
     "attach": {
       "kind": "Datei",
       "add": "Anhang hinzufügen",
@@ -768,15 +765,30 @@
       "fallback": "{names} angehängt"
     },
     "expand": "Gespräch öffnen",
+    "collapse": "Unterhaltung einklappen",
+    "confirm": {
+      "run": "„{name}“ ausführen?",
+      "saveNote": "Diese Änderungen in „{title}“ speichern?",
+      "untitled": "Unbenannte Notiz",
+      "yes": "Bestätigen",
+      "no": "Lieber nicht",
+      "before": "Vorher",
+      "after": "Nachher",
+      "title": "Titel",
+      "topic": "Kategorie",
+      "body": "Text",
+      "empty": "(leer)",
+      "more": "{count} weitere Änderungen werden mitgespeichert",
+      "noChange": "Dieses Speichern ändert den Inhalt nicht",
+      "details": "Genaue Argumente anzeigen"
+    },
     "accessDenied": "Dafür fehlen Ihnen die Rechte.",
     "answerFailed": "Antwort fehlgeschlagen: {error}",
-    "askArael": "Agent fragen",
     "cancelFailed": "Aufgabe ließ sich nicht abbrechen.",
     "errorWithDetail": "Fehler: {error}",
     "executionFailed": "Ausführung fehlgeschlagen",
     "failReason": "Fehler: {reason}",
     "interrupted": "Unterbrochen",
-    "loginRequiredHint": "Anmelden, um mit Agent zu chatten. Als Gast nur ansehen.",
     "requestTimeout": "Anfrage abgelaufen oder unterbrochen",
     "streamError": "Antwortstrom ließ sich nicht lesen",
     "taskCompleted": "Aufgabe erledigt",
@@ -789,8 +801,36 @@
     "confirmRemoveSession": "Dieses Gespräch löschen?",
     "copy": "Kopieren",
     "copied": "Kopiert",
+    "typing": "Schreibt…",
     "retry": "Nochmal",
     "zoomImage": "Größer ansehen",
+    "saidOn": "Auf „{name}“",
+    "saidOnUnknown": "Auf einem anderen deiner Geräte",
+    "leftRead": "Gelesen",
+    "reacted": "Hat mit {emoji} reagiert",
+    "pictures": "(hat {count} Bilder geschickt)",
+    "forgetLine": "Vergessen",
+    "confirmForgetLine": "Sie vergisst diesen Satz und was sie daraus behalten hat; beim Synchronisieren auf allen Geräten.",
+    "card": {
+      "moved": "Diese Karte wurde aktualisiert – siehe weiter unten",
+      "chose": "„{label}“ gewählt",
+      "answered": "Bereits beantwortet",
+      "failed": "Nicht gesendet. Versuch es noch einmal.",
+      "closed": "Diese Karte ist abgeschlossen",
+      "stale": "Die Karte hat sich gerade geändert; das ist die neueste",
+      "because": "Gestützt auf Fakt {n}",
+      "view": "Einschätzung",
+      "states": {
+        "working": "Läuft",
+        "waiting_owner": "Wartet auf dich",
+        "finished": "Fertig",
+        "stuck": "Festgefahren",
+        "waiting_checks": "Wartet auf Prüfungen",
+        "waiting_program": "Wartet auf ein anderes Programm",
+        "waiting_session": "Wartet auf Rückmeldung",
+        "quiet": "Länger ruhig"
+      }
+    },
     "closeImage": "Schließen",
     "newSession": "Neues Thema",
     "stop": "Stopp",
@@ -840,7 +880,15 @@
       "refreshDesc": "Liste neu laden",
       "enableTask": "„{name}“ ein- oder ausschalten",
       "memoryContent": "Inhalt",
-      "confirmRemoveMemory": "Diese Erinnerung löschen? Beim nächsten Handeln wird sie nicht mehr genutzt.",
+      "confirmRemoveMemory": "Diese Erinnerung löschen? Ihre früheren Fassungen und die Worte, aus denen sie stammt (diese Zeilen des Chats oder der Chat jenes Tages), werden mitgelöscht und lassen sich nicht wiederherstellen.",
+      "confirmMemory": "Bestätigen",
+      "confirmMemoryHint": "Ab jetzt bei der Arbeit nutzen",
+      "memoryScopes": { "her": "Ihre eigenen", "person": "Über Personen", "group": "In Gruppen" },
+      "memoryCategories": { "experience": "Ihr Erlebnis", "view": "Ihre Sicht", "day": "Ihr Tag", "chat": "Aus dem Chat", "note": "Kürzlich gesagt", "event": "Etwas Geschehenes", "lookup": "Nachgeschlagen", "import": "Importiert", "playing": "Was gespielt wird", "game": "Zusammen gespielt", "bit": "Insider", "thread": "Was sie sich vorgenommen hat", "work": "Arbeitslektion", "done": "Für sie erledigt", "tried": "Arbeitslektion auf Probe", "stranger": "Notiz zu Außenstehenden", "learned": "In der Gruppe gehört", "self": "Wer sie zuletzt war", "corrected": "Korrigiert worden", "question": "Was sie wissen will", "other": "Sonstiges" },
+      "memoryOwnerHer": "Sie selbst",
+      "memoryOwnerUser": "Nutzer {id}",
+      "memoryOwnerGroup": "{platform}-Gruppe {id}",
+      "memoryAbout": "über {name}",
       "taskName": "Name",
       "taskAction": "Was zu tun ist",
       "taskActionHint": "Die Anweisung, die zur Zeit ausgeführt wird — wie wenn Sie selbst fragen.",
@@ -880,6 +928,40 @@
       "did": {
         "navigate": "Habe gerade für Sie navigiert",
         "phantasi_open_article": "Habe gerade einen Artikel geöffnet"
+      }
+    },
+    "herTime": {
+      "listening": "Hört „{title}“",
+      "reading": "Liest „{title}“",
+      "join": "Mithören",
+      "together": "Ihr hört gemeinsam",
+      "daydream": "Tagträumt",
+      "wander_the_site": "Streift durch die Seite",
+      "reread_old_chats": "Liest alte Chats"
+    },
+    "her": {
+      "title": "Was sie gerade macht",
+      "lately": "Was sie zuletzt gemacht hat",
+      "wants": "Was sie sich wünscht",
+      "puzzles": "Ihre Turtle-Soup-Rätsel",
+      "play": "Spielen",
+      "playedByYou": "Schon gespielt",
+      "playedCount": "{played} gespielt, {solved} gelöst",
+      "unplayed": "Noch niemand hat es gespielt",
+      "empty": "Sie hat in letzter Zeit noch nicht viel gemacht",
+      "loadFailed": "Konnte nicht laden, was sie zuletzt gemacht hat",
+      "askToPlay": "Lass uns dein Turtle-Soup-Rätsel spielen: {surface}",
+      "foundOut": "Nachgeforscht: {title}",
+      "kinds": {
+        "song": "{title} gehört",
+        "note": "{title} gelesen",
+        "chapter": "{title} gelesen"
+      },
+      "reactions": {
+        "moved": "hat sie berührt",
+        "liked": "gefiel ihr",
+        "fine": "war okay",
+        "not_for_me": "nicht ihr Ding"
       }
     }
   },
@@ -1061,7 +1143,6 @@
       "portraitEditFailed": "Porträt ließ sich nicht anpassen. Erneut versuchen.",
       "portraitEditNeedsNotes": "Sagen, was sich ändern soll, bevor dieses Porträt an das Modell geht.",
       "portraitGenerateFailed": "Hauptporträt ließ sich nicht erzeugen. Erneut versuchen.",
-      "imageProviderInvalidResponse": "Der Bildanbieter hat ein Ergebnis geliefert, das sich nicht lesen ließ.",
       "portraitLoadFailed": "Hauptporträt ließ sich nicht laden",
       "portraitFinish": "Weiter: sie bewegen"
     }
@@ -1346,6 +1427,21 @@
     "feishuUnpair": "Unpair",
     "feishuUnpairConfirm": "This Feishu account will no longer be able to drive your Agent. Unpair?",
     "feishuUnpairFailed": "Could not unpair Feishu.",
+    "onebotPairingTitle": "OneBot Work",
+    "onebotPairingHint": "Generate a one-time code and send it to the QQ account connected to SnowLuma. This is not QQ login.",
+    "onebotPairingLoadFailed": "OneBot pairing status could not load.",
+    "onebotPairingIssueFailed": "The pairing code could not be generated.",
+    "onebotPairingCopyFailed": "The pairing code could not be copied.",
+    "onebotPairingGenerateHint": "Not paired yet. Generate a code and send it to that QQ account.",
+    "onebotPairingSendCode": "Send this code in a private chat to that QQ account.",
+    "onebotGenerateCode": "Generate code",
+    "onebotRefreshCode": "Regenerate",
+    "onebotCopyCode": "Copy",
+    "onebotPaired": "Paired",
+    "onebotNotPaired": "Not paired",
+    "onebotUnpair": "Unpair",
+    "onebotUnpairConfirm": "This QQ account will no longer drive your Agent. Unpair?",
+    "onebotUnpairFailed": "OneBot pairing could not be removed.",
     "pairingExpiresAt": "Valid until {time}",
     "pairingExpired": "This pairing code expired. Generate a new one.",
     "pairingOpenBot": "Open bot",
@@ -1365,6 +1461,10 @@
     "canPlace": "Platzierbar",
     "prevPage": "Vorherige Seite",
     "nextPage": "Nächste Seite",
+    "pagerLabel": "Inhalt wechseln",
+    "goToPage": "Seite {page} von {total}",
+    "pauseRotation": "Automatischen Wechsel pausieren",
+    "resumeRotation": "Automatischen Wechsel fortsetzen",
     "widgetSettings": "Widget-Einstellungen",
     "longPressToEdit": "Widget lange drücken zum Einrichten",
     "createSticker": "Sticker anlegen"
@@ -1403,70 +1503,22 @@
       "lol",
       "Nostalgie",
       "Tränen"
-    ]
-  },
-  "reportsPage": {
-    "neteaseMusic": "NetEase",
-    "bilibili": "Bilibili",
-    "steam": "Steam",
-    "github": "GitHub",
-    "casualPlayer": "Gelegenheitsspieler",
-    "core": "Kern",
-    "active": "Aktiv",
+    ],
     "library": "BIBLIOTHEK",
     "playtime": "SPIELZEIT",
     "commits": "Commits",
     "repos": "Repos",
-    "stars": "Stars",
     "fans": "Fans",
     "lists": "Listen",
-    "noPlatformReports": "Keine Plattformberichte vorhanden",
-    "allPlaybackComplete": "Wiedergabe aller Plattformen fertig",
-    "getTokenFailed": "Sicherheits-Token nicht verfügbar",
-    "refreshingReport": "{platform}-Bericht wird aktualisiert...",
-    "reportRefreshSuccess": "{platform}-Bericht aktualisiert!",
-    "reportRefreshNoData": "Bericht aktualisiert, aber keine neuen Daten gefunden",
-    "refreshReportFailed": "{platform}-Bericht ließ sich nicht aktualisieren",
-    "adminOnlyGenerate": "Nur Admins können Berichte erzeugen",
-    "generateFailed": "Erzeugen fehlgeschlagen",
-    "generateFailedRetry": "Erzeugen fehlgeschlagen, bitte erneut versuchen",
-    "generateNeedData": "Diese Plattform hat noch keine nutzbaren Daten. Zuerst holen, dann den Bericht erzeugen.",
-    "generateEmptySummary": "Zu wenig Plattformdaten für einen Bericht. Zuerst mehr Inhalt synchronisieren.",
-    "close": "Schließen",
-    "aiSummary": "KI-Kurztext",
-    "noEnabledPlatforms": "Noch keine Datenplattformen eingeschaltet",
-    "noEnabledPlatformsDesc": "Mindestens eine Datenplattform in den Einstellungen einschalten, damit hier Karten erscheinen.",
-    "platformReport": "Plattformberichte",
-    "stagePlaying": "Bühne spielt",
-    "stagePaused": "Bühne pausiert",
-    "heroStage": "Bühne",
-    "tipNoReports": "Noch keine Berichte",
-    "tipNoReportsSub": "Zuerst einen Plattformbericht erzeugen",
-    "playAllReports": "Alle Plattformberichte abspielen",
-    "refreshing": "Aktualisieren...",
-    "refreshCurrentReport": "Aktuellen Bericht aktualisieren",
-    "continuePlay": "Weiter",
-    "pause": "Pause",
-    "closeStage": "Bühne schließen",
-    "clickToGenerate": "Zum Erzeugen klicken",
-    "noReport": "Kein Bericht",
-    "anime": "Anime",
-    "tvSeries": "Serien",
-    "video": "Video",
-    "game": "Spiel",
-    "music": "Musik",
-    "content": "Inhalt",
-    "dataEcho": "Datenecho",
-    "deepInsight": "Tiefer Blick",
-    "unknownPlatform": "Unbekannte Plattform",
-    "generate": "Erzeugen",
     "tenThousandSuffix": "×10k",
     "bangumiDone": "Fertig",
     "bangumiDoing": "Dabei",
     "bangumiWish": "Merkliste",
     "malDone": "Abgeschlossen",
     "malDoing": "Dabei",
-    "malWish": "Geplant"
+    "malWish": "Geplant",
+    "generateNeedData": "Diese Plattform hat noch keine nutzbaren Daten. Zuerst holen, dann den Bericht erzeugen.",
+    "generateEmptySummary": "Zu wenig Plattformdaten für einen Bericht. Zuerst mehr Inhalt synchronisieren."
   },
   "dataManagement": {
     "fetchResult": {
@@ -1510,6 +1562,8 @@
     "clearCache": "Cache leeren",
     "dataManagementTitle": "Datenverwaltung",
     "dataManagementDesc": "Plattformdaten und Smart-Filter-Cache verwalten",
+    "platformReport": "Plattformbericht",
+    "platformReportDesc": "Bericht für diese Plattform aus den vorhandenen Daten erstellen",
     "rawData": "Rohdaten",
     "noData": "Keine Daten",
     "smartFilter": "Smart-Filter",
@@ -1658,7 +1712,7 @@
   },
   "platformCard": {
     "clickToSocial": "Profil öffnen",
-    "clickToReport": "Berichte öffnen",
+    "clickToReport": "Bericht abspielen",
     "settingsTitle": "Klickaktion",
     "longPressHint": "Halten zum Einstellen"
   },
@@ -1754,6 +1808,115 @@
     "ytViews": "Aufrufe",
     "ytVideos": "Videos",
     "ytEmptyChannel": "Öffentlicher Kanal verknüpft — noch keine Uploads"
+  },
+  "reportStage": {
+    "title": "Berichtsbühne",
+    "play": "Abspielen",
+    "pause": "Pause",
+    "replay": "Noch einmal",
+    "playAll": "Alle Plattformen nacheinander",
+    "playAllOn": "Spielt alle",
+    "chapterOf": "Akt {current} von {total}",
+    "echo": "Datenecho",
+    "insight": "Tiefer Einblick",
+    "empty": "Für diese Plattform gibt es noch keinen Bericht",
+    "generate": "Bericht erstellen",
+    "regenerate": "Neu erstellen",
+    "generating": "Wird erstellt…",
+    "generateFailed": "Der Bericht konnte nicht erstellt werden",
+    "generated": "Bericht für {platform} aktualisiert",
+    "finished": "Das war’s",
+    "nextLine": "Klicken für den nächsten Satz",
+    "playWork": "„{title}“ abspielen",
+    "openWork": "„{title}“ auf der Originalseite öffnen",
+    "platforms": "Plattformen",
+    "styleStale": "Der Stil hat sich geändert. Neu erstellen, um ihn zu übernehmen.",
+    "settings": "Berichtseinstellungen",
+    "expiryEnabled": "Berichtsablauf aktivieren",
+    "expiryEnabledDesc": "Wenn aus, bleiben vorhandene und neu erzeugte Berichte verfügbar",
+    "autoRegenerate": "Nach Ablauf neu erzeugen",
+    "autoRegenerateDesc": "Veraltete Plattformberichte anzeigen und im Hintergrund neu erzeugen",
+    "expiryDays": "Ablauffrist",
+    "expiryDaysUnit": "Tage",
+    "expiryDaysHint": "1–365 Tage wählen. Neu erzeugte Berichte nutzen diese Lebensdauer.",
+    "settingsSaved": "Berichtseinstellungen gespeichert",
+    "settingsLoadFailed": "Berichtseinstellungen konnten nicht geladen werden",
+    "settingsSaveFailed": "Berichtseinstellungen konnten nicht gespeichert werden.",
+    "style": "Berichtsstil",
+    "styleHint": "Nur wie der Text geschrieben ist: wer spricht, Ton, Länge und Reihenfolge der Akte. Eine Änderung greift erst nach dem Neuerstellen.",
+    "styleCurrent": "Aktiv",
+    "styleUse": "Verwenden",
+    "styleNew": "Neuer Stil",
+    "styleEdit": "Bearbeiten",
+    "styleCopy": "Duplizieren",
+    "styleDelete": "Löschen",
+    "styleDeleteConfirm": "Zum Löschen erneut klicken",
+    "styleSaved": "Stil gespeichert",
+    "styleSaveFailed": "Stil konnte nicht gespeichert werden",
+    "styleDeleted": "„{name}“ gelöscht",
+    "styleSwitched": "Jetzt mit „{name}“. Neu erstellen, um es anzuwenden.",
+    "styleLoadFailed": "Stile konnten nicht geladen werden",
+    "styleName": "Name",
+    "styleVoice": "Wer spricht",
+    "voiceNarrator": "Ein Beobachter",
+    "voiceOwner": "Der Betreiber selbst",
+    "styleLength": "Länge",
+    "lengthShort": "Kurz",
+    "lengthStandard": "Mittel",
+    "lengthLong": "Lang",
+    "styleChapters": "Akte und Reihenfolge",
+    "styleChaptersHint": "Mindestens ein Akt. Mit den Pfeilen umsortieren.",
+    "moveUp": "Nach oben",
+    "moveDown": "Nach unten",
+    "styleTone": "Ton",
+    "styleTonePlaceholder": "Zum Beispiel: ruhig, ohne Ausrufezeichen",
+    "styleAvoid": "Zu vermeidende Wendungen",
+    "styleAvoidHint": "Eine pro Zeile",
+    "styleSample": "Beispieltext",
+    "styleSampleHint": "Nur für den Rhythmus, wird nie übernommen",
+    "styleTry": "Einen Akt probeschreiben",
+    "styleTrying": "Schreibe…",
+    "styleTryHint": "Schreibt einen Akt für die aktuelle Plattform. Nichts wird gespeichert; ein Modellaufruf wird verbraucht.",
+    "styleTryResult": "Probe",
+    "styleSave": "Speichern",
+    "styleCancel": "Abbrechen",
+    "copyOf": "{name} Kopie",
+    "styleLimit": "Höchstens {n} eigene Stile",
+    "charCount": "{n}/{max}",
+    "builtinStyles": {
+      "default": {
+        "name": "Standard",
+        "desc": "Im eigenen Ton jeder Plattform"
+      },
+      "plain": {
+        "name": "Sachlich",
+        "desc": "Nüchtern wie eine Museumstafel, ohne Witze"
+      },
+      "diary": {
+        "name": "In eigenen Worten",
+        "desc": "Eine kurze Notiz des Betreibers an Besucher, in der Ich-Form"
+      },
+      "sketch": {
+        "name": "Skizze",
+        "desc": "Kurze Zeilen, eine Idee je Zeile, etwas trocken"
+      }
+    },
+    "chapters": {
+      "portrait": "Porträt",
+      "taste": "Geschmack",
+      "rhythm": "Rhythmus",
+      "highlight": "Höhepunkt",
+      "contrast": "Kontrast",
+      "closing": "Zum Schluss"
+    },
+    "chapterMeanings": {
+      "portrait": "Wer das ist, in einem Strich",
+      "taste": "Was gefällt, mit echten Namen",
+      "rhythm": "Wie oft, wie tief, wie lange",
+      "highlight": "Das eine, das heraussticht",
+      "contrast": "Was nicht zum Rest passt",
+      "closing": "Eine kurze letzte Zeile, keine Zusammenfassung"
+    }
   },
   "socialNetworkWidget": {
     "fillPlatformName": "Bitte Plattformname eingeben",

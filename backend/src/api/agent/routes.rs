@@ -12,6 +12,12 @@ pub fn create_agent_routes(app_state: crate::state::AppState) -> Router<crate::s
     use axum::middleware::from_fn_with_state;
 
     Router::<crate::state::AppState>::new()
+        // 她的节点页（站长）：每个受众的节点、一个节点，删、改名、取消意图、听说
+        .merge(super::memory_nodes::routes(app_state.clone()))
+        // 把节点之前记下的搬上节点（站长）：只数不写或真搬，每次的记录
+        .merge(super::memory_migration::routes(app_state.clone()))
+        // 她放到站长面前的卡：站长在网页上答（站长）
+        .merge(super::cards::routes(app_state.clone()))
         // 健康检查（公开）
         .route("/health", get(health))
         // 队列状态（需要认证）
@@ -86,6 +92,15 @@ pub fn create_agent_routes(app_state: crate::state::AppState) -> Router<crate::s
                     middleware::auth::auth_middleware,
                 )),
         )
+        // 访客看的人设：名字和人设正文里能给人看的那几项（公开）
+        .route("/persona/public", get(super::persona::get_public_persona))
+        .route(
+            "/persona/history",
+            get(super::persona::get_persona_history).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::auth::auth_middleware,
+            )),
+        )
         .route(
             "/wardrobe/{outfit_id}/face",
             get(super::persona::get_wardrobe_face).route_layer(from_fn_with_state(
@@ -141,6 +156,29 @@ pub fn create_agent_routes(app_state: crate::state::AppState) -> Router<crate::s
             )),
         )
         .route(
+            "/doing",
+            get(super::persona::get_doing).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::auth::auth_middleware,
+            )),
+        )
+        // 她独自做事时，脸上怎么演（由导演决定）
+        .route(
+            "/doing/acting",
+            post(super::persona::post_doing_acting).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::auth::auth_middleware,
+            )),
+        )
+        // 她最近：读了听了什么、想要的、她出的汤（社区成员）
+        .route(
+            "/her",
+            get(super::persona::get_her).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::auth::auth_middleware,
+            )),
+        )
+        .route(
             "/addressee/music-listening",
             post(super::persona::post_music_listening).route_layer(from_fn_with_state(
                 app_state.clone(),
@@ -176,14 +214,6 @@ pub fn create_agent_routes(app_state: crate::state::AppState) -> Router<crate::s
                 middleware::auth::auth_middleware,
             )),
         )
-        // 处理自然语言请求（需要认证）
-        .route(
-            "/process",
-            post(process).route_layer(from_fn_with_state(
-                app_state.clone(),
-                middleware::auth::auth_middleware,
-            )),
-        )
         // 流式处理请求（带实时进度更新）
         .route(
             "/process/stream",
@@ -210,14 +240,6 @@ pub fn create_agent_routes(app_state: crate::state::AppState) -> Router<crate::s
                     app_state.clone(),
                     middleware::auth::auth_middleware,
                 )),
-        )
-        // 提供澄清（需要认证）
-        .route(
-            "/clarify",
-            post(clarify).route_layer(from_fn_with_state(
-                app_state.clone(),
-                middleware::auth::auth_middleware,
-            )),
         )
         // 执行追踪列表（需要认证）
         .route(
@@ -289,6 +311,13 @@ pub fn create_agent_routes(app_state: crate::state::AppState) -> Router<crate::s
                 middleware::auth::auth_middleware,
             )),
         )
+        .route(
+            "/session/heard-cut-off",
+            post(mark_heard_cut_off).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::auth::auth_middleware,
+            )),
+        )
         // 向当前会话注入转向指令（需要认证）
         .route(
             "/session/steer",
@@ -346,10 +375,49 @@ pub fn create_agent_routes(app_state: crate::state::AppState) -> Router<crate::s
                 middleware::auth::auth_middleware,
             )),
         )
+        // 面板上次说话的那段对话：刷新或换设备时接回
+        .route(
+            "/panel-chat",
+            get(panel_chat).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::auth::auth_middleware,
+            )),
+        )
         // 获取会话消息
         .route(
             "/sessions/{session_id}/messages",
             get(get_session_messages).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::auth::auth_middleware,
+            )),
+        )
+        // 让她忘掉一句话（连同由它记下的事；同步时两端都忘）
+        .route(
+            "/sessions/{session_id}/messages/{message_id}",
+            delete(forget_session_message).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::auth::auth_middleware,
+            )),
+        )
+        // 会话里还在写的回复：刷新或新开页面时接上
+        .route(
+            "/sessions/{session_id}/live-run",
+            get(live_session_run).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::auth::auth_middleware,
+            )),
+        )
+        // 她在这段对话里交出去的各件
+        .route(
+            "/sessions/{session_id}/pieces",
+            get(session_pieces).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::auth::auth_middleware,
+            )),
+        )
+        .route(
+            "/sessions/{session_id}/pieces/{number}/stop",
+            post(stop_session_piece).route_layer(from_fn_with_state(
                 app_state.clone(),
                 middleware::auth::auth_middleware,
             )),
@@ -444,19 +512,40 @@ pub fn create_agent_routes(app_state: crate::state::AppState) -> Router<crate::s
                 middleware::auth::auth_middleware,
             )),
         )
-        // 记忆列表（需要认证）
+        // 她心里：这阵子的她、想要的、对每个人每个群的，以及怎么变的（站长）
         .route(
-            "/memory",
-            get(list_memories).route_layer(from_fn_with_state(
+            "/mind",
+            get(get_mind).route_layer(from_fn_with_state(
                 app_state.clone(),
                 middleware::auth::auth_middleware,
             )),
         )
-        // 删除记忆（需要认证）
+        // 全部记忆：她自己的、每个人的、每个群的（站长）
         .route(
-            "/memory/{memory_id}",
-            delete(delete_memory)
-                .put(update_memory)
+            "/memory/all",
+            get(list_all_memories).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::auth::auth_middleware,
+            )),
+        )
+        .route(
+            "/memory/all/{memory_id}/confirm",
+            post(confirm_tried_memory).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::auth::auth_middleware,
+            )),
+        )
+        .route(
+            "/memory/all/{memory_id}/history",
+            get(memory_history).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::auth::auth_middleware,
+            )),
+        )
+        .route(
+            "/memory/all/{memory_id}",
+            delete(delete_any_memory)
+                .put(update_any_memory)
                 .route_layer(from_fn_with_state(
                     app_state.clone(),
                     middleware::auth::auth_middleware,
@@ -558,6 +647,23 @@ pub fn create_agent_routes(app_state: crate::state::AppState) -> Router<crate::s
                     middleware::auth::auth_middleware,
                 )),
         )
+        .route(
+            "/onebot/status",
+            get(get_onebot_bot_status).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::auth::auth_middleware,
+            )),
+        )
+        .route(
+            "/onebot/pairing",
+            get(get_onebot_pairing)
+                .post(post_onebot_pairing)
+                .delete(delete_onebot_pairing)
+                .route_layer(from_fn_with_state(
+                    app_state.clone(),
+                    middleware::auth::auth_middleware,
+                )),
+        )
         // 通知路由
         // 通知 SSE 流
         .route(
@@ -599,6 +705,392 @@ pub fn create_agent_routes(app_state: crate::state::AppState) -> Router<crate::s
             post(clear_notifications).route_layer(from_fn_with_state(
                 app_state.clone(),
                 middleware::auth::auth_middleware,
+            )),
+        )
+        // 她现在是不是在活：只读，只限站长
+        .route(
+            "/alive",
+            get(super::alive::get_alive).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::auth::auth_middleware,
+            )),
+        )
+        // 同步她的设备：站长在站点上添加、列出、移除（会话凭据，只限站长）
+        .route(
+            "/devices",
+            get(super::devices::list_devices)
+                .post(super::devices::add_device)
+                .route_layer(from_fn_with_state(
+                    app_state.clone(),
+                    middleware::auth::auth_middleware,
+                )),
+        )
+        .route(
+            "/devices/{device_id}",
+            delete(super::devices::remove_device).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::auth::auth_middleware,
+            )),
+        )
+        .route(
+            "/devices/{device_id}/calls/{group}",
+            put(super::devices::set_call_group).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::auth::auth_middleware,
+            )),
+        )
+        .route(
+            "/devices/{device_id}/record",
+            delete(super::devices::forget_device).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::auth::auth_middleware,
+            )),
+        )
+        // 她的心智此刻在哪台设备上（执笔权，只限站长）
+        .route(
+            "/mind/where",
+            get(super::mind::get_mind).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::auth::auth_middleware,
+            )),
+        )
+        // 站长是否同步她：打开 / 关闭（会话凭据，只限站长；关掉时把心智收回站点）
+        .route(
+            "/mind/sync",
+            get(super::mind::get_sync)
+                .put(super::mind::put_sync)
+                .route_layer(from_fn_with_state(
+                    app_state.clone(),
+                    middleware::auth::auth_middleware,
+                )),
+        )
+        // 她的主机租约：她住在哪、开始 / 确认 / 取消一次搬家（会话凭据，只限站长；
+        // 写站点的搬家只能在这里确认，设备令牌不行）
+        .route(
+            "/host",
+            get(super::devices::get_host).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::auth::auth_middleware,
+            )),
+        )
+        .route(
+            "/host/moves",
+            post(super::devices::start_move).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::auth::auth_middleware,
+            )),
+        )
+        .route(
+            "/host/moves/{move_id}/confirm",
+            post(super::devices::confirm_move).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::auth::auth_middleware,
+            )),
+        )
+        .route(
+            "/host/held",
+            delete(super::devices::clear_held).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::auth::auth_middleware,
+            )),
+        )
+        .route(
+            "/host/export",
+            post(super::devices::export_her).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::auth::auth_middleware,
+            )),
+        )
+        // 把她搬进还没有她的站点（H3c）：站长确认设备的请求、取消，或从导出文件导入
+        .route(
+            "/host/imports/{import_id}/confirm",
+            post(super::devices::confirm_import).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::auth::auth_middleware,
+            )),
+        )
+        // 合并前站点封存的她（H3d-12）：下载、删掉
+        .route(
+            "/host/retired/{name}",
+            get(super::devices::download_retired)
+                .delete(super::devices::delete_retired)
+                .route_layer(from_fn_with_state(
+                    app_state.clone(),
+                    middleware::auth::auth_middleware,
+                )),
+        )
+        .route(
+            "/host/imports/{import_id}/cancel",
+            post(super::devices::cancel_import).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::auth::auth_middleware,
+            )),
+        )
+        .route(
+            "/host/imports/file",
+            post(super::devices::begin_file_import).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::auth::auth_middleware,
+            )),
+        )
+        .route(
+            "/host/imports/{import_id}",
+            get(super::devices::file_import_status).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::auth::auth_middleware,
+            )),
+        )
+        .route(
+            "/host/imports/{import_id}/file",
+            put(super::devices::file_import_piece)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    crate::services::persona_sync::import::PIECE_MAX_BYTES + 4096,
+                ))
+                .route_layer(from_fn_with_state(
+                    app_state.clone(),
+                    middleware::auth::auth_middleware,
+                )),
+        )
+        .route(
+            "/host/imports/{import_id}/open",
+            post(super::devices::open_file_import).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::auth::auth_middleware,
+            )),
+        )
+        // 她搬出站点（导出并搬走、撤销、删掉这里的她）、留在站点上的别人的那部分、每日备份（H3e）
+        .route(
+            "/host/move-out",
+            post(super::devices::move_out).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::auth::auth_middleware,
+            )),
+        )
+        .route(
+            "/host/move-out/undo",
+            post(super::devices::undo_move_out).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::auth::auth_middleware,
+            )),
+        )
+        .route(
+            "/host/move-out/let-go",
+            post(super::devices::let_her_go).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::auth::auth_middleware,
+            )),
+        )
+        .route(
+            "/host/sealed",
+            delete(super::devices::clear_sealed).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::auth::auth_middleware,
+            )),
+        )
+        .route(
+            "/host/backups/{backup_id}",
+            get(super::devices::download_backup)
+                .delete(super::devices::delete_backup)
+                .route_layer(from_fn_with_state(
+                    app_state.clone(),
+                    middleware::auth::auth_middleware,
+                )),
+        )
+        .route(
+            "/host/moves/{move_id}/cancel",
+            post(super::devices::cancel_move).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::auth::auth_middleware,
+            )),
+        )
+        // 设备念她的话：用站点配好的声音，只认设备令牌（mys_…），不认会话
+        .route(
+            "/device/tts",
+            post(super::device_speech::device_tts).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::sync_device::sync_device_auth,
+            )),
+        )
+        // 设备同步她：只认设备令牌（mys_…），不认会话
+        .route(
+            "/sync/hello",
+            get(super::sync::sync_hello).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::sync_device::sync_device_auth,
+            )),
+        )
+        .route(
+            "/sync/leave",
+            post(super::sync::sync_leave).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::sync_device::sync_device_leave_auth,
+            )),
+        )
+        .route(
+            "/sync/pull",
+            get(super::sync::sync_pull).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::sync_device::sync_device_auth,
+            )),
+        )
+        .route(
+            "/sync/assets/{asset_id}",
+            get(super::sync::sync_asset)
+                .put(super::sync::sync_put_asset)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    crate::services::persona_sync::ASSET_MAX_BYTES as usize + 4096,
+                ))
+                .route_layer(from_fn_with_state(
+                    app_state.clone(),
+                    middleware::sync_device::sync_device_auth,
+                )),
+        )
+        .route(
+            "/sync/moves",
+            post(super::sync::sync_propose_move).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::sync_device::sync_device_auth,
+            )),
+        )
+        // 她住到设备上、从设备搬回、每日备份（H3e）：只认设备令牌
+        .route(
+            "/sync/moves/{move_id}",
+            get(super::sync::sync_move_status).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::sync_device::sync_device_auth,
+            )),
+        )
+        .route(
+            "/sync/moves/{move_id}/agree",
+            post(super::sync::sync_agree_move).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::sync_device::sync_device_auth,
+            )),
+        )
+        .route(
+            "/sync/moves/{move_id}/archive",
+            get(super::sync::sync_move_archive).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::sync_device::sync_device_auth,
+            )),
+        )
+        .route(
+            "/sync/moves/{move_id}/applied",
+            post(super::sync::sync_move_applied).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::sync_device::sync_device_auth,
+            )),
+        )
+        .route(
+            "/sync/moves/{move_id}/commit",
+            post(super::sync::sync_move_commit).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::sync_device::sync_device_auth,
+            )),
+        )
+        .route(
+            "/sync/moves/{move_id}/frozen",
+            post(super::sync::sync_move_frozen).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::sync_device::sync_device_auth,
+            )),
+        )
+        .route(
+            "/sync/log/full/{link}",
+            get(super::sync::sync_log_full).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::sync_device::sync_device_auth,
+            )),
+        )
+        .route(
+            "/sync/backups",
+            get(super::sync::sync_backups).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::sync_device::sync_device_auth,
+            )),
+        )
+        .route(
+            "/sync/backups/{backup_id}",
+            put(super::sync::sync_put_backup)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    crate::services::persona_sync::backups::PIECE_MAX_BYTES + 4096,
+                ))
+                .route_layer(from_fn_with_state(
+                    app_state.clone(),
+                    middleware::sync_device::sync_device_auth,
+                )),
+        )
+        .route(
+            "/sync/backups/{backup_id}/file",
+            get(super::sync::sync_backup_piece).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::sync_device::sync_device_auth,
+            )),
+        )
+        .route(
+            "/sync/moves/{move_id}/cancel",
+            post(super::sync::sync_cancel_move).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::sync_device::sync_device_auth,
+            )),
+        )
+        // 设备把它上面的她搬进还没有她的站点（H3c）：提出、续传、提交、取消
+        .route(
+            "/sync/imports",
+            post(super::sync::sync_propose_import).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::sync_device::sync_device_auth,
+            )),
+        )
+        .route(
+            "/sync/imports/{import_id}",
+            get(super::sync::sync_import_status).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::sync_device::sync_device_auth,
+            )),
+        )
+        .route(
+            "/sync/imports/{import_id}/pages",
+            post(super::sync::sync_import_page)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    crate::services::persona_sync::import::PAGE_MAX_BYTES,
+                ))
+                .route_layer(from_fn_with_state(
+                    app_state.clone(),
+                    middleware::sync_device::sync_device_auth,
+                )),
+        )
+        .route(
+            "/sync/imports/{import_id}/assets/{asset_id}",
+            put(super::sync::sync_import_asset)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    crate::services::persona_sync::ASSET_MAX_BYTES as usize + 4096,
+                ))
+                .route_layer(from_fn_with_state(
+                    app_state.clone(),
+                    middleware::sync_device::sync_device_auth,
+                )),
+        )
+        .route(
+            "/sync/imports/{import_id}/commit",
+            post(super::sync::sync_commit_import).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::sync_device::sync_device_auth,
+            )),
+        )
+        .route(
+            "/sync/imports/{import_id}/cancel",
+            post(super::sync::sync_cancel_import).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::sync_device::sync_device_auth,
+            )),
+        )
+        // Her link (WebSocket): the same device token, no clock.
+        .route(
+            "/link",
+            get(super::link::her_link).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::sync_device::sync_device_link_auth,
             )),
         )
 }

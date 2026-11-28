@@ -6,7 +6,7 @@
 use crate::config::ModelTier;
 use crate::services::agent::capability::CapabilityRef;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 /// 任务复杂度等级
 #[derive(Debug, Clone, PartialEq)]
@@ -72,6 +72,8 @@ impl TierRouter {
             // `phantasi.discover` / `phantasi.generateReadingList` 必须排在 `phantasi.` 通配之前（后者才 requires_ai）。
             "phantasi.discover" | "phantasi.generateReadingList" => TaskComplexity::Medium,
             id if id.starts_with("phantasi.") => TaskComplexity::Simple,
+            // Blog editing calls the existing document store, without another model call.
+            "blog.notes" | "blog.note" | "blog.note.update" => TaskComplexity::Simple,
             // 所有 platform 数据读取与写入
             id if id.starts_with("platform.") => TaskComplexity::Simple,
             // 精确 ID 须排在其余 tapp 规则之前（仅 `tapp.understand` 跑 AI；ui/interact 不跑 LLM）。
@@ -84,6 +86,8 @@ impl TierRouter {
             id if id.starts_with("music.") => TaskComplexity::Simple,
             // 网易云音乐查询
             id if id.starts_with("netease.") => TaskComplexity::Simple,
+            // 问主人的设备（她的链接），不消耗 LLM
+            id if id.starts_with("device.") => TaskComplexity::Simple,
             // 路由和页面
             "router.navigate" | "router.state" => TaskComplexity::Simple,
             "page.content" => TaskComplexity::Simple,
@@ -291,7 +295,7 @@ impl CircuitBreaker {
     }
 
     fn now_ms() -> u64 {
-        SystemTime::now()
+        crate::clock::now_system()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64

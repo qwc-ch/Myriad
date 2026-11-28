@@ -17,6 +17,7 @@ import { authSubjectKey } from '../utils/authSubject'
 import { clearCSRFToken } from '../utils/csrf'
 import { HOST_SESSION_RECHECK_EVENT } from '../utils/hostSessionFailure'
 import { beginIdentityChange, finishIdentityChange, settleIdentity } from '../utils/identity'
+import { consumeLoginReturn } from '../utils/safeReturnPath'
 import {
   clearSessionHint,
   hasSessionHint,
@@ -73,15 +74,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // Dynamic-import tapp runtime (Auth is on the first-paint path).
   // Await reset before the new identity: destroyAll is irreversible; reset after
   // a new session would leave sandboxes guest (host APIs swallow the error).
+  // The embed build never starts a Tapp runtime, so there is nothing to
+  // reset (typeof: unit tests run without Vite's define).
   const resetTappSubjectState = useCallback(async () => {
-    const [{ TappScheduler }, { TappRuntimeGrant }, { TappRuntime }] =
+    if (typeof __EMBED_ENTRY__ !== 'undefined' && __EMBED_ENTRY__) return
+    const [{ TappScheduler }, { tappKernel }, { TappRuntime }] =
       await Promise.all([
         import('../tapp/runtime/TappScheduler'),
-        import('../tapp/runtime/TappRuntimeGrant'),
+        import('../tapp/tappKernel'),
         import('../tapp/runtime/TappRuntime'),
       ])
     TappScheduler.reset()
-    TappRuntimeGrant.destroyAll()
+    tappKernel.grants.destroyAll()
     TappRuntime.reset()
   }, [])
 
@@ -318,6 +322,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           })
         },
       )
+      const stored = consumeLoginReturn(window.location.origin)
+      if (stored) {
+        window.location.assign(stored)
+        return
+      }
       urlParams.delete('auth')
       const next = urlParams.toString()
       const path = window.location.pathname

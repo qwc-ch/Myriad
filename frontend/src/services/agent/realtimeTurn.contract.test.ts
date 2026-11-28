@@ -23,15 +23,15 @@ test('old Chat generation cannot keep applying after a newer Chat send', () => {
   assert.match(engine, /isCurrentChatGeneration\(generation/)
   assert.match(engine, /setTurnGeneration\(chatGeneration\)/)
   // Motion and face must advance together.
-  const facade = source('../../features/merope/engineFace.ts')
+  const facade = source('../../features/merope/presence/engineFace.ts')
   assert.match(
     facade,
-    /setTurnGeneration[^}]*setLiveMotionGeneration\(generation\)[^}]*agentFace\.setGeneration\(generation\)/,
+    /setTurnGeneration[^}]*figureChannel\.setGeneration\(generation\)[^}]*agentFace\.setGeneration\(generation\)/,
   )
-  const lifecycle = source('../../features/merope/performanceLifecycle.ts')
-  assert.match(lifecycle, /acceptLiveMotionGeneration\(event\.generation\)/)
 })
 
+// The figure's half (stale generations, replayed plans, lease release) is
+// figure/src/motion/turnContract.test.ts.
 test('duplicate run sequences are dropped so speech and motion are not replayed', () => {
   const seen = new Map<string, number>()
   assert.equal(acceptRunSequence(seen, 'run_1', 4), true)
@@ -39,8 +39,6 @@ test('duplicate run sequences are dropped so speech and motion are not replayed'
   const transport = source('./sseTransport.ts')
   assert.match(transport, /seenSequences/)
   assert.match(transport, /acceptRunSequence/)
-  const performance = source('../../features/merope/performanceLifecycle.ts')
-  assert.match(performance, /activePlanKey/)
 })
 
 test('Chat abort does not take the Work SSE lane', () => {
@@ -54,7 +52,7 @@ test('Chat abort does not take the Work SSE lane', () => {
 })
 
 test('Work completion cannot take an active Chat mouth', () => {
-  const gate = source('../../features/merope/faceSpeechArbitration.ts')
+  const gate = source('../../features/merope/presence/faceSpeechArbitration.ts')
   assert.match(gate, /incomingMode === 'work' && input\.chatUtteranceActive/)
   assert.match(gate, /record-without-speech/)
 })
@@ -81,10 +79,13 @@ test('SSE disconnect resumes the same Work run instead of cancelling it', () => 
     'reject_user_abort',
   )
   const process = source('../../../../backend/src/api/agent/process.rs')
-  assert.match(process, /let run = create_run\(/)
+  const start = source('../../../../backend/src/services/agent/run/start.rs')
+  assert.match(process, /crate::services::agent::run::start\(db, caller, req\)/)
+  assert.match(process, /Sse::new\(agent_run_event_stream\(run\)\)/)
+  assert.match(start, /let run = crate::services::agent::run_hub::create_run_with_id\(/)
   assert.match(process, /pub async fn cancel_task/)
   assert.match(process, /cancel_task_for_user/)
-  assert.match(process, /claim_chat_turn/)
+  assert.match(start, /claim_speaking_turn/)
 })
 
 test('replace and cancel stay idempotent and do not look like faults', () => {
@@ -92,17 +93,15 @@ test('replace and cancel stay idempotent and do not look like faults', () => {
     isStreamSupersededError(new Error(STREAM_SUPERSEDED_MESSAGE)),
     true,
   )
-  const speech = source('../../features/merope/agentFaceChannel.ts')
+  const speech = source('../../features/merope/presence/agentFaceChannel.ts')
   assert.match(speech, /close\('cancel'\)/)
-  const lease = source('../../features/merope/motion/speechLease.ts')
-  assert.match(lease, /release/)
 })
 
 test('hidden face and motion timeout leave a local floor without blocking text', () => {
   const motion = source(
     '../../../../backend/src/services/agent/merope/motion.rs',
   )
-  assert.match(motion, /fn face_is_hidden/)
+  assert.match(motion, /moment\.face_hidden\(\)/)
   assert.match(motion, /MOTION_TOTAL_TIMEOUT/)
   assert.match(motion, /pub async fn refine_motion/)
   const overlay = source(

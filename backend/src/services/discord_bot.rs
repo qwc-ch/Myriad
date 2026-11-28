@@ -1,28 +1,36 @@
-//! Discord DM worker: Gateway WebSocket, no Interactions Endpoint.
+//! Discord worker: Gateway WebSocket, no Interactions Endpoint. DMs go to
+//! pairing and Work; server-channel lines go to the persona's group chat
+//! ([`crate::services::channel_group`]).
 //!
 //! Bot token stays on the outbound path. Errors never echo the token.
 //! Identify is budgeted (1000/24h); reconnects Resume first.
+//!
+//! Server-channel text needs the privileged Message Content intent. The
+//! worker asks for it; if the application is not allowed it (close 4014), it
+//! identifies again without it and says so in the log: DMs and lines that
+//! mention her or reply to her still arrive, only the rest of the channel's
+//! talk stays unheard until the intent is switched on in the Developer Portal.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
 use futures::{SinkExt, StreamExt};
 use myriad_agent_rules::channel::{
-    ConnectFailureKind, DISCORD_CHANNEL_TYPE_DM, DISCORD_DIRECT_MESSAGES, DISCORD_TEXT_LIMIT,
+    ConnectFailureKind, DISCORD_CHANNEL_TYPE_DM, DISCORD_DISALLOWED_INTENTS, DISCORD_TEXT_LIMIT,
     DiscordBotIdentity, WorkerIntent, classify_discord_rest, classify_gateway_close,
-    discord_channel_type, discord_private_component_from_create, discord_private_text_from_create,
-    discord_retry_after, discord_session_starts_remaining, discord_worker_intent,
-    is_discord_dm_channel, parse_discord_bot_identity, parse_discord_channel_type,
-    parse_discord_gateway_url,
+    discord_channel_type, discord_group_message_from_create_with_bots, discord_identify_intents,
+    discord_private_component_from_create, discord_private_text_from_create, discord_retry_after,
+    discord_session_starts_remaining, discord_worker_intent, is_discord_dm_channel,
+    parse_discord_bot_identity, parse_discord_channel_type, parse_discord_gateway_url,
 };
 use myriad_error::redact_secrets;
 use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::{RwLock, watch};
 use tokio_tungstenite::tungstenite::Message;
-use tracing::{info, warn};
+use tracing::warn;
 
 use crate::GLOBAL_DYNAMIC_CONFIG;
 use crate::config::DynamicConfig;
@@ -36,6 +44,10 @@ const API_BASE: &str = "https://discord.com/api/v10";
 const USER_AGENT: &str = "DiscordBot (https://github.com/myriad, 1.0)";
 const CHANNEL_TYPE_CACHE_CAP: usize = 256;
 const CHANNEL_TYPE_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
+
+/// The application was refused the Message Content intent (close 4014): later
+/// sessions identify without it.
+static MESSAGE_CONTENT_DENIED: AtomicBool = AtomicBool::new(false);
 
 /// Channel id → Discord channel type. Gateway `MESSAGE_CREATE` usually omits type.
 #[derive(Clone, Copy)]
@@ -179,7 +191,7 @@ async fn publish_identity(identity: &DiscordBotIdentity) {
 }
 
 async fn mark_inbound() {
-    snapshot().write().await.last_inbound_at = Some(Utc::now().to_rfc3339());
+    snapshot().write().await.last_inbound_at = Some(crate::clock::now().to_rfc3339());
 }
 
 pub async fn current_status() -> DiscordBotStatus {
@@ -329,10 +341,11 @@ async fn gateway_session(
         return Ok(resume);
     };
 
-    let jitter = (Utc::now().timestamp_subsec_nanos() as f64) / 1_000_000_000.0;
+    let jitter = (crate::clock::now().timestamp_subsec_nanos() as f64) / 1_000_000_000.0;
     let first_wait = Duration::from_millis(((hello_ms as f64) * jitter) as u64);
     let interval = Duration::from_millis(hello_ms.max(1000));
 
+    let asks_content = !MESSAGE_CONTENT_DENIED.load(Ordering::Relaxed);
     let handshake = if let Some(state) = resume.as_ref() {
         serde_json::json!({
             "op": 6,
@@ -347,7 +360,7 @@ async fn gateway_session(
             "op": 2,
             "d": {
                 "token": token,
-                "intents": DISCORD_DIRECT_MESSAGES,
+                "intents": discord_identify_intents(asks_content),
                 "properties": {
                     "os": std::env::consts::OS,
                     "browser": "myriad",
@@ -416,6 +429,13 @@ async fn gateway_session(
                     }
                     Some(Ok(Message::Close(frame))) => {
                         let code = frame.map(|f| u16::from(f.code)).unwrap_or(1000);
+                        if code == DISCORD_DISALLOWED_INTENTS && asks_content {
+                            MESSAGE_CONTENT_DENIED.store(true, Ordering::Relaxed);
+                            warn!(
+                                "Discord refused the Message Content intent; server channels are heard only when they mention her or reply to her. Switch it on under Bot → Privileged Gateway Intents in the Developer Portal."
+                            );
+                            return Err((ConnectFailureKind::Transient, None));
+                        }
                         let kind = classify_gateway_close(code);
                         let keep = matches!(kind, ConnectFailureKind::Transient)
                             && !matches!(code, 1000 | 1001);
@@ -516,6 +536,11 @@ where
                         publish_phase(DiscordBotPhase::Online).await;
                     }
                 }
+                // A new session: what called her in a group before a
+                // restart is not sent again; taken up from what was kept.
+                tokio::spawn(crate::services::channel_group::take_back_kept(
+                    crate::services::channel_platform::ChannelPlatform::Discord,
+                ));
             }
             if event == "RESUMED" {
                 publish_phase(DiscordBotPhase::Online).await;
@@ -528,6 +553,22 @@ where
                     let permit = ingress.take();
                     tokio::spawn(async move {
                         let _permit = permit;
+                        // A server channel: the persona's group chat.
+                        if data.get("guild_id").is_some() {
+                            let hear_other_bots = crate::GLOBAL_DYNAMIC_CONFIG
+                                .read()
+                                .await
+                                .discord_bot_hear_other_bots;
+                            if let Some(line) = discord_group_message_from_create_with_bots(
+                                &data,
+                                &bot_user_id,
+                                hear_other_bots,
+                            ) {
+                                mark_inbound().await;
+                                hear_group_line(line.into(), token, _permit).await;
+                            }
+                            return;
+                        }
                         if !ensure_discord_dm_payload(&token, &mut data).await {
                             return;
                         }
@@ -578,6 +619,27 @@ where
         }
         _ => None,
     }
+}
+
+/// A server-channel line: kept in mind; answered when it speaks to her, and
+/// otherwise read with the rest of the talk (see `channel_group::notice`).
+/// The ingress permit is held only while she answers a line that speaks to
+/// her, as for DMs; deciding whether to join in does not hold it.
+async fn hear_group_line<P>(
+    line: crate::services::channel_group::GroupLine,
+    token: String,
+    permit: P,
+) {
+    if !crate::services::channel_group::record(&line).await {
+        return;
+    }
+    if line.addressed {
+        crate::services::channel_group::handle(line, token).await;
+        drop(permit);
+        return;
+    }
+    drop(permit);
+    crate::services::channel_group::notice(line, token);
 }
 
 async fn wait_hello<S>(
@@ -633,12 +695,19 @@ async fn fetch_gateway(token: &str) -> Result<(String, Option<u64>), ConnectFail
     Ok((url, discord_session_starts_remaining(&body)))
 }
 
+/// Discord hands out `wss://gateway.discord.gg` with no path. Appending the
+/// query straight onto it makes the handshake line `GET ?v=10...`, which the
+/// gateway answers with 400; parsing gives the empty path its `/`.
 fn with_gateway_query(url: &str) -> String {
-    if url.contains('?') {
-        format!("{url}&v=10&encoding=json")
-    } else {
-        format!("{url}?v=10&encoding=json")
-    }
+    let Ok(mut parsed) = url::Url::parse(url) else {
+        let base = url.trim_end_matches('/');
+        return format!("{base}/?v=10&encoding=json");
+    };
+    parsed
+        .query_pairs_mut()
+        .append_pair("v", "10")
+        .append_pair("encoding", "json");
+    parsed.to_string()
 }
 
 async fn get_me(token: &str) -> Result<DiscordBotIdentity, ConnectFailureKind> {
@@ -800,6 +869,102 @@ pub async fn send_photo(
     Ok(())
 }
 
+/// Her reply in a server channel, as a reply to the line she answers. Nobody
+/// is pinged but the one she replies to: whatever the text says, `@everyone`,
+/// roles and users are not mentions. With the bot off the line is refused
+/// (`Permanent`), so it is not kept as said.
+pub async fn send_group_reply(
+    token: &str,
+    channel_id: &str,
+    text: &str,
+    mentioned: &[String],
+    reply_to: Option<&str>,
+) -> Result<(), ConnectFailureKind> {
+    if channel_id.is_empty() || text.is_empty() {
+        return Ok(());
+    }
+    if !bot_enabled().await {
+        return Err(ConnectFailureKind::Permanent);
+    }
+    let content: String = text.chars().take(DISCORD_TEXT_LIMIT).collect();
+    let payload = group_reply_payload(&content, mentioned, reply_to);
+    let path = format!("/channels/{channel_id}/messages");
+    let (status, body) =
+        discord_request(token, reqwest::Method::POST, &path, Some(payload)).await?;
+    if status == 429 {
+        let wait = discord_retry_after(&body).unwrap_or(1);
+        warn!(retry_after = wait, "Discord group reply rate-limited");
+        return Err(ConnectFailureKind::Transient);
+    }
+    if !(200..300).contains(&status) {
+        return Err(classify_discord_rest(status, &body));
+    }
+    Ok(())
+}
+
+/// Only the people she named may be pinged: never everyone, never a role.
+fn group_reply_payload(content: &str, mentioned: &[String], reply_to: Option<&str>) -> Value {
+    let mut payload = serde_json::json!({
+        "content": content,
+        "allowed_mentions": { "parse": [], "users": mentioned, "replied_user": true },
+    });
+    // Only the first of a few messages in a row quotes the line she answers.
+    if let Some(reply_to) = reply_to {
+        payload["message_reference"] =
+            serde_json::json!({ "message_id": reply_to, "fail_if_not_exists": false });
+    }
+    payload
+}
+
+/// The DM channel with `user_id`, opened if it is not yet: a member who
+/// keeps server DMs closed is refused only when she writes there.
+pub async fn open_dm(token: &str, user_id: &str) -> Result<String, ConnectFailureKind> {
+    if user_id.is_empty() || !bot_enabled().await {
+        return Err(ConnectFailureKind::Permanent);
+    }
+    let payload = serde_json::json!({ "recipient_id": user_id });
+    let (status, body) = discord_request(
+        token,
+        reqwest::Method::POST,
+        "/users/@me/channels",
+        Some(payload),
+    )
+    .await?;
+    if status == 429 {
+        return Err(ConnectFailureKind::Transient);
+    }
+    if !(200..300).contains(&status) {
+        return Err(classify_discord_rest(status, &body));
+    }
+    serde_json::from_str::<Value>(&body)
+        .ok()
+        .and_then(|channel| channel.get("id")?.as_str().map(str::to_string))
+        .ok_or(ConnectFailureKind::Transient)
+}
+
+/// Her reaction on a message in a server channel.
+pub async fn add_reaction(
+    token: &str,
+    channel_id: &str,
+    message_id: &str,
+    emoji: &str,
+) -> Result<(), ConnectFailureKind> {
+    if channel_id.is_empty() || message_id.is_empty() || !bot_enabled().await {
+        return Ok(());
+    }
+    // Discord knows the heart with its variation selector.
+    let emoji = if emoji == "❤" { "❤️" } else { emoji };
+    let path = format!(
+        "/channels/{channel_id}/messages/{message_id}/reactions/{}/@me",
+        urlencoding::encode(emoji)
+    );
+    let (status, body) = discord_request(token, reqwest::Method::PUT, &path, None).await?;
+    if !(200..300).contains(&status) {
+        return Err(classify_discord_rest(status, &body));
+    }
+    Ok(())
+}
+
 pub async fn send_typing(token: &str, channel_id: &str) -> Result<(), ConnectFailureKind> {
     if channel_id.is_empty() || !bot_enabled().await {
         return Ok(());
@@ -869,6 +1034,19 @@ async fn discord_multipart(
     Ok((status, text))
 }
 
+/// What a channel is called, if Discord says.
+pub async fn channel_name(token: &str, channel_id: &str) -> Option<String> {
+    let path = format!("/channels/{channel_id}");
+    let (status, body) = discord_request(token, reqwest::Method::GET, &path, None)
+        .await
+        .ok()?;
+    if !(200..300).contains(&status) {
+        return None;
+    }
+    let value: Value = serde_json::from_str(&body).ok()?;
+    value.get("name")?.as_str().map(str::to_string)
+}
+
 async fn discord_request(
     token: &str,
     method: reqwest::Method,
@@ -917,9 +1095,23 @@ fn log_transport(context: &str, err: &impl std::fmt::Display, token: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use myriad_agent_rules::channel::{
-        DISCORD_DIRECT_MESSAGES, classify_discord_rest, discord_private_text_from_create,
-    };
+    use myriad_agent_rules::channel::{classify_discord_rest, discord_private_text_from_create};
+
+    #[test]
+    fn gateway_url_gets_a_path_before_its_query() {
+        assert_eq!(
+            with_gateway_query("wss://gateway.discord.gg"),
+            "wss://gateway.discord.gg/?v=10&encoding=json"
+        );
+        assert_eq!(
+            with_gateway_query("wss://gateway-us-east1-b.discord.gg/"),
+            "wss://gateway-us-east1-b.discord.gg/?v=10&encoding=json"
+        );
+        assert_eq!(
+            with_gateway_query("wss://gateway.discord.gg/?compress=zlib-stream"),
+            "wss://gateway.discord.gg/?compress=zlib-stream&v=10&encoding=json"
+        );
+    }
 
     #[test]
     fn fingerprint_intent_matches_rules() {
@@ -947,8 +1139,28 @@ mod tests {
     }
 
     #[test]
-    fn identify_intent_is_direct_messages_only() {
+    fn identify_intent_covers_dms_and_server_channels() {
+        use myriad_agent_rules::channel::{DISCORD_DIRECT_MESSAGES, DISCORD_GUILD_MESSAGES};
         assert_eq!(DISCORD_DIRECT_MESSAGES, 1 << 12);
+        assert_eq!(
+            discord_identify_intents(false),
+            DISCORD_DIRECT_MESSAGES | DISCORD_GUILD_MESSAGES
+        );
+    }
+
+    #[test]
+    fn her_group_reply_pings_nobody_but_the_one_she_answers() {
+        let payload = group_reply_payload("@everyone 看这里", &[], Some("11"));
+        assert_eq!(payload["allowed_mentions"]["parse"], serde_json::json!([]));
+        assert_eq!(payload["allowed_mentions"]["users"], serde_json::json!([]));
+        let named = group_reply_payload("<@42> 看这里", &["42".to_string()], None);
+        assert_eq!(
+            named["allowed_mentions"]["users"],
+            serde_json::json!(["42"])
+        );
+        assert_eq!(named["allowed_mentions"]["parse"], serde_json::json!([]));
+        assert_eq!(payload["allowed_mentions"]["replied_user"], true);
+        assert_eq!(payload["message_reference"]["message_id"], "11");
     }
 
     #[test]
@@ -1003,6 +1215,19 @@ mod tests {
             "content": "hi"
         });
         assert!(discord_private_text_from_create(&missing, "99").is_none());
+    }
+
+    /// With the bot off a group line is refused before any request, so it
+    /// is not kept as said; an empty line is nothing to send.
+    #[tokio::test]
+    async fn a_group_line_with_the_bot_off_is_refused() {
+        // The bot is off by default.
+        assert_eq!(
+            send_group_reply("", "22", "hi", &[], Some("1")).await,
+            Err(ConnectFailureKind::Permanent)
+        );
+        assert_eq!(send_group_reply("", "22", "", &[], None).await, Ok(()));
+        assert_eq!(send_group_reply("", "", "hi", &[], None).await, Ok(()));
     }
 
     #[tokio::test]

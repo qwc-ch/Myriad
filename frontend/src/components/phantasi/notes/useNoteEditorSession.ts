@@ -13,12 +13,10 @@ import { useAuth } from '../../../contexts/AuthContext'
 import { useI18n } from '../../../contexts/I18nContext'
 import { usePhantasiAnimationConfig } from '../../../hooks/animation/pages/phantasi'
 import { isExlight } from '../../../hooks/useAnimationLevel'
-import { editNoteWithAi } from '../../../services/phantasiaiApi'
 import * as phantasiApi from '../../../services/phantasiApi'
 import { showNoteNotice } from '../phantasiNotice'
-import { getArticleProseClass } from '../reader/articleProseClass'
-import { useReaderSettings } from '../reader/hooks/useReaderSettings'
-import { captureNoteAiSelection } from './noteAiSelection'
+import { getArticleProseClass } from '../reading/articleProseClass'
+import { useReaderSettings } from '../reading/useReaderSettings'
 import {
   noteRecoveryKey,
   prefixLines, toggleWrap,
@@ -33,10 +31,12 @@ import {
 } from './noteFields'
 import { displayImageUrl } from './noteImageUrl'
 import { NOTE_WIDGET_SIZES, noteWidgetCanConfigure } from './noteLayout'
+import { noteOldPathsInvalid, noteOldPathsWire } from './noteOldPaths'
+import { noteSlugInvalid, noteSlugWire, publishedNoteHref } from './noteSlug'
 import { applyNoteSourceEdit } from './noteSourceEdit'
 import { expandJammedDefinitions, setVisualImageResolver } from './noteVisual'
 import { useNoteWidgetCatalog } from './noteWidgetCatalog'
-import { useNoteAiEdit } from './useNoteAiEdit'
+import { useNoteAgentPage } from './useNoteAgentPage'
 import { useNoteCloudSave } from './useNoteCloudSave'
 import { useNoteCollab } from './useNoteCollab'
 import { useNoteEditorAuthors } from './useNoteEditorAuthors'
@@ -46,8 +46,9 @@ import { useNoteEditorPreference } from './useNoteEditorPreference'
 import { useNoteEditorPreview } from './useNoteEditorPreview'
 import { useNoteEditorSidecar } from './useNoteEditorSidecar'
 import { useNotePublish } from './useNotePublish'
+import { useNoteRemoteImages } from './useNoteRemoteImages'
 import { useNoteSelection } from './useNoteSelection'
-import { useNoteVisual, VISUAL_UNDO_LIMIT } from './useNoteVisual'
+import { useNoteVisual } from './useNoteVisual'
 
 // 富文本层里的图片：Markdown 存原地址，浏览器看本站 origin 上的那份。
 setVisualImageResolver(displayImageUrl)
@@ -60,6 +61,8 @@ interface NoteSnapshot {
   topic: string | null
   cover: string | null
   publishedAt: number | null
+  slug?: string | null
+  oldPaths?: string | null
 }
 
 const EMPTY_SNAPSHOT: NoteSnapshot = {
@@ -68,6 +71,14 @@ const EMPTY_SNAPSHOT: NoteSnapshot = {
   topic: null,
   cover: null,
   publishedAt: null,
+  slug: null,
+  oldPaths: null,
+}
+
+/** 输入框里写的和规范化后的旧地址是不是同一组：是就留着站长自己写的样子。 */
+function sameOldPaths(input: string, field: string | null | undefined): boolean {
+  const wire = noteOldPathsWire(input)
+  return wire !== undefined && wire.join('\n') === (field ?? '')
 }
 
 export interface NoteEditorProps {
@@ -76,6 +87,12 @@ export interface NoteEditorProps {
   onClose: () => void
   onSaved: (id: number) => void
   onDeleted?: (id: number) => void
+  onCloudId?: (id: number) => void
+  /**
+   * 正在编辑的这篇已经不在了（在别的窗口、别的标签页或被别人删掉，或者记着的是早就删掉的 id）。
+   * 编辑器自己已经停下协作和自动保存；外面据此退出这篇。
+   */
+  onGone?: (id: number) => void
 }
 
 export function useNoteEditorSession({
@@ -84,9 +101,11 @@ export function useNoteEditorSession({
   onClose,
   onSaved,
   onDeleted,
+  onCloudId,
+  onGone,
 }: NoteEditorProps) {
-  const { t, format, locale } = useI18n()
-  const { user } = useAuth()
+  const { t, format } = useI18n()
+  const { user, isAdmin } = useAuth()
   const {
     isDark,
     currentTheme,
@@ -119,6 +138,12 @@ export function useNoteEditorSession({
   const [topic, setTopic] = useState<string | null>(null)
   const [cover, setCover] = useState<string | null>(null)
   const [publishedAt, setPublishedAt] = useState<number | null>(null)
+  const [slug, setSlug] = useState<string | null>(null)
+  const [slugInput, setSlugInput] = useState('')
+  const [oldPaths, setOldPaths] = useState<string | null>(null)
+  const [oldPathsInput, setOldPathsInput] = useState('')
+  const [itemId, setItemId] = useState<number | null>(null)
+  const [articleHref, setArticleHref] = useState<string | null>(null)
   const defaultPublishedAt = useRef(Date.now())
   const [saved, setSaved] = useState<NoteSnapshot>(EMPTY_SNAPSHOT)
   const [loading, setLoading] = useState(true)
@@ -139,7 +164,6 @@ export function useNoteEditorSession({
   const choosePane = (view: Pane) => { paneChosenRef.current = true; setPane(view) }
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [insertMenu, setInsertMenu] = useState<NoteInsertMenuState>(null)
-  const [widgetPickerOpen, setWidgetPickerOpen] = useState(false)
   const [linkOpen, setLinkOpen] = useState(false)
   const [linkInitial, setLinkInitial] = useState('')
   const [blockFocus, setBlockFocus] = useState(false)
@@ -173,6 +197,30 @@ export function useNoteEditorSession({
   })
   const [scheduledAt, setScheduledAt] = useState<number | null>(null)
   const [cloudHint, setCloudHint] = useState(false)
+  /** 这篇被删了：协作、自动保存、发布都停下，离开时不再问。 */
+  const [gone, setGone] = useState(false)
+  const onCloudIdRef = useRef(onCloudId)
+  onCloudIdRef.current = onCloudId
+  useEffect(() => {
+    if (cloudId != null) onCloudIdRef.current?.(cloudId)
+  }, [cloudId])
+
+  useEffect(() => {
+    if (docStatus !== 'published' || itemId == null) return
+    const controller = new AbortController()
+    const load = async () => {
+      try {
+        const item = await phantasiApi.getItem(itemId, undefined, { signal: controller.signal })
+        const href = item.link?.trim()
+        if (!controller.signal.aborted && href) setArticleHref(href)
+      } catch {
+        // 公开地址取不到就不显示「查看文章」。
+      }
+    }
+    void load()
+    return () => controller.abort()
+  }, [docStatus, itemId])
+
   useEffect(() => {
     if (!cloudHint) return
     const timer = window.setTimeout(setCloudHint, 1600, false)
@@ -186,6 +234,18 @@ export function useNoteEditorSession({
   const overlayOpenRef = useRef(false)
   const savedRangeRef = useRef<Range | null>(null)
   const previewRef = useRef<HTMLDivElement>(null)
+  // 正文区、预览区现在挂着的是哪个节点。视图可能整块重挂而这里的状态不变；
+  // 节点一换就得把正文重新灌进去，不然新节点一直是空的。
+  const [visualNode, setVisualNode] = useState<HTMLDivElement | null>(null)
+  const [previewNode, setPreviewNode] = useState<HTMLDivElement | null>(null)
+  const bindVisual = useCallback((node: HTMLDivElement | null) => {
+    visualRef.current = node
+    setVisualNode(node)
+  }, [])
+  const bindPreview = useCallback((node: HTMLDivElement | null) => {
+    previewRef.current = node
+    setPreviewNode(node)
+  }, [])
   /** 预览之前用的是哪种输入法；点预览编辑就回到它。 */
   const lastEditPaneRef = useRef<'write' | 'visual'>('visual')
   const pendingJumpRef = useRef<{
@@ -262,6 +322,7 @@ export function useNoteEditorSession({
     setDocStatus(doc.status)
     setScheduledAt(doc.scheduled_at)
     setLastError(doc.last_error ?? null)
+    setItemId(doc.item_id)
     if (doc.authors) setAuthors(doc.authors)
   }, [setAuthors])
 
@@ -274,20 +335,27 @@ export function useNoteEditorSession({
     setTopic(fields.topic)
     setCover(fields.cover)
     setPublishedAt(fields.publishedAt)
+    setSlug(fields.slug ?? null)
+    setSlugInput(fields.slug ?? '')
+    setOldPaths(fields.oldPaths ?? null)
+    setOldPathsInput((input) => (sameOldPaths(input, fields.oldPaths) ? input : fields.oldPaths ?? ''))
   }, [])
 
   const cloud = useNoteCloudSave({
     userId: user?.id ?? null,
     cloudId,
     loading,
-    fields: { title, contentMd, topic, cover, publishedAt },
+    fields: {
+      title, contentMd, topic, cover, publishedAt,
+      ...(docStatus === 'published' ? { slug, oldPaths } : {}),
+    },
     revisionRef,
     onServerDoc: applyServerDoc,
     onMerged: applyMergedFields,
     // 云端存上了就是「已保存」：关门不再问要不要丢弃。
     onSaved: (acked) => {
       setCloudHint(true)
-      setSaved(acked)
+      setSaved({ ...acked, slug: acked.slug ?? null })
     },
     onError: (message) =>
       showNoteNotice(
@@ -298,6 +366,8 @@ export function useNoteEditorSession({
       saveFailed: t.phantasi.errorSaveFailed,
       conflict: t.phantasi.noteRevisionConflict,
       uncertain: t.phantasi.noteSaveUnconfirmed,
+      slugTaken: t.studio.slugTaken,
+      oldPathTaken: t.phantasi.noteSettingsOldPathTaken,
     },
   })
   const restoreHistory = async (entry: phantasiApi.NoteHistoryEntry) => {
@@ -319,20 +389,40 @@ export function useNoteEditorSession({
       throw error
     } finally { setSaving(false) }
   }
+  // 退出这篇只做一次：协作通知、断线查到 404、打开时就 404 可能接连到来。
+  const goneRef = useRef<{ done: boolean; cloudId: number | null; onGone?: (id: number) => void; discard: () => void; message: string }>({
+    done: false, cloudId, onGone, discard: cloud.discardRecovery, message: t.phantasi.noteGone,
+  })
+  goneRef.current = { ...goneRef.current, cloudId, onGone, discard: cloud.discardRecovery, message: t.phantasi.noteGone }
+  const markGone = useCallback(() => {
+    const live = goneRef.current
+    if (live.done) return
+    live.done = true
+    const id = live.cloudId ?? docId ?? null
+    // 文档没了，本地留着的恢复副本也没处可存：一起丢掉，免得下次打开又灌回来。
+    live.discard()
+    setGone(true)
+    setCloudId(null)
+    showNoteNotice(live.message, 'warning')
+    if (id != null) live.onGone?.(id)
+  }, [docId])
   const { peers, connection: collabConnection, markEditing } = useNoteCollab({
     cloudId,
     loading,
     userName: user?.username,
     textareaRef,
-    fields: { title, contentMd, topic, cover, publishedAt },
+    fields: {
+      title, contentMd, topic, cover, publishedAt,
+      ...(docStatus === 'published' ? { slug, oldPaths } : {}),
+    },
     cloud,
+    onGone: markGone,
   })
   widgetSettingsOpenRef.current = widgetSettingsOpen
   overlayOpenRef.current =
     settingsOpen ||
     insertMenu != null ||
     linkOpen ||
-    widgetPickerOpen ||
     widgetSettingsOpen
 
   const {
@@ -349,8 +439,8 @@ export function useNoteEditorSession({
     insertMenu != null ||
       linkOpen ||
       blockFocus ||
-      widgetPickerOpen ||
       widgetSettingsOpen,
+    blockBarRef,
   )
   selectionRef.current = selectionAnchor
 
@@ -399,6 +489,7 @@ export function useNoteEditorSession({
     setCloudId,
     setSaved,
     setLoading,
+    onGone: markGone,
     loadFailed: t.phantasi.errorLoadFailed,
     scheduleFailed: t.phantasi.noteScheduleFailed,
   })
@@ -414,6 +505,8 @@ export function useNoteEditorSession({
     contentMdRef,
     previewRef,
     visualRef,
+    previewNode,
+    visualNode,
     textareaRef,
     visualEditing,
     lastEditPaneRef,
@@ -440,8 +533,10 @@ export function useNoteEditorSession({
       contentMd.trim() !== saved.contentMd.trim() ||
       normalizeNoteTopic(topic) !== normalizeNoteTopic(saved.topic) ||
       normalizeNoteCover(cover) !== normalizeNoteCover(saved.cover) ||
-      !sameNoteMinute(publishedAt, saved.publishedAt),
-    [title, contentMd, topic, cover, publishedAt, saved],
+      !sameNoteMinute(publishedAt, saved.publishedAt) ||
+      (slug ?? null) !== (saved.slug ?? null) ||
+      (docStatus === 'published' && (oldPaths ?? '') !== (saved.oldPaths ?? '')),
+    [title, contentMd, topic, cover, publishedAt, slug, oldPaths, docStatus, saved],
   )
 
   const applyEdit = useCallback(
@@ -496,15 +591,18 @@ export function useNoteEditorSession({
     handleUnschedule,
     handleDelete,
     requestClose: closeEditor,
+    prepareClose,
   } = useNotePublish({
     title,
     contentMd,
     topic,
     cover,
     publishedAt,
+    slug,
     scheduledAt,
     noteId,
     cloudId,
+    gone,
     draftKey,
     docStatus,
     saving,
@@ -516,6 +614,10 @@ export function useNoteEditorSession({
     clearRecovery: cloud.discardRecovery,
     onSaved,
     onDeleted,
+    onPublished: (link) => {
+      const href = link.trim()
+      if (href) setArticleHref(href)
+    },
     onClose,
     format,
     labels: {
@@ -528,11 +630,16 @@ export function useNoteEditorSession({
       deleteConfirm: t.phantasi.noteDeleteConfirm,
       deleteFailed: t.phantasi.errorDeleteFailed,
       discardConfirm: t.phantasi.noteDiscardConfirm,
+      slugInvalid: t.studio.slugInvalid,
+      slugTaken: t.studio.slugTaken,
+      oldPathTaken: t.phantasi.noteSettingsOldPathTaken,
     },
   })
   const requestClose = useCallback(() => {
     void closeEditor(dirty)
   }, [closeEditor, dirty])
+  /** 换到别的笔记之前用：同样的检查，但不关编辑器。 */
+  const prepareLeave = useCallback(() => prepareClose(dirty), [prepareClose, dirty])
 
   const {
     placeImage,
@@ -597,7 +704,6 @@ export function useNoteEditorSession({
     setCategoryNames,
     setSettingsOpen,
     setInsertMenu,
-    setWidgetPickerOpen,
     setWidgetSettingsOpen,
     setLinkOpen,
     setLinkInitial,
@@ -609,38 +715,23 @@ export function useNoteEditorSession({
     contentMd,
   })
 
-  const ai = useNoteAiEdit({
-    current: { identity: `${user?.id}:${user?.is_admin}:${docId}:${noteId}:${cloudId}`, title, topic, contentMd },
-    locale,
-    request: editNoteWithAi,
-    apply: (next) => {
-      if (paneRef.current === 'write' && textareaRef.current) {
-        applyNoteSourceEdit(textareaRef.current, { value: next, selectionStart: 0, selectionEnd: 0 }, setContentMd)
-      } else {
-        const history = historyRef.current
-        history.past.push(contentMdRef.current)
-        if (history.past.length > VISUAL_UNDO_LIMIT) history.past.shift()
-        history.future = []
-        history.restoring = true
-        history.lastPush = 0
-        syncVisualFromMarkdown(next)
-      }
-      contentMdRef.current = next
-    },
+  const { keepPastedImages } = useNoteRemoteImages({
+    t,
+    format,
+    visualRef,
+    textareaRef,
+    paneRef,
+    visualEditing,
+    commitVisualMd,
+    setContentMd,
   })
-  function openAi() {
-    if (loading || saving) return
-    const captured = captureNoteAiSelection(contentMdRef.current, paneRef.current, textareaRef.current, visualRef.current)
-    closeOverlays()
-    ai.open(captured.selection, captured.unavailable)
-  }
+
+  useNoteAgentPage({ docId: cloudId, title, topic, status: docStatus }, textareaRef)
 
   const canDelete =
     noteId !== undefined || (cloudId != null && docStatus !== 'published')
 
   return {
-    ai,
-    openAi,
     t,
     compositionStart: cloud.compositionStart,
     compositionEnd: cloud.compositionEnd,
@@ -660,6 +751,25 @@ export function useNoteEditorSession({
     setCover,
     publishedAt: publishedAt ?? defaultPublishedAt.current,
     setPublishedAt,
+    slugInput,
+    slugInvalid: noteSlugInvalid(slugInput),
+    onSlugInput: (next: string) => {
+      setSlugInput(next)
+      const wire = noteSlugWire(next)
+      if (wire === undefined) return
+      if (wire !== slug) setArticleHref(null)
+      setSlug(wire)
+    },
+    oldPathsInput,
+    oldPathsInvalid: noteOldPathsInvalid(oldPathsInput),
+    onOldPathsInput: (next: string) => {
+      setOldPathsInput(next)
+      const wire = noteOldPathsWire(next)
+      if (wire !== undefined) setOldPaths(wire.join('\n'))
+    },
+    articleHref: articleHref ?? (docStatus === 'published' ? publishedNoteHref({ slug }) : null),
+    /** 只有管理员能生成 AI 注释和播客，且只对已发布的文章。 */
+    companionItemId: isAdmin && docStatus === 'published' ? itemId : null,
     loading,
     saving,
     uploading,
@@ -674,8 +784,6 @@ export function useNoteEditorSession({
     setSettingsOpen,
     insertMenu,
     setInsertMenu,
-    widgetPickerOpen,
-    setWidgetPickerOpen,
     linkOpen,
     linkInitial,
     setBlockFocus,
@@ -698,9 +806,11 @@ export function useNoteEditorSession({
     cloudHint,
     textareaRef,
     visualRef,
+    bindVisual,
     titleInputRef,
     scrollRef,
     previewRef,
+    bindPreview,
     selectedImageRef,
     selectedWidgetRef,
     widgetSettingsOpenRef,
@@ -717,7 +827,7 @@ export function useNoteEditorSession({
     canConfigureWidget,
     bodyChars,
     peers,
-    collabConnection,
+    collabConnection: gone ? 'gone' as const : collabConnection,
     markEditing,
     selectionAnchor,
     activeMarks,
@@ -738,6 +848,9 @@ export function useNoteEditorSession({
     handleUnschedule,
     handleDelete,
     requestClose,
+    prepareLeave,
+    // 删掉的文档没有可保存的地方，外面别再因为它不敢关、不敢刷新。
+    dirty: dirty && !gone,
     placeImage,
     handleUpload,
     heading,
@@ -752,6 +865,7 @@ export function useNoteEditorSession({
     rememberVisualRange,
     applyLink,
     pasteAsLink,
+    keepPastedImages,
     selectImage,
     selectWidget,
     imageOp,

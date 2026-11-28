@@ -64,14 +64,7 @@ pub(super) async fn start_delivery(
 ) {
     let mut stored = load_session(&db, sink.platform(), &key)
         .await
-        .unwrap_or(StoredSession {
-            session_id: String::new(),
-            last_run_id: None,
-            last_event_seq: 0,
-            original_input: String::new(),
-            binding: None,
-            address: None,
-        });
+        .unwrap_or_default();
     if let Some(id) = run.session_id() {
         stored.session_id = id.to_string();
     }
@@ -180,7 +173,7 @@ async fn destroy_session(
         }
         cancel_session_tasks(db, user_id, &session.session_id).await;
         if let Err(error) = db.execute_raw(Statement::from_sql_and_values(DatabaseBackend::Postgres,
-            "DELETE FROM tapp_runtime_registry WHERE subject_id = $1 AND \
+            "DELETE FROM runtime_registry WHERE subject_id = $1 AND \
              ((namespace IN ($2, $3, $4) AND record_id = $5) OR (namespace = $6 AND starts_with(record_id, $5 || ':')))",
             [user_id.into(), platform.session_ns().into(), platform.pending_ns().into(), platform.outbound_ns().into(), key.into(), platform.inbound_ns().into()])).await {
             warn!(%error, "revoked channel projection cleanup failed");
@@ -300,11 +293,19 @@ async fn start_outbox_delivery(db: DatabaseConnection, key: String, sink: Channe
 pub(crate) async fn run_recovery_worker() {
     let mut tick = tokio::time::interval(Duration::from_secs(10));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut waiting_taken_back = false;
     loop {
         tick.tick().await;
-        let Ok(db) = shared_registry::database() else {
+        let Ok(db) = crate::services::process_db::database() else {
             continue;
         };
+        // Once a process: what came in private chats while she slept.
+        if !waiting_taken_back {
+            waiting_taken_back = true;
+            super::chat_waiting::take_back_waiting(&db).await;
+            // And what was held while she was away, if she is here now (D3).
+            tokio::spawn(super::held::replay(db.clone()));
+        }
         for platform in ChannelPlatform::ALL {
             let Ok(rows) = shared_registry::list(&db, platform.session_ns(), None, None).await
             else {

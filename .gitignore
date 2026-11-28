@@ -39,7 +39,6 @@ nul
 # --- Dependencies (never commit accidental root installs) ---
 /node_modules/
 /.pnpm-store
-/tools/tapp-cli/node_modules/
 
 # --- Logs / temp ---
 *.log
@@ -59,7 +58,6 @@ logs/
 out/
 *.build
 /.astro
-/tools/tapp-cli/dist/
 /.verify-tapp-audit
 
 # --- Docker local overrides / volumes ---
@@ -85,13 +83,9 @@ docker/volumes/
 # Independent crates (not workspace members)
 /proxy/target/
 /updater/target/
-/tools/tapp-contract-export/target/
-/crates/tapp-contract/target/
 # Nested lockfiles must not reappear under workspace members / tools
 /backend/Cargo.lock
 /backend/migrations/Cargo.lock
-/tools/tapp-contract-export/Cargo.lock
-/crates/tapp-contract/Cargo.lock
 
 # --- Backend runtime data (seeded skills/*.md remain tracked) ---
 /backend/data/phantasi
@@ -108,7 +102,9 @@ docker/volumes/
 # --- Updater / deploy host runtime (never in git) ---
 /state/
 /backups/
+/backup-keys/
 /pgdata/
+/cache/
 /guard-policy/
 /.dev-updater/
 
@@ -125,19 +121,21 @@ backend/data/.bootstrap-claimed
 /frontend/tests/*
 !/frontend/tests/browser/
 /frontend/tests/browser/*
-!/frontend/tests/browser/rigImport.spec.ts
-!/frontend/tests/browser/shoulderFusion.spec.ts
-!/frontend/tests/browser/hairFollow.spec.ts
-!/frontend/tests/browser/earwearAttachment.spec.ts
-!/frontend/tests/browser/torsoResponse.spec.ts
 !/frontend/tests/browser/poseCorrectionEditor.spec.ts
 !/frontend/tests/browser/touchHandoff.spec.ts
 !/frontend/tests/browser/fixture/
 /frontend/tests/browser/fixture/*
-!/frontend/tests/browser/fixture/rigImport.html
-!/frontend/tests/browser/fixture/rigImport.ts
 !/frontend/tests/browser/fixture/poseCorrectionEditor.tsx
 !/frontend/tests/browser/fixture/touchHandoff.tsx
+
+# Studio Agent editing regressions
+!/frontend/tests/browser/noteAgent.spec.ts
+!/frontend/tests/browser/fixture/noteAgent.tsx
+
+# TAPP title gestures, tiling and iframe continuity regressions
+!/frontend/tests/browser/tappWindows.spec.ts
+!/frontend/tests/browser/fixture/tappWindows.tsx
+!/frontend/tests/browser/fixture/tappWindows.css
 
 # Authenticated media preview lifecycle regressions
 !/frontend/tests/browser/mediaSource.spec.ts
@@ -147,6 +145,14 @@ backend/data/.bootstrap-claimed
 # Navigation island browser regressions
 !/frontend/tests/browser/navigationIsland.spec.ts
 !/frontend/tests/browser/fixture/navigationIsland.tsx
+
+# Journal reader browser history regressions
+!/frontend/tests/browser/journalReaderHistory.spec.ts
+!/frontend/tests/browser/fixture/journalReaderHistory.tsx
+
+# Journal reader progress restoration regressions
+!/frontend/tests/browser/readerProgress.spec.ts
+!/frontend/tests/browser/fixture/readerProgress.tsx
 
 # Liquid glass browser integration regressions
 !/frontend/tests/browser/liquidGlass.spec.ts
@@ -206,6 +212,12 @@ backend/data/.bootstrap-claimed
 !/frontend/tests/browser/noteEditorSettings.spec.ts
 !/frontend/tests/browser/fixture/noteEditorSettings.html
 !/frontend/tests/browser/fixture/noteEditorSettings.tsx
+
+# Blog comments embed: guest view, replies and confirmed delete
+!/frontend/tests/browser/embedComments.spec.ts
+!/frontend/tests/browser/fixture/embedComments.html
+!/frontend/tests/browser/fixture/embedComments.tsx
+!/frontend/tests/browser/fixture/embedCommentsHost.html
 !/frontend/tests/browser/noteImageEditing.spec.ts
 !/frontend/tests/browser/fixture/noteImageEditing.html
 !/frontend/tests/browser/fixture/noteImageEditing.tsx
@@ -222,6 +234,10 @@ backend/data/.bootstrap-claimed
 # TAPP real-browser lifecycle regression
 !/frontend/tests/browser/tappLifecycle.spec.ts
 !/frontend/tests/browser/fixture/tappLifecycle.tsx
+
+# TAPP popup layer: gesture gate, retract/reopen, focus containment, destroy on stop
+!/frontend/tests/browser/tappPopup.spec.ts
+!/frontend/tests/browser/fixture/tappPopup.tsx
 
 # Read-only production performance checks against an explicit live backend.
 !/frontend/tests/production/livePerformance.spec.ts
@@ -338,7 +354,22 @@ backend/data/.bootstrap-claimed
 !frontend/tests/browser/fixture/friendLinks.html
 !frontend/tests/browser/fixture/friendLinks.tsx
 
+!frontend/tests/browser/gamePresence.spec.ts
+!frontend/tests/browser/fixture/gamePresence.html
+!frontend/tests/browser/fixture/gamePresence.tsx
+!frontend/tests/browser/fixture/gamePresence.css
+
 # Wallpaper selection browser regression
 !/frontend/tests/browser/wallpaperMedia.spec.ts
 !/frontend/tests/browser/fixture/wallpaperMedia.html
 !/frontend/tests/browser/fixture/wallpaperMedia.tsx
+
+# Custom social icon lazy-loading regressions
+!/frontend/tests/browser/socialNetworkIcons.spec.ts
+!/frontend/tests/browser/fixture/socialNetworkIcons.html
+!/frontend/tests/browser/fixture/socialNetworkIcons.tsx
+!/frontend/tests/browser/fixture/socialNetworkIcons.css
+
+# G0 goldens: recorded on each machine with MYRIAD_RECORD_G0=1, never committed.
+# (G1 trajectories are recorded inside the core/ submodule.)
+/backend/src/services/channel_group/g0/

@@ -30,6 +30,9 @@ on:
         type: boolean
         default: false
 
+permissions:
+  contents: read
+
 env:
   REGISTRY: docker.io
   # Docker Hub namespace = DOCKERHUB_USERNAME secret. Forks set their own
@@ -81,7 +84,7 @@ jobs:
             FORCE_INFRA=true
           fi
           TITLE=$(git log -1 --format=%s HEAD 2>/dev/null || true)
-          if printf '%s\n' "$TITLE" | grep -qF -- '-full'; then
+          if printf '%s\n' "$TITLE" | grep -qE -- '(^|[[:space:]])-full([[:space:]]|$)'; then
             FORCE_INFRA=true
             echo "Tagged commit title contains -full — forcing proxy/updater"
           fi
@@ -164,6 +167,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+        with:
+          submodules: true
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -213,6 +218,8 @@ jobs:
       REGISTRY_IMAGE: docker.io/${{ secrets.DOCKERHUB_USERNAME }}/myriad-${{ matrix.component }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          submodules: true
 
       - name: Compute dockerfile path
         id: paths
@@ -225,6 +232,8 @@ jobs:
           esac
           platform="${{ matrix.platform }}"
           echo "platform_pair=${platform//\//-}" >>"$GITHUB_OUTPUT"
+          core_commit=$(git rev-parse HEAD:core 2>/dev/null || true)
+          echo "core_commit=${core_commit}" >>"$GITHUB_OUTPUT"
 
       - name: Check Dockerfile presence
         id: check
@@ -278,6 +287,7 @@ jobs:
           build-args: |
             MYRIAD_VERSION=${{ needs.resolve.outputs.version }}
             MYRIAD_COMMIT_SHA=${{ github.sha }}
+            MYRIAD_CORE_COMMIT=${{ steps.paths.outputs.core_commit }}
             CARGO_PROFILE=ci-release
           labels: ${{ steps.compose.outputs.labels }}
           outputs: type=image,name=${{ env.REGISTRY_IMAGE }},push-by-digest=true,name-canonical=true,push=true
@@ -475,10 +485,13 @@ jobs:
           # release/overrides/<version>.json (deep-merged after generation).
           # example.release.json documents the same policy but is not read at
           # assemble time.
-          MIN_FROM_VERSION="v0.4.0"
-          # v0.4.10 first enforces running proxy split-worker routing capabilities.
-          # Older updaters must self-update before they can install split runtimes.
-          MIN_UPDATER_VERSION="v0.4.10"
+          # The backend refuses a database that never ran 0.6.1 (see
+          # backend/migrations/lib.rs SUPPORT_FLOOR_SCHEMA_MARK); preflight
+          # refuses it first, before anything is pulled or stopped.
+          MIN_FROM_VERSION="v0.6.1"
+          # v0.5.8 preserves the installed storage layout across template updates
+          # and permits only fixed direct data/cache binds through Guard.
+          MIN_UPDATER_VERSION="v0.5.8"
 
           jq -n \
             --arg version "$VERSION" \

@@ -360,12 +360,13 @@ pub async fn like_object(
             DatabaseBackend::Postgres,
             r#"INSERT INTO federation_object_interactions
                    (user_id, object_id, kind, activity_id, created_at)
-               VALUES ($1, $2, 'like', $3, NOW())
+               VALUES ($1, $2, 'like', $3, $4::timestamptz)
                ON CONFLICT (user_id, object_id, kind) DO NOTHING"#,
             [
                 user_id.into(),
                 object_id.clone().into(),
                 activity_id.clone().into(),
+                crate::clock::now().into(),
             ],
         ))
         .await
@@ -412,7 +413,7 @@ pub async fn like_object(
     .map_err(db_err)?;
     txn.commit().await.map_err(db_err)?;
     // Like 只投原作者，不进粉丝的首页。
-    deliver_to_object_author(db, act_db_id, &like_json, &object_id).await;
+    deliver_to_object_author(db, act_db_id, &object_id).await;
 
     let st = stats_for_one(db, user_id, &object_id).await?;
     Ok(InteractionResponse {
@@ -484,18 +485,18 @@ pub async fn unlike_object(
             &undo_id,
             "Undo",
             None,
-            undo_json.clone(),
+            undo_json,
         )
         .await
         .map_err(db_err)?;
-        undo = Some((act_db_id, undo_json));
+        undo = Some(act_db_id);
     }
     txn.commit().await.map_err(db_err)?;
 
     // 与 Like 对称：只投原作者。粉丝从没收到过这个 Like，给他们发
     // Undo(Like) 只是空转（远端按 remote_actor_id 删不到任何行）。
-    if let Some((act_db_id, undo_json)) = undo {
-        deliver_to_object_author(db, act_db_id, &undo_json, &object_id).await;
+    if let Some(act_db_id) = undo {
+        deliver_to_object_author(db, act_db_id, &object_id).await;
     }
 
     let st = stats_for_one(db, user_id, &object_id).await?;
@@ -528,9 +529,13 @@ pub async fn bookmark_object(
         DatabaseBackend::Postgres,
         r#"INSERT INTO federation_object_interactions
                (user_id, object_id, kind, created_at)
-           VALUES ($1, $2, 'bookmark', NOW())
+           VALUES ($1, $2, 'bookmark', $3::timestamptz)
            ON CONFLICT (user_id, object_id, kind) DO NOTHING"#,
-        [user_id.into(), object_id.clone().into()],
+        [
+            user_id.into(),
+            object_id.clone().into(),
+            crate::clock::now().into(),
+        ],
     ))
     .await
     .map_err(db_err)?;
@@ -987,12 +992,13 @@ pub async fn announce_object(
             DatabaseBackend::Postgres,
             r#"INSERT INTO federation_object_interactions
                    (user_id, object_id, kind, activity_id, created_at)
-               VALUES ($1, $2, 'announce', $3, NOW())
+               VALUES ($1, $2, 'announce', $3, $4::timestamptz)
                ON CONFLICT (user_id, object_id, kind) DO NOTHING"#,
             [
                 user_id.into(),
                 object_id.clone().into(),
                 activity_id.clone().into(),
+                crate::clock::now().into(),
             ],
         ))
         .await
@@ -1095,12 +1101,13 @@ pub async fn announce_object(
         DatabaseBackend::Postgres,
         r#"INSERT INTO federation_published_content
                (user_id, content_type, content_id, activity_id, visibility, published_at)
-           VALUES ($1, 'repost', $2, $3, 'public', NOW())
+           VALUES ($1, 'repost', $2, $3, 'public', $4::timestamptz)
            ON CONFLICT (content_type, content_id) DO NOTHING"#,
         [
             user_id.into(),
             note_content_id.clone().into(),
             activity_id.clone().into(),
+            crate::clock::now().into(),
         ],
     ))
     .await
@@ -1126,7 +1133,7 @@ pub async fn announce_object(
 
     // 提交后：同实例粉丝进程内投递、通知原作者，都逐个尽力而为。
     content::deliver_to_local_followers(db, &staged.local_followers, &create_json).await;
-    deliver_to_object_author(db, act_db_id, &create_json, &object_id).await;
+    deliver_to_object_author(db, act_db_id, &object_id).await;
 
     let st = stats_for_one(db, user_id, &object_id).await?;
     Ok(InteractionResponse {
@@ -1372,13 +1379,7 @@ pub(crate) async fn deliver_withdrawn_repost(db: &DatabaseConnection, withdrawn:
     content::deliver_to_local_followers(db, &withdrawn.local_followers, &withdrawn.activity_json)
         .await;
     if let Some(object_id) = withdrawn.quoted_object_id.as_deref() {
-        deliver_to_object_author(
-            db,
-            withdrawn.activity_db_id,
-            &withdrawn.activity_json,
-            object_id,
-        )
-        .await;
+        deliver_to_object_author(db, withdrawn.activity_db_id, object_id).await;
     }
 }
 
@@ -1388,7 +1389,6 @@ pub(crate) async fn deliver_withdrawn_repost(db: &DatabaseConnection, withdrawn:
 async fn deliver_to_object_author(
     db: &DatabaseConnection,
     activity_db_id: i32,
-    activity_json: &serde_json::Value,
     object_id: &str,
 ) {
     let Some(author) = resolve_object_author(db, object_id).await else {
@@ -1435,13 +1435,16 @@ async fn deliver_to_object_author(
             // 去重交给 (activity_id, target_inbox) 唯一索引。
             r#"INSERT INTO federation_delivery_queue
                    (activity_id, target_inbox, target_domain, status, created_at)
-               VALUES ($1, $2, $3, 'pending', NOW())
+               VALUES ($1, $2, $3, 'pending', $4::timestamptz)
                ON CONFLICT (activity_id, target_inbox) DO NOTHING"#,
-            [activity_db_id.into(), inbox.into(), domain.into()],
+            [
+                activity_db_id.into(),
+                inbox.into(),
+                domain.into(),
+                crate::clock::now().into(),
+            ],
         ))
         .await;
-
-    let _ = activity_json; // activity already stored by caller
 }
 
 // Inbound handling

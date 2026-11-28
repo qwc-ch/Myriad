@@ -96,12 +96,8 @@ pub(super) fn build_base_api_router(
                 middleware::auth::admin_middleware,
             )),
         )
-        // 站点访客统计：collect/pageview 公开写入；summary 仅管理员
+        // 站点访客统计：collect 公开写入；summary 仅管理员
         .route("/api/analytics/collect", post(api::analytics::collect))
-        .route(
-            "/api/analytics/pageview",
-            post(api::analytics::record_pageview),
-        )
         // 公开访客卡片：站点总量 + 5 日趋势 + 调用者自己的到达序号，
         // 页面 / 来源 / 国家 / 停留等细分仍然只走下面的 admin summary
         .route(
@@ -429,37 +425,16 @@ pub(super) fn build_base_api_router(
         // SEO：sitemap / robots / 公开 Tapp·Phantasi 摘要与爬虫 HTML 壳
         .route("/sitemap.xml", get(api::seo::sitemap_xml))
         .route("/api/seo/sitemap.xml", get(api::seo::sitemap_xml))
-        .route("/journal/notes.xml", get(api::phantasi::notes_rss))
         .route("/robots.txt", get(api::seo::robots_txt))
         .route("/llms.txt", get(api::seo::llms_txt))
         .route("/api/seo/llms.txt", get(api::seo::llms_txt))
         .route("/api/seo/tapp/{tapp_id}", get(api::seo::tapp_seo_summary))
-        .route(
-            "/api/seo/phantasi/{item_id}",
-            get(api::seo::phantasi_item_seo_summary),
-        )
         .merge(
             Router::new()
                 .route("/", get(api::seo::home_seo_html))
                 .route("/tapp", get(api::seo::tapp_list_seo_html))
                 .route("/tapp/run/{tapp_id}", get(api::seo::tapp_run_seo_html))
-                .route("/journal", get(api::seo::phantasi_list_seo_html))
-                .route("/journal/feeds", get(api::seo::journal_feeds_list_seo_html))
-                .route(
-                    "/journal/topics/{topic}",
-                    get(api::seo::journal_topic_seo_html),
-                )
-                .route("/journal/notes", get(api::seo::journal_notes_list_seo_html))
-                .route(
-                    "/journal/friends",
-                    get(api::seo::journal_friends_list_seo_html),
-                )
-                .route(
-                    "/journal/articles/{item_id}",
-                    get(api::seo::phantasi_item_seo_html),
-                )
                 .route("/library", get(api::seo::library_seo_html))
-                .route("/reports", get(api::seo::reports_seo_html))
                 .layer(from_fn(api::seo::spa_document_bypass)),
         )
         // CSRF Token 获取端点
@@ -524,7 +499,7 @@ mod config_mode_route_tests {
         let body = &src[start..];
         assert!(
             body.contains("public_media_routes"),
-            "web process must serve /media/federation and /media/assets"
+            "web process must serve /media/assets"
         );
     }
 }

@@ -67,6 +67,11 @@ fn is_api_path(path: &str) -> bool {
     under("/api") || under("/tapi") || path == "/health"
 }
 
+/// 嵌入页（伴读、评论、友链申请、创作台）用自己的 `embed.html`，不带主站外壳。
+fn is_embed_document_path(path: &str) -> bool {
+    path == "/embed" || path.starts_with("/embed/")
+}
+
 /// Final API fallback. A config-mode process only built the setup route graph,
 /// so anything it did not register is "finish setup first", not "no such API".
 fn unmatched_api_response(config_mode: bool, req: &Request) -> Response {
@@ -130,7 +135,7 @@ pub(crate) async fn start_unified_server(
 
     // A FULL_MODE process losing its registered DB handle must not silently
     // degrade into an unauthenticated setup router.
-    let db_opt = match services::tapp_registry::database() {
+    let db_opt = match services::process_db::database() {
         Ok(db) => Some(db),
         Err(_) if CONFIG_MODE.load(Ordering::Relaxed) => None,
         Err(error) => {
@@ -168,7 +173,8 @@ pub(crate) async fn start_unified_server(
             GLOBAL_DYNAMIC_CONFIG.clone(),
         );
         let routes = base::build_base_api_router(app_state.clone())
-            .merge(authenticated::build_authenticated_router(app_state.clone()));
+            .merge(authenticated::build_authenticated_router(app_state.clone()))
+            .merge(crate::api::blog::router(app_state.clone()));
         let routes = if role == crate::runtime_role::RuntimeRole::All {
             routes
                 .merge(build_federation_router(app_state.clone()))
@@ -205,6 +211,7 @@ pub(crate) async fn start_unified_server(
         .layer(from_fn(middleware::rate_limit::rate_limit_middleware)) // Rate limiting
         // Apply security headers after the complete route graph is assembled.
         .layer(from_fn(middleware::security::security_headers_middleware))
+        .layer(from_fn(middleware::cookie_secure::cookie_secure_middleware))
         // Global 50 MiB default for most routes. Nested federation uses from_fn
         // live_inbox_body_limit / live_authenticated_body_limit, not DefaultBodyLimit.
         .layer(axum::extract::DefaultBodyLimit::max(50 * 1024 * 1024))
@@ -214,6 +221,9 @@ pub(crate) async fn start_unified_server(
         // agent EventSource and /api/proxy/image stay uncompressed.
         .layer(CompressionLayer::new());
 
+    #[cfg(feature = "hotpath")]
+    let api_router = api_router.layer(hotpath::AxumLayer::new());
+
     // SPA fallback vs API-only depending on frontend_dist_path.
     let app: Router = if std::path::Path::new(&config.frontend_dist_path).exists() {
         tracing::info!("Serving frontend from: {}", config.frontend_dist_path);
@@ -221,6 +231,10 @@ pub(crate) async fn start_unified_server(
         // 重要：ServeDir 对任何非 GET/HEAD 请求直接返回 405，所以 /api/* 绝不能落到
         // 静态文件服务——未注册的 POST 应是可读的 JSON 404，不是 405。
         let index_html = std::path::Path::new(&config.frontend_dist_path).join("index.html");
+        let embed_html = tower::Layer::layer(
+            &CompressionLayer::new(),
+            ServeFile::new(std::path::Path::new(&config.frontend_dist_path).join("embed.html")),
+        );
         // CompressionLayer 包住 ServeDir。默认谓词跳过图片（除 SVG）和 SSE。
         let serve_dir = tower::Layer::layer(
             &CompressionLayer::new(),
@@ -229,6 +243,7 @@ pub(crate) async fn start_unified_server(
 
         api_router.fallback(move |req: Request| {
             let serve_dir = serve_dir.clone();
+            let embed_html = embed_html.clone();
             async move {
                 let path = req.uri().path();
                 if is_api_path(path) {
@@ -237,7 +252,12 @@ pub(crate) async fn start_unified_server(
                 // Resolve the cache tier before `req` is consumed by oneshot.
                 let cache_control = static_asset_cache_control(path);
                 use tower::ServiceExt;
-                match serve_dir.oneshot(req).await {
+                let served = if is_embed_document_path(path) {
+                    embed_html.oneshot(req).await.map(IntoResponse::into_response).map_err(|_| ())
+                } else {
+                    serve_dir.oneshot(req).await.map(IntoResponse::into_response).map_err(|_| ())
+                };
+                match served {
                     Ok(res) => {
                         let mut res = res.into_response();
                         res.headers_mut().insert(
@@ -328,11 +348,15 @@ async fn reload_config_if_requested() {
             );
             if !reconnect {
                 tracing::info!("♻️ Database target unchanged; skipping reconnect");
-                if let Ok(db) = services::tapp_registry::database() {
+                if let Ok(db) = services::process_db::database() {
                     let config_service = ConfigService::new(db);
                     match config_service.load_config().await {
                         Ok(dynamic_config) => {
-                            *GLOBAL_DYNAMIC_CONFIG.write().await = dynamic_config;
+                            services::config_service::install_dynamic_config(
+                                &GLOBAL_DYNAMIC_CONFIG,
+                                dynamic_config,
+                            )
+                            .await;
                             tracing::info!("✅ Dynamic configuration reloaded from database");
                         }
                         Err(e) => {
@@ -359,13 +383,17 @@ async fn reload_config_if_requested() {
                         }
 
                         // Update process DB for health checks + background services
-                        services::tapp_registry::set_process_database(db.clone());
+                        services::process_db::set_process_database(db.clone());
 
                         // Reload dynamic configuration from database
                         let config_service = ConfigService::new(db);
                         match config_service.load_config().await {
                             Ok(dynamic_config) => {
-                                *GLOBAL_DYNAMIC_CONFIG.write().await = dynamic_config;
+                                services::config_service::install_dynamic_config(
+                                    &GLOBAL_DYNAMIC_CONFIG,
+                                    dynamic_config,
+                                )
+                                .await;
                                 tracing::info!("✅ Dynamic configuration reloaded from database");
                             }
                             Err(e) => {
@@ -405,7 +433,7 @@ async fn reload_config_if_requested() {
 }
 
 async fn probe_health() {
-    match services::tapp_registry::database() {
+    match services::process_db::database() {
         Ok(db) => {
             if crate::db::health::probe_database(&db).await {
                 tracing::debug!("💚 Database health check passed");
@@ -430,6 +458,21 @@ async fn probe_health() {
             crate::db::health::record_storage_writable(false);
             tracing::error!("❌ Storage writability probe join failed: {}", e);
         }
+    }
+}
+
+#[cfg(test)]
+mod embed_document_tests {
+    use super::is_embed_document_path;
+
+    #[test]
+    fn embed_pages_use_their_own_document() {
+        assert!(is_embed_document_path("/embed/studio/overlay"));
+        assert!(is_embed_document_path("/embed/studio/tool/notes"));
+        assert!(is_embed_document_path("/embed/comments/3"));
+        assert!(is_embed_document_path("/embed/companion/3"));
+        assert!(!is_embed_document_path("/embedded"));
+        assert!(!is_embed_document_path("/studio/notes"));
     }
 }
 

@@ -12,7 +12,6 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::sse::{Event, KeepAlive, Sse},
 };
-use chrono::Utc;
 use futures::Stream;
 use sea_orm::DatabaseConnection;
 use serde_json::{Value, json};
@@ -45,16 +44,13 @@ use crate::{
 
 use super::{
     RuntimeGrantContext,
-    common::{
-        check_anonymous_rate_limit, check_rate_limit, current_tapp_user_role, parse_user_id,
-        resolve_accessible_tapp, validate_prompt_security,
-    },
+    common::{check_anonymous_rate_limit, check_rate_limit},
     shared_registry::{self, RegistryIdentity},
 };
 
 // Domain types (HTTP request/response surfaces).
 // AiContextRef lives in services::ai_task_context; not re-exported here.
-pub use crate::services::ai_task_execute::{AiTaskOutputRequest, CreateAiTaskRequest};
+pub use crate::services::ai_task_execute::CreateAiTaskRequest;
 pub use crate::services::ai_task_registry::{AiTaskDelivery, AiTaskSnapshot};
 
 type ApiError = HttpError;
@@ -103,9 +99,7 @@ fn context_api_error(err: AiContextError) -> ApiError {
 }
 
 // Cancel helpers for runtime_grant (local + durable shared registry).
-pub(super) use crate::services::ai_task_runtime::{
-    cancel_all_tapp_ai_tasks, cancel_runtime_ai_tasks, cancel_tapp_ai_tasks,
-};
+pub(super) use crate::services::ai_task_runtime::{cancel_runtime_ai_tasks, cancel_tapp_ai_tasks};
 
 fn authorize_persisted<'a>(
     task: &'a PersistedAiTask,
@@ -306,7 +300,8 @@ pub async fn create_ai_task(
     )
     .map(|ip| ip.to_string());
     if role == UserRole::Guest {
-        check_anonymous_rate_limit(&db, client_ip.as_deref(), runtime.tapp_id()).await?;
+        check_anonymous_rate_limit(&db, client_ip.as_deref(), runtime.tapp_id(), "ai.anonymous")
+            .await?;
     }
     let estimated_tokens = if matches!(
         request.operation,
@@ -354,7 +349,7 @@ pub async fn create_ai_task(
         runtime.tapp_id(),
         request.idempotency_key.as_deref(),
     );
-    let now = Utc::now().to_rfc3339();
+    let now = crate::clock::now().to_rfc3339();
     let snapshot = AiTaskSnapshot {
         task_id: task_id.clone(),
         status: AiTaskStatus::Queued,

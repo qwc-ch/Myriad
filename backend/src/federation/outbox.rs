@@ -2,7 +2,7 @@
 //!
 //! 用户的 Outbox — AP 兼容的活动历史
 //! `GET /users/{username}/outbox` 返回 OrderedCollection 摘要
-//! `GET /users/{username}/outbox?page=N` 返回 OrderedCollectionPage
+//! `GET /users/{username}/outbox?page=1`（第一页）/ `?cursor=…` 返回 OrderedCollectionPage
 
 use axum::{
     Json,
@@ -74,9 +74,9 @@ pub(crate) async fn public_local_objects(
 
 #[derive(Debug, Deserialize)]
 pub struct OutboxQuery {
-    /// 传统页码。仍然接受（远端可能缓存过这类 URL），但我们只在 `first`
-    /// 里生成 `?page=1`；之后的 `next` 一律用游标。
-    pub page: Option<u32>,
+    /// 只标记「第一页」：`first` 生成 `?page=1`，之后的 `next` 一律用游标。
+    /// 值不参与定位，所以任何写法（`?page=1`、Mastodon 的 `?page=true`）都收。
+    pub page: Option<String>,
     /// Keyset 游标：`<published_at 微秒>.<activity id>`。
     pub cursor: Option<String>,
 }
@@ -113,7 +113,7 @@ fn encode_cursor(published_us: i64, id: i32) -> String {
 ///
 /// - 无参数：返回 `OrderedCollection` 摘要（`totalItems` + `first`）
 /// - `?cursor=…`：keyset 分页，`next` 链接都是这种形态
-/// - `?page=N`：传统页码，仍接受；`first` 仍生成 `?page=1`，之后 `next` 用游标
+/// - `?page=…`：第一页（`first` 生成 `?page=1`）；之后 `next` 用游标
 ///
 /// keyset 用 `(published_at, id)` 作游标。
 /// `COUNT(*)` 只在无分页参数的摘要文档跑一次。
@@ -166,11 +166,6 @@ pub async fn get_outbox(
         Some(raw) => parse_cursor(raw),
         None => PagePosition::Start,
     };
-    // 传统 `?page=N` 仍走 OFFSET（`first` 会生成 `?page=1`）。
-    let legacy_offset = match (&position, query.page) {
-        (PagePosition::Start, Some(p)) => (p.max(1) as i64 - 1) * OUTBOX_PAGE_SIZE,
-        _ => 0,
-    };
 
     // 多取一条用来判断"还有没有下一页"，省掉一次 COUNT
     let fetch = OUTBOX_PAGE_SIZE + 1;
@@ -181,16 +176,16 @@ pub async fn get_outbox(
                 format!(
                     "SELECT a.object_json, a.id, a.published_at {} \
                      AND a.user_id = $1 \
-                     ORDER BY a.published_at DESC, a.id DESC LIMIT $2 OFFSET $3",
+                     ORDER BY a.published_at DESC, a.id DESC LIMIT $2",
                     PUBLIC_CONTENT_PROJECTION
                 ),
-                [user_id.into(), fetch.into(), legacy_offset.into()],
+                [user_id.into(), fetch.into()],
             ))
             .await
         }
         PagePosition::After { published_us, id } => {
             let ts = chrono::DateTime::from_timestamp_micros(published_us)
-                .unwrap_or_else(chrono::Utc::now);
+                .unwrap_or_else(crate::clock::now);
             db.query_all_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
                 format!(
@@ -235,7 +230,7 @@ pub async fn get_outbox(
 
     let page_id = match query.cursor.as_deref() {
         Some(c) => format!("{}?cursor={}", outbox_id, c),
-        None => format!("{}?page={}", outbox_id, query.page.unwrap_or(1).max(1)),
+        None => format!("{}?page=1", outbox_id),
     };
 
     let page_doc = OrderedCollectionPage {
@@ -381,9 +376,9 @@ async fn get_public_object(
         .query_one_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
             format!(
-                "SELECT a.object_json {} \\
-                 AND p.content_type = $1 \\
-                 AND (a.object_json -> 'object' ->> 'id') = $2 \\
+                "SELECT a.object_json {} \
+                 AND p.content_type = $1 \
+                 AND (a.object_json -> 'object' ->> 'id') = $2 \
                  LIMIT 1",
                 PUBLIC_CONTENT_PROJECTION
             ),
@@ -573,5 +568,113 @@ mod tests {
             &stale_cross_type,
             id
         ));
+    }
+
+    #[tokio::test]
+    async fn federation_outbox_and_delivery_lease_db_contracts_public_objects() {
+        use axum::{Router, body::Body, http::Request, routing::get};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let Some(fixture) = crate::federation::test_db::SchemaDb::new().await else {
+            return;
+        };
+        let db = &fixture.db;
+        db.execute_unprepared("INSERT INTO users (id, username) VALUES (1, 'alice')")
+            .await
+            .unwrap();
+        let app = Router::new()
+            .route("/notes/{id}", get(get_note))
+            .route("/reports/{id}", get(get_report))
+            .route("/phantasi/articles/{id}", get(get_phantasi_article))
+            .route("/tapps/{id}", get(get_tapp))
+            .route("/library/{id}", get(get_library))
+            .with_state(db.clone());
+        let base = get_base_url().await;
+
+        for (kind, path) in [
+            (ContentKind::Note, "/notes"),
+            (ContentKind::Report, "/reports"),
+            (ContentKind::PhantasiArticle, "/phantasi/articles"),
+            (ContentKind::Tapp, "/tapps"),
+            (ContentKind::Library, "/library"),
+        ] {
+            for visibility in ["public", "followers", "unpublished"] {
+                let id = format!("{}-{visibility}", kind.as_str());
+                let object_id = kind.object_url(&base, &id);
+                let activity_id = format!("{base}/activities/{id}");
+                let object = json!({
+                    "id": object_id,
+                    "type": kind.ap_type(),
+                    "mfp:contentType": kind.as_str(),
+                    "content": "public object route regression",
+                });
+                db.execute_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "INSERT INTO federation_activities \
+                     (activity_id, user_id, activity_type, object_json, is_local) \
+                     VALUES ($1, 1, 'Create', $2, true)",
+                    [
+                        activity_id.clone().into(),
+                        json!({"type": "Create", "object": object}).into(),
+                    ],
+                ))
+                .await
+                .unwrap();
+                if visibility != "unpublished" {
+                    db.execute_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Postgres,
+                        "INSERT INTO federation_published_content \
+                         (user_id, content_type, content_id, activity_id, visibility) \
+                         VALUES (1, $1, $2, $3, $4)",
+                        [
+                            kind.as_str().into(),
+                            id.clone().into(),
+                            activity_id.into(),
+                            visibility.into(),
+                        ],
+                    ))
+                    .await
+                    .unwrap();
+                }
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!("{path}/{id}"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                if visibility == "public" {
+                    assert_eq!(response.status(), StatusCode::OK, "{kind:?}");
+                    let body = response.into_body().collect().await.unwrap().to_bytes();
+                    let actual: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(
+                        actual, object,
+                        "returns the object, not its Create envelope"
+                    );
+                } else {
+                    assert_eq!(
+                        response.status(),
+                        StatusCode::NOT_FOUND,
+                        "{kind:?} {visibility}"
+                    );
+                }
+            }
+            let missing = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("{path}/missing"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(missing.status(), StatusCode::NOT_FOUND, "{kind:?} missing");
+        }
+        fixture.close().await;
     }
 }

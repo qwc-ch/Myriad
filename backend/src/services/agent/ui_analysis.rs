@@ -44,8 +44,9 @@ static RE_FUNC_NAME: Lazy<Regex> = Lazy::new(|| Regex::new(r#"(\w+)\s*\("#).unwr
 /// Allowed SPA route prefixes for `router.navigate`.
 ///
 /// Keep in lockstep with `frontend/src/App.tsx` `<Route path>`.
+/// `/blog` is the public notes site. `/studio` is note management.
 pub const VALID_ROUTER_PREFIXES: &[&str] = &[
-    "/", "/library", "/journal", "/reports", "/config", "/agent", "/tapp", "/setup",
+    "/", "/library", "/config", "/agent", "/tapp", "/setup", "/blog", "/studio",
 ];
 
 /// Allowed `page.interact` action names.
@@ -114,7 +115,7 @@ pub fn page_understand_frontend_actions(
     else {
         return Vec::new();
     };
-    let timestamp = chrono::Utc::now().timestamp_millis();
+    let timestamp = crate::clock::now().timestamp_millis();
     actions
         .iter()
         .filter_map(|step| {
@@ -587,12 +588,10 @@ pub fn detect_page_type(path: &str) -> &'static str {
         || path_lower.starts_with("/netease")
     {
         "platform"
-    } else if path_lower.starts_with("/journal") {
+    } else if path_lower.starts_with("/blog") || path_lower.starts_with("/studio") {
         "phantasi"
     } else if path_lower.starts_with("/tapp") {
         "tapp"
-    } else if path_lower.starts_with("/report") {
-        "report"
     } else if path_lower.starts_with("/settings") || path_lower.starts_with("/config") {
         "settings"
     } else if path_lower.starts_with("/profile") || path_lower.starts_with("/user") {
@@ -623,18 +622,12 @@ pub fn get_page_name(path: &str, page_type: &str) -> String {
             }
         }
         "phantasi" => {
-            if segments.get(1) == Some(&"notes") {
-                "Journal notes".to_string()
-            } else if segments.get(1) == Some(&"friends") {
-                "Journal friends".to_string()
-            } else if segments.get(1) == Some(&"articles") {
-                "Journal article".to_string()
-            } else if segments.get(1) == Some(&"workbench") {
-                "Journal workbench".to_string()
-            } else if segments.len() > 1 {
-                "Journal".to_string()
+            if segments.first() == Some(&"blog") && segments.get(1) == Some(&"posts") {
+                "Blog post".to_string()
+            } else if segments.first() == Some(&"blog") {
+                "Blog".to_string()
             } else {
-                "Journal".to_string()
+                "Notes".to_string()
             }
         }
         "tapp" => {
@@ -644,7 +637,6 @@ pub fn get_page_name(path: &str, page_type: &str) -> String {
                 "Tapp apps".to_string()
             }
         }
-        "report" => "Reports".to_string(),
         "settings" => "Settings".to_string(),
         "profile" => "Profile".to_string(),
         _ => "Page".to_string(),
@@ -702,7 +694,6 @@ pub fn build_breadcrumb(path: &str) -> Vec<String> {
             "netease" => "NetEase Music".to_string(),
             "phantasi" => "Phantasi".to_string(),
             "tapp" | "tapps" => "Tapp apps".to_string(),
-            "report" | "reports" => "Reports".to_string(),
             "settings" => "Settings".to_string(),
             "profile" => "Profile".to_string(),
             "detail" | "details" => "Detail".to_string(),
@@ -842,9 +833,13 @@ mod tests {
         assert!(is_valid_router_path("/tapp"));
         assert!(is_valid_router_path("/tapp/run/com.example"));
         assert!(is_valid_router_path("/library"));
-        assert!(is_valid_router_path("/journal/articles/1"));
+        assert!(is_valid_router_path("/blog"));
+        assert!(is_valid_router_path("/blog/posts/hello"));
+        assert!(is_valid_router_path("/studio"));
+        assert!(!is_valid_router_path("/journal"));
+        assert!(!is_valid_router_path("/journal/articles/1"));
         assert!(!is_valid_router_path("/phantasi/item/1"));
-        assert!(is_valid_router_path("/reports"));
+        assert!(!is_valid_router_path("/reports"));
         assert!(is_valid_router_path("/config"));
         assert!(is_valid_router_path("/agent/settings"));
         assert!(!is_valid_router_path("/agentish"));

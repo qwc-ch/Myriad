@@ -13,10 +13,8 @@ use sea_orm::{
     DatabaseConnection, EntityTrait, FromQueryResult, QueryFilter, QueryOrder, QuerySelect,
     Statement, TransactionTrait, Value as SeaValue, sea_query::OnConflict,
 };
-use serde::{Deserialize, Serialize};
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
-use tokio::sync::broadcast;
 
 use crate::services::jobs::{Every, JobHandle, JobRunner};
 
@@ -24,6 +22,9 @@ use crate::models::entities::{phantasi_items, phantasi_sources};
 use crate::services::notion_service::{NotionConfig, NotionService};
 use crate::services::phantasi_parser::{FeedParser, ParsedFeed, calculate_reading_stats};
 use crate::services::rsshub_service::RsshubService;
+
+#[path = "phantasi_feed_images.rs"]
+mod phantasi_feed_images;
 
 fn phantasi_store_failed(context: &'static str, error: impl std::fmt::Display) -> String {
     tracing::error!(%error, context, "phantasi store failed");
@@ -39,9 +40,11 @@ pub(crate) async fn insert_feed_items(
     if items.is_empty() {
         return Ok(Vec::new());
     }
-    let origins = crate::services::media::upgrade::configured_origins().await;
+    let origins = crate::services::media::configured_origins().await;
     let txn = db.begin().await?;
-    let inserted = match phantasi_items::Entity::insert_many(items)
+    // A multi-row RETURNING yields only the rows actually inserted; an
+    // all-conflict batch comes back as an empty Vec, not an error.
+    let inserted = phantasi_items::Entity::insert_many(items)
         .on_conflict(
             OnConflict::columns([
                 phantasi_items::Column::SourceId,
@@ -51,12 +54,7 @@ pub(crate) async fn insert_feed_items(
             .to_owned(),
         )
         .exec_with_returning(&txn)
-        .await
-    {
-        Ok(rows) => rows,
-        Err(sea_orm::DbErr::RecordNotInserted) => Vec::new(),
-        Err(error) => return Err(error),
-    };
+        .await?;
     for row in &inserted {
         let payload = serde_json::to_value(row)
             .map_err(|_| sea_orm::DbErr::Custom("Failed to serialize feed item".into()))?;
@@ -68,7 +66,7 @@ pub(crate) async fn insert_feed_items(
     Ok(inserted)
 }
 
-/// 把一次抓取结果里的新条目入库：按 guid 跳过已有条目、封面走图片缓存、
+/// 把一次抓取结果里的新条目入库：按 guid 跳过已有条目、封面和正文图片走图片缓存、
 /// 统一的字数/阅读时长算法、`ON CONFLICT DO NOTHING` 批量插入、AI 主题建议、
 /// `item_count` 原子自增。调度抓取与 Agent 订阅首批条目共用，返回真正插入的行。
 pub(crate) async fn store_feed_items(
@@ -76,7 +74,7 @@ pub(crate) async fn store_feed_items(
     source: &phantasi_sources::Model,
     feed: &ParsedFeed,
 ) -> Result<Vec<phantasi_items::Model>, String> {
-    let now = Utc::now();
+    let now = crate::clock::now();
 
     // 批量获取所有已存在的 guid，避免 N+1 查询
     let all_guids: Vec<&str> = feed.items.iter().map(|item| item.guid.as_str()).collect();
@@ -95,12 +93,13 @@ pub(crate) async fn store_feed_items(
     let mut new_items: Vec<phantasi_items::ActiveModel> = Vec::new();
 
     let image_cache = crate::services::image_cache::ImageCacheService::new();
-    let newcomers: Vec<_> = feed
+    let mut newcomers: Vec<_> = feed
         .items
         .iter()
         .filter(|item| !existing_guids.contains(&item.guid))
         .cloned()
         .collect();
+    cache_content_images(&image_cache, &mut newcomers).await;
     let mut processed_images: Vec<_> = stream::iter(newcomers.iter().cloned().enumerate())
         .map(|(index, item)| {
             let image_cache = image_cache.clone();
@@ -171,31 +170,19 @@ pub(crate) async fn store_feed_items(
     let candidate_len = new_items.len();
     let inserted = match insert_feed_items(db, new_items).await {
         Ok(models) => models,
-        // SeaORM may surface zero RETURNING rows as RecordNotInserted; for our
-        // DO NOTHING path that means concurrent/idempotent skips — count 0.
-        Err(sea_orm::DbErr::RecordNotInserted) => {
-            tracing::debug!(
-                source_id = source.id,
-                candidates = candidate_len,
-                "[PhantasiScheduler] insert skipped all candidates (concurrent ON CONFLICT DO NOTHING)"
-            );
-            Vec::new()
-        }
         Err(e) => {
             tracing::error!(%e, source_id = source.id, "failed to batch insert phantasi items");
             return Err("Failed to batch insert items".to_string());
         }
     };
     if inserted.is_empty() {
+        tracing::debug!(
+            source_id = source.id,
+            candidates = candidate_len,
+            "[PhantasiScheduler] insert skipped all candidates (concurrent ON CONFLICT DO NOTHING)"
+        );
         return Ok(inserted);
     }
-
-    let topic_db = db.clone();
-    let topic_ids: Vec<i32> = inserted.iter().map(|m| m.id).collect();
-    tokio::spawn(async move {
-        crate::services::phantasi_topics::recommend_topics_for_item_ids(&topic_db, &topic_ids)
-            .await;
-    });
 
     db.execute_raw(Statement::from_sql_and_values(
         DatabaseBackend::Postgres,
@@ -211,6 +198,93 @@ pub(crate) async fn store_feed_items(
     .map_err(|error| phantasi_store_failed("update source counts", error))?;
 
     Ok(inserted)
+}
+
+/// 正文和摘要里的 `<img>` 外链换成同源缓存地址。每篇和整批都有上限，失败的地址留在 HTML 里。
+///
+/// 这一步在 `insert_feed_items`（里面的 `bind_rss_item`）之前。缓存路径会被当成
+/// 本地引用扫到，但 RSS 绑定是 `Authority::External` + `Unresolved::Skip`：
+/// 可淘汰的图片缓存不会导入媒体目录，已经公开的资产仍会绑上。
+async fn cache_content_images(
+    cache: &crate::services::image_cache::ImageCacheService,
+    items: &mut [crate::services::phantasi_parser::ParsedItem],
+) {
+    use std::collections::{HashMap, HashSet};
+
+    let mut planned: Vec<(usize, Vec<String>)> = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let urls = phantasi_feed_images::plan_item_image_urls(
+            item.content.as_deref(),
+            item.summary.as_deref(),
+            &item.link,
+        );
+        if !urls.is_empty() {
+            planned.push((index, urls));
+        }
+    }
+
+    let mut seen = HashSet::new();
+    let mut fetch = Vec::new();
+    let mut batch_full = false;
+    for (_, urls) in &planned {
+        if batch_full {
+            break;
+        }
+        for url in urls {
+            if !seen.insert(url.clone()) {
+                continue;
+            }
+            if crate::federation::types::is_internal_url(url) {
+                continue;
+            }
+            if fetch.len() >= phantasi_feed_images::MAX_CONTENT_IMAGES_PER_BATCH {
+                batch_full = true;
+                break;
+            }
+            fetch.push(url.clone());
+        }
+    }
+    if fetch.is_empty() {
+        return;
+    }
+
+    let fetched: Vec<(String, Option<String>)> = stream::iter(fetch)
+        .map(|url| {
+            let cache = cache.clone();
+            async move {
+                let processed = cache.process_image_url(Some(&url)).await;
+                let cached_path =
+                    processed.filter(|value| value.starts_with("/api/phantasi/image-cache/"));
+                (url, cached_path)
+            }
+        })
+        .buffer_unordered(phantasi_feed_images::CONTENT_IMAGE_CONCURRENCY)
+        .collect()
+        .await;
+    let map: HashMap<String, String> = fetched
+        .into_iter()
+        .filter_map(|(url, path)| path.map(|path| (url, path)))
+        .collect();
+    if map.is_empty() {
+        return;
+    }
+
+    for (index, _) in planned {
+        let base = items[index].link.trim();
+        let base = (!base.is_empty()).then_some(base);
+        if let Some(html) = items[index].content.as_deref() {
+            let next = phantasi_feed_images::rewrite_content_images(html, base, &map);
+            if next != html {
+                items[index].content = Some(next);
+            }
+        }
+        if let Some(html) = items[index].summary.as_deref() {
+            let next = phantasi_feed_images::rewrite_content_images(html, base, &map);
+            if next != html {
+                items[index].summary = Some(next);
+            }
+        }
+    }
 }
 
 // 调度器常量
@@ -260,8 +334,9 @@ pub(crate) fn retry_interval_sql() -> String {
 /// 新条目封面缓存），并给崩溃进程留下的租约一个自动到期的上限。
 const FETCH_LEASE_MINUTES: i32 = 15;
 
-/// 租约空闲（从未占用或已过期）的判定。租约用数据库时钟，多实例之间不受应用主机时钟偏差影响。
-const LEASE_FREE_SQL: &str = "(fetch_lease_until IS NULL OR fetch_lease_until <= NOW())";
+/// 租约空闲（从未占用或已过期）的判定。租约用站点时钟（`crate::clock::now()`），
+/// 用到它的语句都把现在绑在 `$1`。
+const LEASE_FREE_SQL: &str = "(fetch_lease_until IS NULL OR fetch_lease_until <= $1::timestamptz)";
 
 /// 原子地领走一批到期订阅源：到期判定在 WHERE（LIMIT 之前），`SKIP LOCKED` 让并发
 /// tick 分到互不相交的行，同一语句写入租约，抓取期间别的抓取者看不到这些行。
@@ -281,7 +356,7 @@ pub(crate) fn claim_due_sources_sql() -> String {
            FOR UPDATE SKIP LOCKED \
          ) \
          UPDATE phantasi_sources s \
-         SET fetch_lease_until = NOW() + make_interval(mins => $3) \
+         SET fetch_lease_until = $1::timestamptz + make_interval(mins => $3) \
          FROM due WHERE s.id = due.id \
          RETURNING s.*",
         interval = retry_interval_sql()
@@ -341,11 +416,12 @@ pub(crate) async fn claim_source_for_refresh(
         DatabaseBackend::Postgres,
         format!(
             "UPDATE phantasi_sources \
-             SET fetch_lease_until = NOW() + make_interval(mins => $2) \
-             WHERE id = $1 AND {LEASE_FREE_SQL} \
+             SET fetch_lease_until = $1::timestamptz + make_interval(mins => $3) \
+             WHERE id = $2 AND {LEASE_FREE_SQL} \
              RETURNING *"
         ),
         [
+            crate::clock::now().into(),
             SeaValue::Int(Some(source_id)),
             SeaValue::Int(Some(FETCH_LEASE_MINUTES)),
         ],
@@ -433,35 +509,12 @@ const NOTE_SCHEDULE_INTERVAL_SECS: u64 = 15;
 /// 抓取 tick 的随机延后上限，错开共享同一张租约表的副本。
 const FEED_TICK_JITTER_SECS: u64 = 5;
 
-/// 通知广播通道容量
-const NOTIFICATION_CHANNEL_SIZE: usize = 100;
-
-/// 新文章通知消息
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct NewItemsNotification {
-    #[serde(rename = "type")]
-    pub msg_type: String,
-    /// 所属用户；WebSocket 和持久通知必须据此隔离。
-    pub user_id: i32,
-    /// 订阅源 ID
-    pub source_id: i32,
-    /// 订阅源名称
-    pub source_name: String,
-    /// 新文章数量
-    pub new_count: i32,
-    /// 新文章标题列表（最多 5 个）
-    pub titles: Vec<String>,
-    pub timestamp: i64,
-}
-
 /// Phantasi 调度引擎
 pub struct PhantasiSchedulerEngine {
     db: DatabaseConnection,
     parser: FeedParser,
     notion_service: NotionService,
     rsshub_service: RsshubService,
-    /// 前端通知通道
-    notification_tx: broadcast::Sender<NewItemsNotification>,
     /// 抓取与定时发布两个循环在进程 job runner 里的句柄；空表示未运行。
     jobs: std::sync::Mutex<Vec<JobHandle>>,
 }
@@ -478,20 +531,13 @@ enum FetchOutcome {
 impl PhantasiSchedulerEngine {
     /// 创建调度引擎
     pub fn new(db: DatabaseConnection) -> Self {
-        let (notification_tx, _) = broadcast::channel(NOTIFICATION_CHANNEL_SIZE);
         Self {
             rsshub_service: RsshubService::new(db.clone()),
             db,
             parser: FeedParser::new(),
             notion_service: NotionService::new(),
-            notification_tx,
             jobs: std::sync::Mutex::new(Vec::new()),
         }
-    }
-
-    /// 获取通知订阅
-    pub fn subscribe_notifications(&self) -> broadcast::Receiver<NewItemsNotification> {
-        self.notification_tx.subscribe()
     }
 
     /// 启动调度引擎：订阅源抓取与手帐定时发布各是进程 job runner 上的一个循环，
@@ -525,7 +571,6 @@ impl PhantasiSchedulerEngine {
             },
         ));
         let feed_db = self.db.clone();
-        let notification_tx = self.notification_tx.clone();
         jobs.push(
             runner.periodic(
                 "phantasi feeds",
@@ -533,9 +578,8 @@ impl PhantasiSchedulerEngine {
                     .jitter(Duration::from_secs(FEED_TICK_JITTER_SECS)),
                 move || {
                     let db = feed_db.clone();
-                    let notification_tx = notification_tx.clone();
                     async move {
-                        if let Err(e) = Self::tick(&db, &notification_tx).await {
+                        if let Err(e) = Self::tick(&db).await {
                             tracing::error!("[PhantasiScheduler] Tick error: {}", e);
                         }
                     }
@@ -560,11 +604,8 @@ impl PhantasiSchedulerEngine {
     }
 
     /// 主调度循环 tick
-    async fn tick(
-        db: &DatabaseConnection,
-        notification_tx: &broadcast::Sender<NewItemsNotification>,
-    ) -> Result<(), String> {
-        let now = Utc::now();
+    async fn tick(db: &DatabaseConnection) -> Result<(), String> {
+        let now = crate::clock::now();
         tracing::debug!("[PhantasiScheduler] Tick at {}", now);
 
         // Due predicate is in SQL so LIMIT cannot starve later-due sources; the same
@@ -585,7 +626,6 @@ impl PhantasiSchedulerEngine {
         // 并发处理，最多 MAX_CONCURRENT_FETCHES 个同时运行。
         // 收集本 tick 内新增了分类内容的 user_id，批末触发 phantasi-recommend 环网同步。
         let db_ref = db.clone();
-        let tx_ref = notification_tx.clone();
         let ring_users = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::<
             i32,
         >::new()));
@@ -593,12 +633,11 @@ impl PhantasiSchedulerEngine {
         stream::iter(due_sources)
             .map(|source| {
                 let db = db_ref.clone();
-                let tx = tx_ref.clone();
                 let ring_users = ring_users.clone();
                 async move {
                     let user_id = source.user_id;
                     let source_category = source.category.clone();
-                    let result = Self::process_source(&db, &tx, source, now).await;
+                    let result = Self::process_source(&db, source, now).await;
                     if let Ok(new_count) = &result {
                         if *new_count > 0
                             && source_category
@@ -634,7 +673,6 @@ impl PhantasiSchedulerEngine {
     /// Returns the number of newly inserted items on success (0 if none).
     async fn process_source(
         db: &DatabaseConnection,
-        notification_tx: &broadcast::Sender<NewItemsNotification>,
         source: phantasi_sources::Model,
         now: chrono::DateTime<Utc>,
     ) -> Result<i32, String> {
@@ -658,14 +696,8 @@ impl PhantasiSchedulerEngine {
         let parser = FeedParser::new();
         let notion_service = NotionService::new();
         let rsshub_service = RsshubService::new(db.clone());
-        match Self::fetch_and_apply(
-            db,
-            notification_tx,
-            (&parser, &notion_service, &rsshub_service),
-            source,
-            now,
-        )
-        .await?
+        match Self::fetch_and_apply(db, (&parser, &notion_service, &rsshub_service), source, now)
+            .await?
         {
             FetchOutcome::Fetched { new_count, .. } => Ok(new_count),
             FetchOutcome::Failed(_) => Ok(0),
@@ -682,14 +714,12 @@ impl PhantasiSchedulerEngine {
     /// and a storage failure releases it best-effort.
     async fn fetch_and_apply(
         db: &DatabaseConnection,
-        notification_tx: &broadcast::Sender<NewItemsNotification>,
         services: (&FeedParser, &NotionService, &RsshubService),
         source: phantasi_sources::Model,
         now: chrono::DateTime<Utc>,
     ) -> Result<FetchOutcome, String> {
         let source_id = source.id;
-        let outcome =
-            Self::fetch_and_apply_leased(db, notification_tx, services, source, now).await;
+        let outcome = Self::fetch_and_apply_leased(db, services, source, now).await;
         if outcome.is_err() {
             release_fetch_lease(db, source_id).await;
         }
@@ -698,7 +728,6 @@ impl PhantasiSchedulerEngine {
 
     async fn fetch_and_apply_leased(
         db: &DatabaseConnection,
-        notification_tx: &broadcast::Sender<NewItemsNotification>,
         (parser, notion_service, rsshub_service): (&FeedParser, &NotionService, &RsshubService),
         source: phantasi_sources::Model,
         now: chrono::DateTime<Utc>,
@@ -768,8 +797,7 @@ impl PhantasiSchedulerEngine {
                     .await
                     .map_err(|error| phantasi_store_failed("update source", error))?;
 
-                let new_count =
-                    Self::save_items(db, &updated_source, &feed, notification_tx).await?;
+                let new_count = Self::save_items(db, &updated_source, &feed).await?;
 
                 if new_count > 0 {
                     tracing::info!(
@@ -858,26 +886,16 @@ impl PhantasiSchedulerEngine {
         }
     }
 
-    /// 存储新文章并通知前端。
+    /// 存储新文章并发站内通知。
     async fn save_items(
         db: &DatabaseConnection,
         source: &phantasi_sources::Model,
         feed: &ParsedFeed,
-        notification_tx: &broadcast::Sender<NewItemsNotification>,
     ) -> Result<i32, String> {
         let inserted = store_feed_items(db, source, feed).await?;
         let new_count = i32::try_from(inserted.len()).unwrap_or(i32::MAX);
         if new_count > 0 {
-            let notification = NewItemsNotification {
-                msg_type: "phantasi:new_items".to_string(),
-                user_id: source.user_id,
-                source_id: source.id,
-                source_name: source.name.clone(),
-                new_count,
-                titles: inserted.iter().map(|m| m.title.clone()).take(5).collect(),
-                timestamp: Utc::now().timestamp_millis(),
-            };
-
+            let titles: Vec<String> = inserted.iter().map(|m| m.title.clone()).take(5).collect();
             if let Some(manager) = crate::services::agent::notifications::get_notification_manager()
             {
                 manager
@@ -886,13 +904,9 @@ impl PhantasiSchedulerEngine {
                         source.id,
                         &source.name,
                         new_count,
-                        &notification.titles,
+                        &titles,
                     )
                     .await;
-            }
-
-            if let Err(e) = notification_tx.send(notification) {
-                tracing::debug!("[PhantasiScheduler] No notification subscribers: {}", e);
             }
         }
 
@@ -975,10 +989,9 @@ impl PhantasiSchedulerEngine {
 
         match Self::fetch_and_apply(
             &self.db,
-            &self.notification_tx,
             (&self.parser, &self.notion_service, &self.rsshub_service),
             source,
-            Utc::now(),
+            crate::clock::now(),
         )
         .await?
         {
@@ -1212,7 +1225,7 @@ mod tests {
 
     #[test]
     fn source_is_due_matches_retry_interval() {
-        let now = Utc::now();
+        let now = crate::clock::now();
         assert!(source_is_due(now, None, 60, 0));
         assert!(!source_is_due(
             now,
@@ -1248,7 +1261,7 @@ mod tests {
             DatabaseBackend, Schema,
         };
 
-        let Ok(url) = std::env::var("PHANTASI_TEST_DATABASE_URL") else {
+        let Some(url) = crate::db::test_url(&["PHANTASI_TEST_DATABASE_URL"]) else {
             return;
         };
         let mut options = ConnectOptions::new(url);
@@ -1263,7 +1276,7 @@ mod tests {
             .to_string(sea_orm::sea_query::PostgresQueryBuilder)
             .replacen("CREATE TABLE", "CREATE TEMP TABLE", 1);
         db.execute_unprepared(&sql).await.unwrap();
-        let now = Utc::now();
+        let now = crate::clock::now();
         let fresh = now - chrono::Duration::minutes(2);
         let stale = now - chrono::Duration::minutes(120);
         for i in 0..50 {
@@ -1329,7 +1342,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let now = Utc::now();
+        let now = crate::clock::now();
         phantasi_sources::ActiveModel {
             user_id: Set(1),
             name: Set(tag.to_string()),
@@ -1360,7 +1373,7 @@ mod tests {
         for i in 0..8 {
             ids.push(insert_due_source(&db, &format!("lease-{i}")).await.id);
         }
-        let now = Utc::now();
+        let now = crate::clock::now();
         let (left, right) = tokio::join!(claim_due_sources(&db, now), claim_due_sources(&db, now));
         let (left, right) = (left.unwrap(), right.unwrap());
         let mut claimed: Vec<i32> = left.iter().chain(&right).map(|s| s.id).collect();
@@ -1438,7 +1451,7 @@ mod tests {
         ))
         .await
         .unwrap();
-        let now = Utc::now();
+        let now = crate::clock::now();
         let results = futures::future::join_all(
             (0..6).map(|_| record_fetch_failure(&db, source.id, now, "boom")),
         )

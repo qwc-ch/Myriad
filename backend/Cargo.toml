@@ -1,8 +1,8 @@
 [package]
 name = "myriad-backend"
-version = "0.5.7"
+version = "0.9.0"
 edition = "2024"
-rust-version = "1.98"
+rust-version = "1.99"
 authors = ["Myriad Contributors"]
 description = "Backend service for Myriad — a myriad of lights, in one place."
 license = "AGPL-3.0-only"
@@ -45,22 +45,28 @@ migration = { path = "migrations" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 # Native tool schemas validate locally; no network/file reference resolution.
-jsonschema = { version = "0.56.0", default-features = false }
-myriad-tapp-contract = { path = "../crates/tapp-contract" }
+jsonschema = { version = "0.60", default-features = false }
+myriad-tapp-contract = { path = "../tapp/crates/tapp-contract" }
 myriad-error = { path = "../crates/myriad-error" }
 myriad-data-key = { path = "../crates/myriad-data-key" }
 myriad-mcp = { path = "../crates/myriad-mcp" }
-myriad-merope = { path = "../crates/myriad-merope" }
+myriad-merope = { path = "../core/crates/myriad-merope" }
 myriad-phantasi = { path = "../crates/myriad-phantasi" }
 myriad-image-proxy = { path = "../crates/myriad-image-proxy" }
 myriad-json-schema = { path = "../crates/myriad-json-schema" }
 myriad-outbound = { path = "../crates/myriad-outbound" }
 myriad-platform-utils = { path = "../crates/myriad-platform-utils" }
-myriad-tapp-registry = { path = "../crates/myriad-tapp-registry" }
+myriad-runtime-registry = { path = "../crates/myriad-runtime-registry" }
+myriad-listening = { path = "../crates/myriad-listening" }
 myriad-prompt-security = { path = "../crates/myriad-prompt-security" }
-myriad-agent-rules = { path = "../crates/myriad-agent-rules" }
+myriad-agent-rules = { path = "../core/crates/myriad-agent-rules" }
+myriad-persona-sync = { path = "../core/crates/myriad-persona-sync" }
+myriad-persona-log = { path = "../core/crates/myriad-persona-log" }
+myriad-her-link = { path = "../core/crates/myriad-her-link" }
+myriad-nodes = { path = "../core/crates/myriad-nodes" }
 myriad-phantasi-notes = { path = "../crates/myriad-phantasi-notes" }
-myriad-tapp-rules = { path = "../crates/myriad-tapp-rules" }
+myriad-blog = { path = "../crates/myriad-blog" }
+myriad-tapp-rules = { path = "../tapp/crates/myriad-tapp-rules" }
 myriad-module-visibility = { path = "../crates/myriad-module-visibility" }
 myriad-process-info = { path = "../crates/myriad-process-info" }
 myriad-psn-auth = { path = "../crates/myriad-psn-auth" }
@@ -78,7 +84,8 @@ urlencoding = "2.1"
 # Pin alpha exactly — caret would float across breaking 0.1.0-alpha.* releases.
 oauth2 = { version = "5", default-features = false }
 oauth2-reqwest = "=0.1.0-alpha.3"
-jsonwebtoken = { version = "11", features = ["rust_crypto"] }
+# Share AWS-LC with rustls; rust_crypto still pulls the vulnerable crypto-bigint 0.5.
+jsonwebtoken = { version = "11", features = ["aws_lc_rs"] }
 # Digest generation group (must move together for trait compatibility):
 # rsa 0.10 → digest 0.11 + sha2 0.11 + rand_core 0.10; hmac 0.13 → digest 0.11.
 # Do not bump sha2 alone. rsa 0.10 is still rc until a stable release lands.
@@ -90,7 +97,13 @@ hmac = "0.13"        # Tencent Cloud API signing; digest 0.11 to match sha2 0.11
 base64 = "0.23"      # For audio data encoding
 flate2 = "1"         # zlib inflate for KuGou KRC (逐字歌词) decode
 # Image proxy still streams bytes only. `image` is sticker cutout fallback.
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+# Pure-Rust ONNX inference for the rig's pose model (no native runtime to ship)
+tract-onnx = "0.23"
+# Allocator that returns freed memory to the system (see the `mimalloc` feature)
+mimalloc = { version = "0.1", optional = true }
+# Local profiling only; normal builds do not compile the profiler.
+hotpath = { version = "0.28.3", optional = true }
 
 # Federation (MFP - Myriad Federation Protocol)
 rsa = { version = "0.10.0-rc.18", features = ["sha2"] }  # RSA keygen/signing (digest 0.11)
@@ -114,6 +127,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # Utilities
 chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
 cron = "0.17"                                           # For cron expression parsing
 uuid = { version = "1.24", features = ["v4", "serde"] }
 rand = "0.10"
@@ -128,14 +142,34 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = ["c
 # rustls `ring`, reqwest pulls `aws-lc-rs`; with both features present rustls
 # will not auto-pick, and tokio-tungstenite WSS panics on connect.
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws-lc-rs"] }
-zip = "8.6"                                             # For .tapp file handling
+encoding_rs = "0.8"                                     # Shift_JIS texts (Aozora Bunko serials)
+zip = "9"                                             # For .tapp file handling
 md5 = "0.8"
 quick-xml = "0.42"
 serde_yaml = "0.9.34"
-scraper = "0.27"                                        # HTML parsing for web.scrape capability
+scraper = "0.29"                                        # HTML parsing for web.scrape capability
+html5ever = "0.40"                                      # rewrite feed <img> attributes; already locked via scraper
+ego-tree = "0.11"                                       # walk the scraper tree; already locked via scraper
 prost = "0.14"                                          # Feishu long-connection Frame (pbbp2)
 
 [dev-dependencies]
+# Paused time for the recorded group behaviour (channel_group::g0).
+tokio = { version = "1", features = ["test-util"] }
+# The recordings' databases answer through a proxy (channel_group::g0).
+sea-orm = { version = "2.0", default-features = false, features = ["proxy"] }
+# The recordings play a seat game with private seats (channel_group::g0).
+myriad-merope = { path = "../core/crates/myriad-merope", features = ["test-games"] }
+proc-macro2 = { version = "1", features = ["span-locations"] }
 syn = { version = "3", features = ["full", "visit"] }
 
 # release profile lives in the root workspace Cargo.toml
+
+[features]
+default = ["mimalloc"]
+# Allocate with mimalloc instead of the system allocator. Measured on Linux
+# under the same load (2 CPU / 2 GiB): glibc with MALLOC_ARENA_MAX=4 held
+# 183 MiB after load and never gave it back; mimalloc settled at 145 MiB.
+mimalloc = ["dep:mimalloc"]
+hotpath = ["dep:hotpath", "hotpath/hotpath", "hotpath/axum-0-8"]
+hotpath-alloc = ["hotpath", "hotpath/hotpath-alloc"]
+hotpath-cpu = ["hotpath", "hotpath/hotpath-cpu"]

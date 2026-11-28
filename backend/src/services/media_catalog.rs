@@ -1,8 +1,8 @@
 //! 媒体目录查询。常规写入走 `services::media`，这里不再登记新文件。
 
 use sea_orm::{
-    ColumnTrait, Condition, ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr,
-    EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Statement, TransactionTrait,
+    ColumnTrait, Condition, DatabaseConnection, DbErr, EntityTrait, PaginatorTrait, QueryFilter,
+    QueryOrder, QuerySelect,
 };
 use serde::{Deserialize, Serialize};
 
@@ -24,11 +24,33 @@ pub struct MediaAssetView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub public_path: Option<String>,
     pub references_complete: bool,
+    /// Stored `media_assets.source`; rows from before the column read as `legacy`.
+    pub source: String,
+}
+
+/// Where a catalog asset came from, as the studio groups it. Each origin is a
+/// fixed set of `media_assets.source` values; `kind` stays for old callers.
+pub const MEDIA_ORIGINS: [&str; 5] = ["upload", "generated", "kept", "channel", "import"];
+
+pub const MEDIA_FORMATS: [&str; 8] = [
+    "jpeg", "png", "gif", "webp", "mp4", "webm", "mov", "other",
+];
+
+fn origin_sources(origin: &str) -> Option<&'static [&'static str]> {
+    match origin {
+        "upload" => Some(&["upload"]),
+        "generated" => Some(&["generated"]),
+        "kept" => Some(&["kept"]),
+        "channel" => Some(&["channel"]),
+        "import" => Some(&["import", "legacy"]),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
 pub struct MediaListQuery {
     pub kind: Option<String>,
+    pub origin: Option<String>,
     pub format: Option<String>,
     pub query: Option<String>,
     pub before_created_at: Option<chrono::DateTime<chrono::FixedOffset>>,
@@ -43,12 +65,14 @@ impl MediaListQuery {
                 .kind
                 .as_deref()
                 .is_none_or(|v| matches!(v, "all" | "upload" | "generated"))
-            && self.format.as_deref().is_none_or(|v| {
-                matches!(
-                    v,
-                    "all" | "jpeg" | "png" | "gif" | "webp" | "mp4" | "webm" | "mov" | "other"
-                )
-            })
+            && self
+                .origin
+                .as_deref()
+                .is_none_or(|v| v == "all" || origin_sources(v).is_some())
+            && self
+                .format
+                .as_deref()
+                .is_none_or(|v| v == "all" || MEDIA_FORMATS.contains(&v))
     }
 }
 
@@ -64,6 +88,57 @@ pub struct MediaPage {
     pub next_cursor: Option<MediaCursor>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origins: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub formats: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, sea_orm::FromQueryResult)]
+struct FacetPair {
+    source: String,
+    format: String,
+}
+
+fn facets_from_pairs(
+    pairs: &[FacetPair],
+    origin_filter: Option<&str>,
+    kind_filter: Option<&str>,
+) -> (Vec<String>, Vec<String>) {
+    let origins = MEDIA_ORIGINS
+        .iter()
+        .filter(|origin| {
+            origin_sources(origin)
+                .is_some_and(|sources| pairs.iter().any(|p| sources.contains(&p.source.as_str())))
+        })
+        .map(|origin| (*origin).to_string())
+        .collect();
+
+    let allowed_sources = origin_filter
+        .filter(|v| *v != "all")
+        .and_then(origin_sources);
+    let kind_filter = kind_filter.filter(|v| *v != "all");
+
+    let formats = MEDIA_FORMATS
+        .iter()
+        .filter(|format| {
+            pairs.iter().any(|pair| {
+                pair.format == **format
+                    && allowed_sources.is_none_or(|sources| sources.contains(&pair.source.as_str()))
+                    && kind_filter.is_none_or(|kind| {
+                        let pair_kind = if pair.source == "generated" {
+                            "generated"
+                        } else {
+                            "upload"
+                        };
+                        pair_kind == kind
+                    })
+            })
+        })
+        .map(|format| (*format).to_string())
+        .collect();
+
+    (origins, formats)
 }
 
 #[derive(sea_orm::FromQueryResult)]
@@ -78,6 +153,7 @@ struct CatalogAsset {
     state: Option<String>,
     exposure: Option<String>,
     references_complete: bool,
+    source: Option<String>,
 }
 
 // Matches the workbench's supported MIME types; legacy filenames supply missing MIME formats.
@@ -95,13 +171,33 @@ pub async fn list_assets(
 ) -> Result<MediaPage, DbErr> {
     use media_assets::Column as C;
     use sea_orm::sea_query::Expr;
-    let mut query = media_assets::Entity::find().filter(
-        Condition::any()
-            .add(C::State.is_null())
-            .add(C::State.is_not_in(["deleted", "deleting", "staging"])),
+    let mut query =
+        media_assets::Entity::find().filter(C::State.is_not_in(["deleted", "deleting", "staging"]));
+    // Workbench catalog is the note/blog image+video library. Local-music audio
+    // and covers are managed only in the music admin UI — never list them here.
+    query = query.filter(
+        Condition::all()
+            .add(Expr::cust(
+                "COALESCE(lower(btrim(mime)), '') NOT LIKE 'audio/%'",
+            ))
+            .add(Expr::cust(
+                "id NOT IN (\
+                 SELECT audio_media_id FROM local_music_tracks \
+                 UNION ALL \
+                 SELECT cover_media_id FROM local_music_tracks WHERE cover_media_id IS NOT NULL\
+                 )",
+            )),
     );
+    let base_query = query.clone();
     if let Some(kind) = params.kind.as_deref().filter(|v| *v != "all") {
         query = query.filter(C::Kind.eq(kind));
+    }
+    if let Some(sources) = params.origin.as_deref().and_then(origin_sources) {
+        let mut origin = Condition::any().add(C::Source.is_in(sources.iter().copied()));
+        if sources.contains(&"legacy") {
+            origin = origin.add(C::Source.is_null());
+        }
+        query = query.filter(origin);
     }
     if let Some(format) = params.format.as_deref().filter(|v| *v != "all") {
         query = query.filter(Expr::cust_with_values(
@@ -120,10 +216,24 @@ pub async fn list_assets(
             [needle.to_lowercase()],
         ));
     }
-    let total = if params.before_id.is_none() {
-        Some(query.clone().count(db).await?)
+    let (total, origins, formats) = if params.before_id.is_none() {
+        let total = query.clone().count(db).await?;
+        let pairs = base_query
+            .select_only()
+            .column_as(Expr::cust("COALESCE(source, 'legacy')"), "source")
+            .column_as(Expr::cust(FORMAT_SQL), "format")
+            .distinct()
+            .into_model::<FacetPair>()
+            .all(db)
+            .await?;
+        let (origins, formats) = facets_from_pairs(
+            &pairs,
+            params.origin.as_deref(),
+            params.kind.as_deref(),
+        );
+        (Some(total), Some(origins), Some(formats))
     } else {
-        None
+        (None, None, None)
     };
     if let (Some(created), Some(id)) = (params.before_created_at, params.before_id) {
         query = query.filter(Expr::cust_with_values(
@@ -145,6 +255,7 @@ pub async fn list_assets(
             C::State,
             C::Exposure,
             C::ReferencesComplete,
+            C::Source,
         ])
         .order_by_desc(C::CreatedAt)
         .order_by_desc(C::Id)
@@ -173,6 +284,8 @@ pub async fn list_assets(
         items,
         next_cursor,
         total,
+        origins,
+        formats,
     })
 }
 
@@ -197,110 +310,9 @@ pub async fn delete_asset(
         | Err(crate::services::media::MediaError::PublicInUse) => {
             Ok(Err(vec!["in_use".into()]))
         }
-        Err(crate::services::media::MediaError::Invalid { .. }) => {
-            delete_unmigrated_asset(db, id).await
-        }
         Err(error) => Err(DbErr::Custom(error.to_string())),
     }
 }
-
-/// Legacy (pre-migration, `state IS NULL`) delete: removes the catalog row only.
-///
-/// One SELECT decides eligibility (row, legacy state and the scanned reference
-/// kinds) and locks the row, so a concurrent migration cannot flip it to a
-/// managed state between the check and the delete.
-///
-/// The source file stays on disk. The reference scan only covers note, article
-/// and config bodies; personas, note history, federation activities and
-/// channel messages also cite legacy paths, so unlinking here could destroy
-/// media still in use. A file that is still cited is rediscovered and imported
-/// by the upgrade; old copies are reclaimed only by an explicit operator step.
-async fn delete_unmigrated_asset(
-    db: &DatabaseConnection,
-    id: i32,
-) -> Result<Result<(), Vec<String>>, DbErr> {
-    let txn = db.begin().await?;
-    let Some(row) = txn
-        .query_one_raw(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            LEGACY_DELETE_ELIGIBILITY_SQL,
-            [id.into()],
-        ))
-        .await?
-    else {
-        return Ok(Err(vec!["missing".into()]));
-    };
-    if !row.try_get::<bool>("", "unmigrated")? {
-        // Reached only through `MediaError::Invalid`; a migrated row with a
-        // corrupt state must not fall back to the legacy delete.
-        return Err(DbErr::Custom(format!(
-            "media asset {id} has an unrecognised lifecycle state"
-        )));
-    }
-    let mut refs = Vec::new();
-    for kind in ["notes", "articles", "site"] {
-        if row.try_get::<bool>("", kind)? {
-            refs.push(kind.to_string());
-        }
-    }
-    if !refs.is_empty() {
-        return Ok(Err(refs));
-    }
-    let deleted = media_assets::Entity::delete_many()
-        .filter(media_assets::Column::Id.eq(id))
-        .filter(media_assets::Column::State.is_null())
-        .exec(&txn)
-        .await?;
-    if deleted.rows_affected != 1 {
-        return Err(DbErr::Custom(format!(
-            "legacy media asset {id} changed under its row lock"
-        )));
-    }
-    txn.commit().await?;
-    Ok(Ok(()))
-}
-
-/// Eligibility for [`delete_unmigrated_asset`], locking the catalog row.
-/// References are matched on the canonical catalog path — the same
-/// normalisation the legacy catalog registered them under (absolute local URLs
-/// reduce to their `/media/federation/…` or `/api/phantasi/image-cache/…` path;
-/// anything else is matched verbatim) — with LIKE metacharacters escaped.
-const LEGACY_DELETE_ELIGIBILITY_SQL: &str = r#"
-            SELECT a.url, a.state IS NULL AS unmigrated,
-                   EXISTS (
-                       SELECT 1 FROM phantasi_note_docs
-                       WHERE image LIKE p.pat ESCAPE '\' OR content_md LIKE p.pat ESCAPE '\'
-                   ) AS notes,
-                   EXISTS (
-                       SELECT 1 FROM phantasi_items
-                       WHERE image LIKE p.pat ESCAPE '\'
-                          OR content_md LIKE p.pat ESCAPE '\'
-                          OR content LIKE p.pat ESCAPE '\'
-                   ) AS articles,
-                   EXISTS (
-                       SELECT 1 FROM configurations WHERE value::text LIKE p.pat ESCAPE '\'
-                   ) AS site
-            FROM media_assets a
-            CROSS JOIN LATERAL (
-                SELECT CASE WHEN btrim(a.url) LIKE '%://%'
-                            THEN substring(btrim(a.url) FROM '://[^/]*(/.*)$')
-                            ELSE btrim(a.url)
-                       END AS path
-            ) raw
-            CROSS JOIN LATERAL (
-                SELECT CASE WHEN raw.path LIKE '/media/federation/%'
-                              OR raw.path LIKE '/api/phantasi/image-cache/%'
-                            THEN raw.path
-                            ELSE a.url
-                       END AS needle
-            ) c
-            CROSS JOIN LATERAL (
-                SELECT '%' || replace(replace(replace(c.needle, '\', '\\'), '%', '\%'), '_', '\_')
-                       || '%' AS pat
-            ) p
-            WHERE a.id = $1
-            FOR UPDATE OF a
-"#;
 
 fn to_view(row: CatalogAsset, references: Vec<String>) -> MediaAssetView {
     let content_path = crate::services::media::content_path(row.id);
@@ -319,6 +331,7 @@ fn to_view(row: CatalogAsset, references: Vec<String>) -> MediaAssetView {
         content_path,
         public_path,
         references_complete: row.references_complete,
+        source: row.source.unwrap_or_else(|| "legacy".into()),
     }
 }
 
@@ -337,7 +350,7 @@ mod tests {
         );
         assert!(
             !MediaListQuery {
-                before_created_at: Some(chrono::Utc::now().fixed_offset()),
+                before_created_at: Some(crate::clock::now().fixed_offset()),
                 ..Default::default()
             }
             .valid()
@@ -349,6 +362,22 @@ mod tests {
             }
             .valid()
         );
+        assert!(
+            !MediaListQuery {
+                origin: Some("invalid".into()),
+                ..Default::default()
+            }
+            .valid()
+        );
+        for origin in super::MEDIA_ORIGINS {
+            assert!(
+                MediaListQuery {
+                    origin: Some(origin.into()),
+                    ..Default::default()
+                }
+                .valid()
+            );
+        }
         assert!(
             !MediaListQuery {
                 format: Some("invalid".into()),
@@ -373,113 +402,57 @@ mod tests {
     }
 
     #[test]
-    fn legacy_delete_never_unlinks_source_files() {
+    fn list_hides_audio_and_local_music_bindings() {
         let src = include_str!("media_catalog.rs");
-        let body = src
-            .split("async fn delete_unmigrated_asset(")
+        let list = src
+            .split("pub async fn list_assets")
             .nth(1)
-            .and_then(|rest| rest.split("\n}\n").next())
-            .expect("delete_unmigrated_asset");
-        assert!(!body.contains(concat!("remove", "_file")));
-        assert!(!body.contains(concat!("remove", "_stored_url")));
+            .and_then(|rest| rest.split("pub async fn delete_asset").next())
+            .expect("list_assets");
+        assert!(list.contains("NOT LIKE 'audio/%'"));
+        assert!(list.contains("local_music_tracks"));
+        assert!(list.contains("audio_media_id"));
+        assert!(list.contains("cover_media_id"));
     }
 
-    #[tokio::test]
-    async fn legacy_delete_checks_references_in_one_select_and_converges() {
-        use sea_orm::ConnectionTrait;
-        let Ok(url) = std::env::var("MYRIAD_MEDIA_TEST_DATABASE_URL") else {
-            return;
-        };
-        let isolated = crate::db::IsolatedSchema::migrated(&url, "media_catalog_test").await;
-        let db = isolated.db.clone();
-        let exec = |sql: String| {
-            let db = db.clone();
-            async move { db.execute_unprepared(&sql).await.unwrap() }
-        };
-        let legacy_url = "/media/federation/987654/legacy_a%b.png";
-        exec(format!(
-            "INSERT INTO media_assets (id, kind, url, mime) VALUES \
-             (1, 'upload', '{legacy_url}', 'image/png'), \
-             (2, 'upload', '/media/federation/987654/other.png', 'image/png')"
-        ))
-        .await;
-        exec(format!(
-            "INSERT INTO configurations (key, value) VALUES \
-             ('media_catalog_test', to_jsonb('see https://x.example{legacy_url}'::text))"
-        ))
-        .await;
+    #[test]
+    fn origins_cover_every_source_once() {
+        use crate::services::media::MediaSource;
+        for source in MediaSource::ALL {
+            let hits = super::MEDIA_ORIGINS
+                .iter()
+                .filter(|origin| super::origin_sources(origin).unwrap().contains(&source.as_str()))
+                .count();
+            assert_eq!(hits, 1, "{} must belong to exactly one origin", source.as_str());
+        }
+        // Agent-kept stickers and images people sent her are never the same origin.
+        assert_eq!(super::origin_sources("kept"), Some(&["kept"][..]));
+        assert_eq!(super::origin_sources("channel"), Some(&["channel"][..]));
+    }
 
-        // Referenced by site config (URL with LIKE metacharacters matches literally).
-        assert_eq!(
-            super::delete_asset(&db, 1).await.unwrap(),
-            Err(vec!["site".to_string()])
-        );
-        exec("DELETE FROM configurations WHERE key = 'media_catalog_test'".into()).await;
-        assert_eq!(super::delete_asset(&db, 1).await.unwrap(), Ok(()));
-        assert_eq!(
-            super::delete_asset(&db, 1).await.unwrap(),
-            Err(vec!["missing".to_string()])
-        );
+    #[test]
+    fn facets_only_include_present_origins_and_formats() {
+        use super::{FacetPair, facets_from_pairs};
+        let pairs = vec![
+            FacetPair {
+                source: "upload".into(),
+                format: "jpeg".into(),
+            },
+            FacetPair {
+                source: "upload".into(),
+                format: "mp4".into(),
+            },
+            FacetPair {
+                source: "kept".into(),
+                format: "png".into(),
+            },
+        ];
+        let (origins, all_formats) = facets_from_pairs(&pairs, None, None);
+        assert_eq!(origins, vec!["upload", "kept"]);
+        assert_eq!(all_formats, vec!["jpeg", "png", "mp4"]);
 
-        // A reference-table failure aborts the delete instead of reading as "unused".
-        exec("ALTER TABLE phantasi_items RENAME TO phantasi_items_off".into()).await;
-        assert!(super::delete_asset(&db, 2).await.is_err());
-        exec("ALTER TABLE phantasi_items_off RENAME TO phantasi_items".into()).await;
-        let remaining = db
-            .query_one_raw(sea_orm::Statement::from_string(
-                sea_orm::DatabaseBackend::Postgres,
-                "SELECT count(*)::int AS n FROM media_assets WHERE id = 2",
-            ))
-            .await
-            .unwrap()
-            .unwrap()
-            .try_get::<i32>("", "n")
-            .unwrap();
-        assert_eq!(remaining, 1);
-
-        // An absolute local catalog URL is matched on its canonical path, so a
-        // path-only reference still blocks the delete.
-        exec(
-            "INSERT INTO media_assets (id, kind, url, mime) VALUES \
-             (3, 'upload', 'https://site.example/media/federation/987654/abs.png', 'image/png'); \
-             INSERT INTO phantasi_note_docs (user_id, title, content_md) VALUES \
-             (1, 'n', '![](/media/federation/987654/abs.png)')"
-                .into(),
-        )
-        .await;
-        assert_eq!(
-            super::delete_asset(&db, 3).await.unwrap(),
-            Err(vec!["notes".to_string()])
-        );
-        exec("DELETE FROM phantasi_note_docs".into()).await;
-
-        // The eligibility read locks the row: a migration that commits a
-        // managed state while the delete waits makes it fail before unlinking.
-        use sea_orm::TransactionTrait;
-        let migration = db.begin().await.unwrap();
-        migration
-            .execute_unprepared("UPDATE media_assets SET state = 'ready' WHERE id = 3")
-            .await
-            .unwrap();
-        let racing = tokio::spawn({
-            let db = db.clone();
-            async move { super::delete_unmigrated_asset(&db, 3).await }
-        });
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        assert!(!racing.is_finished(), "delete must wait on the row lock");
-        migration.commit().await.unwrap();
-        assert!(racing.await.unwrap().is_err());
-        let state = db
-            .query_one_raw(sea_orm::Statement::from_string(
-                sea_orm::DatabaseBackend::Postgres,
-                "SELECT state FROM media_assets WHERE id = 3",
-            ))
-            .await
-            .unwrap()
-            .unwrap()
-            .try_get::<Option<String>>("", "state")
-            .unwrap();
-        assert_eq!(state.as_deref(), Some("ready"));
-        isolated.drop().await;
+        let (origins_in_kept, kept_formats) = facets_from_pairs(&pairs, Some("kept"), None);
+        assert_eq!(origins_in_kept, vec!["upload", "kept"]);
+        assert_eq!(kept_formats, vec!["png"]);
     }
 }

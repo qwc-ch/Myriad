@@ -1,5 +1,13 @@
-# Git
+# Git (core/ and figure/ are submodules: their .git is a pointer file)
 .git
+core/.git
+figure/.git
+# figure/'s own core/ submodule and install; the build uses the site's core/ and frontend's install.
+figure/core
+figure/node_modules
+tapp/runtime/node_modules
+tapp/tools/tapp-cli/node_modules
+tapp/target
 .gitignore
 .gitattributes
 
@@ -11,9 +19,6 @@
 docs/**
 !docs/development/
 !docs/development/**
-!docs/features/
-docs/features/**
-!docs/features/TAPP_FILE_FORMAT.md
 LICENSE
 
 # Environment files
@@ -34,6 +39,7 @@ desktop.ini
 
 # Rust build artifacts (never needed in image context)
 /target/
+core/target/
 backend/target/
 proxy/target/
 updater/target/
@@ -65,3 +71,11 @@ Dockerfile*
 tmp/
 temp/
 backend/cache/
+
+# Deployment runtime data (including media and write-only credentials)
+/data/
+/cache/
+/pgdata/
+/state/
+/backups/
+/guard-policy/

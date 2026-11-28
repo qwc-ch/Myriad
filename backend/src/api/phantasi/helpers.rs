@@ -2,11 +2,9 @@
 //!
 //! Kept as a real submodule so feeds / reading / comments do not need `include!`.
 
-use axum::{Json, http::StatusCode};
-use myriad_error::AppError;
+use axum::http::StatusCode;
 use reqwest::Url;
 use sea_orm::{ActiveModelTrait, ActiveValue::Set, DatabaseConnection};
-use serde_json::json;
 
 use crate::error::HttpError;
 use crate::extract::{AdminClaims, OptionalViewer};
@@ -14,20 +12,7 @@ use crate::middleware::auth::Claims;
 use crate::models::entities::phantasi_sources;
 use crate::services::icon_service::IconService;
 
-pub(crate) fn phantasi_http_err(status: StatusCode, error: impl Into<String>) -> HttpError {
-    HttpError::from((status, Json(AppError::fail_json(error))))
-}
-
-pub(crate) fn phantasi_store_http(
-    context: &'static str,
-    error: impl std::fmt::Display,
-) -> HttpError {
-    tracing::error!(%error, context, "phantasi store failed");
-    phantasi_http_err(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        format!("Failed to {context}"),
-    )
-}
+pub(crate) use crate::services::phantasi_error::{phantasi_http_err, phantasi_store_http};
 
 /// Subject parsed once at the auth boundary (never re-parsed from `sub`).
 fn parse_user_id(claims: &Claims) -> Result<i32, HttpError> {
@@ -55,7 +40,7 @@ fn viewer_user_id(viewer: &OptionalViewer) -> Result<Option<i32>, HttpError> {
     viewer.claims.as_ref().map(parse_user_id).transpose()
 }
 
-fn phantasi_access_allowed(level: &str, user_id: Option<i32>, is_admin: bool) -> bool {
+pub(crate) fn phantasi_access_allowed(level: &str, user_id: Option<i32>, is_admin: bool) -> bool {
     match level {
         "all" => true,
         "authenticated" => user_id.is_some(),
@@ -64,16 +49,34 @@ fn phantasi_access_allowed(level: &str, user_id: Option<i32>, is_admin: bool) ->
     }
 }
 
+/// 读到的模块可见性一并交回：博客页还要拿它决定导航岛上显示哪几项。
 pub(crate) async fn require_phantasi_module_access(
     db: &DatabaseConnection,
     user_id: Option<i32>,
     is_admin: bool,
-) -> Result<(), HttpError> {
+) -> Result<myriad_module_visibility::ModuleVisibilityPreferences, HttpError> {
     let preferences = myriad_module_visibility::try_load_module_visibility_preferences(db)
         .await
         .map_err(|error| phantasi_store_http("load module visibility", error))?;
     if phantasi_access_allowed(preferences.module_visibility("phantasi"), user_id, is_admin) {
-        return Ok(());
+        return Ok(preferences);
+    }
+    Err(phantasi_http_err(StatusCode::NOT_FOUND, "Not found"))
+}
+
+/// Same check, reading visibility from the short-lived process copy
+/// (`services::module_visibility::cached_module_visibility_preferences`). For
+/// `/blog/*`, where every stylesheet and image passes this boundary.
+pub(crate) async fn require_phantasi_module_access_cached(
+    db: &DatabaseConnection,
+    user_id: Option<i32>,
+    is_admin: bool,
+) -> Result<myriad_module_visibility::ModuleVisibilityPreferences, HttpError> {
+    let preferences = crate::services::module_visibility::cached_module_visibility_preferences(db)
+        .await
+        .map_err(|error| phantasi_store_http("load module visibility", error))?;
+    if phantasi_access_allowed(preferences.module_visibility("phantasi"), user_id, is_admin) {
+        return Ok(preferences);
     }
     Err(phantasi_http_err(StatusCode::NOT_FOUND, "Not found"))
 }
@@ -429,7 +432,6 @@ pub(crate) async fn materialize_source_icon(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
 
     #[test]
     fn normalize_http_url_fills_https_and_strips_fragment() {
@@ -466,7 +468,7 @@ mod tests {
         category: Option<&str>,
         site_url: Option<&str>,
     ) -> phantasi_sources::Model {
-        let now = Utc::now().into();
+        let now = crate::clock::now().into();
         phantasi_sources::Model {
             id: 1,
             user_id: 1,
@@ -631,7 +633,6 @@ mod tests {
             (include_str!("feeds_list.rs"), "list_items"),
             (include_str!("feeds_opml.rs"), "export_opml"),
             (include_str!("feeds_sources.rs"), "list_categories"),
-            (include_str!("feeds_list.rs"), "list_subscription_topics"),
             (include_str!("comments.rs"), "list_comments"),
             (include_str!("comments.rs"), "list_comment_replies"),
         ] {
@@ -652,7 +653,6 @@ mod tests {
         for (src, name) in [
             (include_str!("reading_mark.rs"), "update_item_state"),
             (include_str!("reading_mark.rs"), "mark_all_read"),
-            (include_str!("reading_sync.rs"), "sync_states"),
             (include_str!("comments.rs"), "create_comment"),
             (include_str!("comments.rs"), "update_comment"),
             (include_str!("comments.rs"), "delete_comment"),

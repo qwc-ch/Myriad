@@ -35,6 +35,8 @@ describe('mergeCloudFields', () => {
       topic: 'ai',
       cover: null,
       publishedAt: 9,
+      slug: null,
+      oldPaths: null,
     })
   })
 })
@@ -61,6 +63,8 @@ describe('cloudFieldsOf', () => {
       topic: null,
       cover: null,
       publishedAt: null,
+      slug: null,
+      oldPaths: null,
     })
   })
 })

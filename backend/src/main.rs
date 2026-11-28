@@ -1,10 +1,7 @@
 //! Myriad backend binary.
 //!
-//! Re-exports are path-stable on purpose: submodules reach each other through
-//! `use super::*`, and several `use` lines only feed `#[cfg(test)]` blocks, so
-//! the non-test target reports them unused. Removing them breaks the test
-//! target — keep the allow rather than trusting `cargo fix --all-targets`.
-#![allow(unused_imports)]
+//! Test-only imports are cfg-gated rather than hidden behind a crate-wide
+//! unused-imports allowance. Both production and test targets are linted.
 #![allow(private_interfaces)]
 // Clippy style allows（doc / signature / locals）；不是安全闸。
 #![allow(clippy::needless_update)]
@@ -15,7 +12,7 @@
 #![allow(clippy::empty_line_after_doc_comments)]
 #![allow(clippy::unnecessary_sort_by)]
 #![allow(clippy::redundant_guards)]
-// rustc 1.98 clippy pedantic-style lints: style nits, not a security gate.
+// rustc 1.99 clippy pedantic-style lints: style nits, not a security gate.
 #![allow(clippy::result_large_err)]
 #![allow(clippy::needless_borrow)]
 #![allow(clippy::needless_borrows_for_generic_args)]
@@ -51,7 +48,6 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tower_http::compression::CompressionLayer;
-use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::trace::TraceLayer;
@@ -60,6 +56,7 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 mod api;
 #[cfg(test)]
 mod authored_comments;
+mod clock;
 mod config;
 mod db;
 mod error;
@@ -67,6 +64,8 @@ mod extract;
 mod federation;
 mod held_stream;
 mod i18n;
+#[cfg(test)]
+mod layering;
 mod memory_audit_invariants;
 mod memory_cleanup;
 mod middleware;
@@ -75,11 +74,12 @@ mod oauth_url_builder;
 mod persona;
 mod router;
 mod runtime_role;
+#[cfg(test)]
+mod scan;
 mod services;
 mod state;
 
 use config::{AppConfig, DynamicConfig};
-use sea_orm::ConnectionTrait;
 use services::config_service::ConfigService;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -128,13 +128,55 @@ pub static GLOBAL_CONFIG: once_cell::sync::Lazy<Arc<RwLock<AppConfig>>> =
 pub static GLOBAL_DYNAMIC_CONFIG: once_cell::sync::Lazy<Arc<RwLock<DynamicConfig>>> =
     once_cell::sync::Lazy::new(|| Arc::new(RwLock::new(DynamicConfig::default())));
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+#[cfg(all(feature = "mimalloc", not(feature = "hotpath-alloc")))]
+#[global_allocator]
+static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+// Profile the same allocator used in production, including test workloads.
+#[cfg(all(feature = "mimalloc", feature = "hotpath-alloc"))]
+#[global_allocator]
+static GLOBAL_ALLOCATOR: hotpath::CountingAllocator<mimalloc::MiMalloc> =
+    hotpath::CountingAllocator::with(mimalloc::MiMalloc);
+
+#[cfg(all(not(feature = "mimalloc"), feature = "hotpath-alloc"))]
+#[global_allocator]
+static GLOBAL_ALLOCATOR: hotpath::CountingAllocator = hotpath::CountingAllocator::new();
+
+/// Stack for the runtime's threads. The site runs a debug build, where each
+/// async function's poll frame reserves room for the futures it awaits, so a
+/// deep chain of model calls takes far more stack than in release; the
+/// 2 MiB a thread gets by default leaves too little to spare. Set here,
+/// `RUST_MIN_STACK` no longer changes it.
+const RUNTIME_THREAD_STACK: usize = 8 * 1024 * 1024;
+
+/// What `#[tokio::main]` builds, with the threads' stack set.
+fn main() -> anyhow::Result<()> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(RUNTIME_THREAD_STACK)
+        .build()
+        .expect("Failed building the Runtime")
+        .block_on(run())
+}
+
+async fn run() -> anyhow::Result<()> {
+    // A short-lived child that looks at one portrait for its skeleton and exits,
+    // so the pose model's memory goes back to the system with it.
+    if std::env::args().nth(1).as_deref() == Some(services::pose_estimation::WORKER_ARG) {
+        return services::pose_estimation::worker_main();
+    }
     // Cwd .env first; crate .env fills keys when `cargo run` is from the workspace root.
     dotenvy::dotenv().ok();
     let _ = dotenvy::from_path(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".env"));
     // Docker: durable site origin (DATA_DIR/site_public.env) outlives compose-injected CORS.
     api::site_domain::load_durable_site_public_env();
+
+    // Keep the guard through graceful shutdown so worker activity is flushed.
+    // Pose subprocesses return above: model inference is a separate workload.
+    #[cfg(feature = "hotpath")]
+    let _profile = hotpath::HotpathGuardBuilder::new("myriad-backend")
+        .functions_limit(100)
+        .build();
 
     // sqlx enables rustls `ring`; reqwest enables `aws-lc-rs`. Both land in one
     // binary, so rustls will not auto-pick a CryptoProvider — WSS connect via
@@ -190,10 +232,7 @@ async fn main() -> anyhow::Result<()> {
         role == runtime_role::RuntimeRole::PersonaWorker,
         Ordering::Release,
     );
-    let _memory_cleanup = memory_cleanup::start(matches!(
-        role,
-        runtime_role::RuntimeRole::Web | runtime_role::RuntimeRole::All
-    ));
+    let _memory_cleanup = memory_cleanup::start();
     if role == runtime_role::RuntimeRole::PersonaWorker {
         return persona::worker::run().await;
     }
@@ -375,11 +414,20 @@ async fn run_server(role: runtime_role::RuntimeRole) -> anyhow::Result<()> {
                 tracing::info!(db_target = %db_target, "✅ Database connection established");
 
                 // Run database migrations automatically on startup (idempotent).
-                // Extra `seaql_migrations` rows without files are deleted first;
-                // leftover `digital_life_*` tables are dropped. Remaining
-                // migration failure is fatal to full mode.
+                // A database below the support floor is refused; extra
+                // `seaql_migrations` rows without files are deleted first.
+                // Remaining migration failure is fatal to full mode.
                 tracing::debug!("Checking for pending database migrations...");
-                migration::Migrator::up(&db, None)
+                let verified_missing = services::media::prepare_legacy_media_upgrade(
+                    &db,
+                    services::data_paths::paths(),
+                    &services::media::configured_origins().await,
+                    std::env::var("MYRIAD_ACCEPT_MISSING_MEDIA")
+                        .is_ok_and(|value| value.trim() == "1"),
+                )
+                .await
+                .map_err(|error| startup_schema_error("Media upgrade preflight", &error))?;
+                migration::Migrator::up_after_media_preflight(&db, None, verified_missing)
                     .await
                     .map_err(|error| startup_schema_error("Database migration", &error))?;
                 tracing::info!("✅ Database migrations up to date");
@@ -404,6 +452,11 @@ async fn run_server(role: runtime_role::RuntimeRole) -> anyhow::Result<()> {
                     }
                 }
 
+                // Her zone (the persona's `zone`) before anything reads the hour.
+                if let Err(error) = services::agent::merope::get_persona(&db).await {
+                    tracing::warn!(%error, "Could not read her persona for her zone; the site's own for now");
+                }
+
                 match api::tapp_store::recover_tapp_filesystem_state(&db).await {
                     Ok(0) => {}
                     Ok(count) => {
@@ -421,9 +474,6 @@ async fn run_server(role: runtime_role::RuntimeRole) -> anyhow::Result<()> {
                 // Load the merged configuration
                 match config_service.load_config().await {
                     Ok(dynamic_config) => {
-                        services::memory_profile::apply_from_saver_flag(
-                            dynamic_config.memory_saver_enabled,
-                        );
                         if dynamic_config.merope_needs_lite() {
                             tracing::warn!(
                                 "⚠️  Merope is on without Lite; proactive speech uses a short \
@@ -437,8 +487,15 @@ async fn run_server(role: runtime_role::RuntimeRole) -> anyhow::Result<()> {
                                  to the standard model"
                             );
                         }
-                        *GLOBAL_DYNAMIC_CONFIG.write().await = dynamic_config;
+                        services::config_service::install_dynamic_config(
+                            &GLOBAL_DYNAMIC_CONFIG,
+                            dynamic_config,
+                        )
+                        .await;
                         tracing::info!("✅ Dynamic configuration loaded from database");
+                        // How far this host's clock is off, for the site's
+                        // clock (after the outbound proxy is loaded).
+                        services::server_clock::start();
                     }
                     Err(e) => {
                         return Err(anyhow::anyhow!("Failed to load dynamic configuration: {e}"));
@@ -490,11 +547,28 @@ async fn run_server(role: runtime_role::RuntimeRole) -> anyhow::Result<()> {
                 services::phantasi_scheduler::init_phantasi_scheduler(db.clone());
                 tracing::info!("✅ Phantasi scheduler engine initialized");
 
+                // Hugo 缺失时博客状态为不可用，不挡住启动。输出目录空着就排一次构建。
+                services::blog::start(db.clone());
+
+                // Her log on the server (multi-device sync): nothing starts
+                // unless HER_LOG_ENABLED is on, and not while tables of its
+                // old shape still hold rows.
+                services::her_log::check(&db).await;
+                services::her_log::retention::start(db.clone());
+                // Her nodes in the site owner's talk go under the partner
+                // id once the account has one.
+                services::agent::merope::memory_nodes::partner::start(db.clone()).await;
+
                 // Process-global DB must be wired before persona boot recovery.
-                services::tapp_registry::set_process_database(db.clone());
+                services::process_db::set_process_database(db.clone());
 
                 if role == runtime_role::RuntimeRole::All {
                     persona::start(db.clone()).await?;
+                } else {
+                    // Where she lives, for what this process says of her
+                    // (the public config tells the web she is away, H3e-9).
+                    services::persona_sync::lease::reload(&db).await;
+                    services::persona_sync::lease::keep(db.clone());
                 }
 
                 // Prune private Tapp installs when cleanup mode is "inactivity"
@@ -730,16 +804,45 @@ async fn start_server(config: AppConfig, app: Router) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!("🚀 Server listening on http://{}", addr);
 
-    // Use graceful shutdown with ConnectInfo support
-    axum::serve(
+    // Use graceful shutdown with ConnectInfo support. Long-lived
+    // connections (event streams, sockets) never close on their own, so
+    // once the signal came they get `CONNECTION_DRAIN` to finish; after
+    // that the server stops waiting for them.
+    let (stopping, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
-    .await?;
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        let _ = stopping.send(());
+    });
+    tokio::select! {
+        served = server => served?,
+        () = async {
+            if stopped.await.is_ok() {
+                tokio::time::sleep(CONNECTION_DRAIN).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => {
+            tracing::warn!(
+                "Open connections did not close within {:?}; stopping anyway",
+                CONNECTION_DRAIN
+            );
+        }
+    }
+    // No request is answered any more: the rig jobs still running here are
+    // let go, so that a page polling one starts it again on the next process.
+    if let Ok(db) = services::process_db::database() {
+        services::rig_jobs::release_at_exit(&db).await;
+    }
 
     Ok(())
 }
+
+/// How long open connections get to finish once shutdown begins.
+const CONNECTION_DRAIN: std::time::Duration = std::time::Duration::from_secs(10);
 
 async fn shutdown_signal() {
     use tokio::signal;
@@ -774,9 +877,12 @@ async fn shutdown_signal() {
 
     // 停止全部后台 job（含 Tapp / Phantasi 调度器）：先停发新 tick，
     // 在期限内等在途 tick 收尾，超时中止。
-    services::jobs::shutdown(services::jobs::SHUTDOWN_DRAIN).await;
-
-    persona::shutdown().await;
+    services::jobs::jobs().stop_admission();
+    persona::request_stop().await;
+    tokio::join!(
+        services::jobs::shutdown(services::jobs::SHUTDOWN_DRAIN),
+        persona::shutdown(),
+    );
 }
 
 #[cfg(test)]

@@ -3,6 +3,7 @@
 //! `NeteaseService::fetch_playlist` stays fat — platform liked-songs still needs
 //! full tracks. This module is the player-proxy boundary only.
 
+#[cfg(test)]
 use myriad_platform_utils::netease::ensure_https_url;
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
@@ -34,6 +35,7 @@ pub const PLAYER_PLAYLIST_CACHE_VERSION: &str = "v1";
 pub enum PlayerMusicSource {
     Netease,
     Qq,
+    Local,
 }
 
 impl PlayerMusicSource {
@@ -41,6 +43,7 @@ impl PlayerMusicSource {
         match self {
             Self::Netease => "netease",
             Self::Qq => "qq",
+            Self::Local => "local",
         }
     }
 }
@@ -99,6 +102,10 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<PlayerPlaylist, PlayerPlaylistError>>,
 {
+    // Local catalog mutates on upload/delete/edit — never serve a stale cache.
+    if source == PlayerMusicSource::Local {
+        return Ok(Arc::new(fetch().await?));
+    }
     if let Some(playlist) = get_cached_player_playlist(source, playlist_id).await {
         return Ok(playlist);
     }
@@ -349,6 +356,10 @@ mod tests {
             "playlist_player:v1:netease:42"
         );
         assert_eq!(
+            player_playlist_cache_key(PlayerMusicSource::Local, "local"),
+            "playlist_player:v1:local:local"
+        );
+        assert_eq!(
             player_playlist_cache_key(PlayerMusicSource::Qq, "99"),
             "playlist_player:v1:qq:99"
         );
@@ -530,7 +541,11 @@ mod tests {
 
     #[test]
     fn qq_missing_or_malformed_songlist_is_invalid() {
-        for playlist in [json!({}), json!({"songlist": null}), json!({"songlist": {}})] {
+        for playlist in [
+            json!({}),
+            json!({"songlist": null}),
+            json!({"songlist": {}}),
+        ] {
             for upstream in [
                 json!({"code": 0, "data": {"cdlist": [playlist.clone()]}}),
                 json!({"code": 0, "cdlist": [playlist.clone()]}),

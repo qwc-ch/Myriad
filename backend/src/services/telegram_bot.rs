@@ -5,7 +5,6 @@
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use chrono::Utc;
 use myriad_agent_rules::channel::{
     ConnectFailureKind, TelegramBotIdentity, TelegramPrivateInbound, WorkerIntent,
     parse_telegram_bot_identity, parse_telegram_group_messages, parse_telegram_ok_payload,
@@ -15,7 +14,7 @@ use myriad_agent_rules::channel::{
 use myriad_error::redact_secrets;
 use serde::Serialize;
 use tokio::sync::{RwLock, watch};
-use tracing::{info, warn};
+use tracing::warn;
 
 use crate::GLOBAL_DYNAMIC_CONFIG;
 use crate::config::DynamicConfig;
@@ -85,7 +84,7 @@ async fn publish_identity(identity: &TelegramBotIdentity) {
 }
 
 async fn mark_inbound() {
-    snapshot().write().await.last_inbound_at = Some(Utc::now().to_rfc3339());
+    snapshot().write().await.last_inbound_at = Some(crate::clock::now().to_rfc3339());
 }
 
 pub async fn current_status() -> TelegramBotStatus {
@@ -185,6 +184,7 @@ async fn run_session(
     let identity = get_me(token).await?;
     publish_identity(&identity).await;
     publish_phase(TelegramBotPhase::Online).await;
+    take_back_waiting();
 
     let mut offset: Option<i64> = None;
     loop {
@@ -237,8 +237,13 @@ async fn run_session(
                         let group_lines =
                             parse_telegram_group_messages(200, &body, &identity).unwrap_or_default();
                         for line in group_lines {
-                            crate::services::telegram_group::record(&line);
+                            let line = crate::services::channel_group::GroupLine::from(line);
+                            if !crate::services::channel_group::record(&line).await {
+                                continue;
+                            }
                             if !line.addressed {
+                                // Read with the rest of the talk.
+                                crate::services::channel_group::notice(line, token.to_string());
                                 continue;
                             }
                             let permit = tokio::select! {
@@ -254,7 +259,7 @@ async fn run_session(
                             let token = token.to_string();
                             tokio::spawn(async move {
                                 let _permit = permit;
-                                crate::services::telegram_group::handle(line, token).await;
+                                crate::services::channel_group::handle(line, token).await;
                             });
                         }
                         if next_offset.is_some() {
@@ -281,6 +286,14 @@ async fn run_session(
 enum GetUpdatesError {
     RetryAfter(u64),
     Failure(ConnectFailureKind),
+}
+
+/// What called her in a group before a restart and was already read off
+/// Telegram is not handed back: taken up from what was kept, once.
+fn take_back_waiting() {
+    tokio::spawn(crate::services::channel_group::take_back_kept(
+        crate::services::channel_platform::ChannelPlatform::Telegram,
+    ));
 }
 
 async fn get_me(token: &str) -> Result<TelegramBotIdentity, ConnectFailureKind> {
@@ -347,22 +360,46 @@ pub async fn send_outbound(
     if let Some(markup) = reply_markup {
         payload["reply_markup"] = markup;
     }
+    send_message_waiting_once(token, payload, "sendMessage").await
+}
+
+/// The longest Telegram's "retry after" she waits out before sending again.
+const RATE_LIMIT_WAIT_MAX: u64 = 30;
+
+/// `sendMessage`; rate-limited, it waits as long as Telegram asks (when that
+/// is short) and sends once more, rather than dropping what she said.
+async fn send_message_waiting_once(
+    token: &str,
+    payload: serde_json::Value,
+    what: &str,
+) -> Result<(), ConnectFailureKind> {
+    let (status, body) =
+        telegram_request(token, "sendMessage", Some(payload.clone()), HTTP_TIMEOUT).await?;
+    if status != 429 {
+        return parse_telegram_ok_payload(status, &body).map(|_| ());
+    }
+    let wait = telegram_retry_after(&body).unwrap_or(1);
+    warn!(retry_after = wait, what, "Telegram rate-limited");
+    if wait > RATE_LIMIT_WAIT_MAX {
+        return Err(ConnectFailureKind::Transient);
+    }
+    tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
     let (status, body) =
         telegram_request(token, "sendMessage", Some(payload), HTTP_TIMEOUT).await?;
     if status == 429 {
-        let wait = telegram_retry_after(&body).unwrap_or(1);
-        warn!(retry_after = wait, "Telegram sendMessage rate-limited");
         return Err(ConnectFailureKind::Transient);
     }
     parse_telegram_ok_payload(status, &body).map(|_| ())
 }
 
-/// Her reply in a group, threaded under the message that spoke to her.
+/// Her reply in a group, threaded under the message that spoke to her. With
+/// the bot off the line is refused (`Permanent`), so it is not kept as said.
 pub async fn send_group_reply(
     token: &str,
     chat_id: i64,
     text: &str,
-    reply_to: i64,
+    entities: &[serde_json::Value],
+    reply_to: Option<i64>,
     thread: Option<i64>,
 ) -> Result<(), ConnectFailureKind> {
     if text.is_empty() {
@@ -373,23 +410,50 @@ pub async fn send_group_reply(
         config.telegram_bot_enabled
     };
     if !enabled {
-        return Ok(());
+        return Err(ConnectFailureKind::Permanent);
     }
     let mut payload = serde_json::json!({
         "chat_id": chat_id,
         "text": myriad_agent_rules::channel::truncate_telegram_text(text),
-        "reply_parameters": {"message_id": reply_to, "allow_sending_without_reply": true},
     });
+    // Only the first of a few messages in a row quotes the line she answers.
+    if let Some(reply_to) = reply_to {
+        payload["reply_parameters"] =
+            serde_json::json!({"message_id": reply_to, "allow_sending_without_reply": true});
+    }
     if let Some(thread) = thread {
         payload["message_thread_id"] = serde_json::json!(thread);
     }
-    let (status, body) =
-        telegram_request(token, "sendMessage", Some(payload), HTTP_TIMEOUT).await?;
-    if status == 429 {
-        let wait = telegram_retry_after(&body).unwrap_or(1);
-        warn!(retry_after = wait, "Telegram group reply rate-limited");
-        return Err(ConnectFailureKind::Transient);
+    // Mentions (`text_mention`), when she names someone: only where the text
+    // was not cut, so no entity points past its end.
+    if !entities.is_empty() && payload["text"].as_str() == Some(text) {
+        payload["entities"] = serde_json::json!(entities);
     }
+    send_message_waiting_once(token, payload, "group reply").await
+}
+
+/// Her reaction on a group message (`setMessageReaction`): one emoji from
+/// the set Telegram allows, replacing any she put there before.
+pub async fn set_reaction(
+    token: &str,
+    chat_id: i64,
+    message_id: i64,
+    emoji: &str,
+) -> Result<(), ConnectFailureKind> {
+    let enabled = {
+        let config = GLOBAL_DYNAMIC_CONFIG.read().await;
+        config.telegram_bot_enabled
+    };
+    if !enabled {
+        return Ok(());
+    }
+    let payload = serde_json::json!({
+        "chat_id": chat_id,
+        "message_id": message_id,
+        "reaction": [{"type": "emoji", "emoji": emoji}],
+    });
+    let (status, body) =
+        telegram_request(token, "setMessageReaction", Some(payload), HTTP_TIMEOUT).await?;
     parse_telegram_ok_payload(status, &body).map(|_| ())
 }
 
@@ -432,6 +496,43 @@ pub async fn send_photo(
     if status == 429 {
         let wait = telegram_retry_after(&body).unwrap_or(1);
         warn!(retry_after = wait, "Telegram sendPhoto rate-limited");
+        return Err(ConnectFailureKind::Transient);
+    }
+    parse_telegram_ok_payload(status, &body).map(|_| ())
+}
+
+/// `sendSticker` multipart: a static WebP sticker, into a forum topic when
+/// there is one.
+pub async fn send_sticker(
+    token: &str,
+    chat_id: &str,
+    webp: &[u8],
+    thread: Option<i64>,
+) -> Result<(), ConnectFailureKind> {
+    if chat_id.is_empty() || webp.is_empty() {
+        return Ok(());
+    }
+    let enabled = {
+        let config = GLOBAL_DYNAMIC_CONFIG.read().await;
+        config.telegram_bot_enabled
+    };
+    if !enabled {
+        return Ok(());
+    }
+    let sticker = reqwest::multipart::Part::bytes(webp.to_vec())
+        .file_name("sticker.webp")
+        .mime_str("image/webp")
+        .unwrap_or_else(|_| reqwest::multipart::Part::bytes(webp.to_vec()));
+    let mut form = reqwest::multipart::Form::new()
+        .text("chat_id", chat_id.to_string())
+        .part("sticker", sticker);
+    if let Some(thread) = thread {
+        form = form.text("message_thread_id", thread.to_string());
+    }
+    let (status, body) = telegram_multipart(token, "sendSticker", form).await?;
+    if status == 429 {
+        let wait = telegram_retry_after(&body).unwrap_or(1);
+        warn!(retry_after = wait, "Telegram sendSticker rate-limited");
         return Err(ConnectFailureKind::Transient);
     }
     parse_telegram_ok_payload(status, &body).map(|_| ())
@@ -538,6 +639,24 @@ pub async fn send_typing(token: &str, chat_id: &str) -> Result<(), ConnectFailur
         return Err(ConnectFailureKind::Transient);
     }
     parse_telegram_ok_payload(status, &body).map(|_| ())
+}
+
+/// What a group calls itself (`getChat`), if Telegram says.
+pub async fn chat_title(token: &str, chat_id: &str) -> Option<String> {
+    let (_, body) = telegram_request(
+        token,
+        "getChat",
+        Some(serde_json::json!({ "chat_id": chat_id })),
+        HTTP_TIMEOUT,
+    )
+    .await
+    .ok()?;
+    let value: serde_json::Value = serde_json::from_str(&body).ok()?;
+    value
+        .get("result")?
+        .get("title")?
+        .as_str()
+        .map(str::to_string)
 }
 
 async fn telegram_multipart(
@@ -681,5 +800,20 @@ mod tests {
         assert!(status.has_token);
         publish_phase(TelegramBotPhase::Online).await;
         assert_eq!(current_status().await.phase, TelegramBotPhase::Online);
+    }
+
+    /// With the bot off a group line is refused before any request, so it
+    /// is not kept as said; an empty line is nothing to send.
+    #[tokio::test]
+    async fn a_group_line_with_the_bot_off_is_refused() {
+        // The bot is off by default.
+        assert_eq!(
+            send_group_reply("", -100, "hi", &[], Some(1), None).await,
+            Err(ConnectFailureKind::Permanent)
+        );
+        assert_eq!(
+            send_group_reply("", -100, "", &[], None, None).await,
+            Ok(())
+        );
     }
 }

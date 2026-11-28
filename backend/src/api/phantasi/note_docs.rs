@@ -9,55 +9,26 @@ use axum::{
     http::StatusCode,
     response::IntoResponse,
 };
-use chrono::Utc;
 use myriad_phantasi_notes::{NoteDocStatus, schedule_at, validate_note};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder,
-    QuerySelect, Set, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QuerySelect, Set,
+    TransactionTrait,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::json;
 
 use super::helpers::{admin_user_id, phantasi_http_err, phantasi_store_http};
-use super::note_collab::{NoteCollabEvent, note_collab_hub};
 use crate::error::HttpError;
 use crate::extract::AdminClaims;
 use crate::models::entities::phantasi_note_docs;
 use crate::services::note_authors::{
-    NoteAuthorFace, add_note_author, ensure_note_author,
+    add_note_author, ensure_note_author,
     list_note_author_candidates as load_note_author_candidates, load_authors_for_docs,
     remove_note_author, sync_published_author_line,
 };
-use crate::services::note_publish::{
-    datetime_to_millis, millis_to_datetime, publish_doc_on, upsert_doc_for_published_item,
-};
-
-#[derive(Debug, Deserialize)]
-pub(crate) struct NoteDocWriteRequest {
-    pub title: Option<String>,
-    pub content_md: Option<String>,
-    #[serde(default, deserialize_with = "present_option")]
-    pub topic: Option<Option<String>>,
-    #[serde(default, deserialize_with = "present_option")]
-    pub image: Option<Option<String>>,
-    pub client_request_id: Option<String>,
-    pub published_at: Option<i64>,
-    pub scheduled_at: Option<i64>,
-    pub revision: Option<i64>,
-}
-
-// Omitted preserves the value; explicit null clears it.
-fn present_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    Option::<T>::deserialize(deserializer).map(Some)
-}
-
-fn patched_text(current: Option<String>, patch: Option<Option<String>>) -> Option<String> {
-    patch.map(empty_to_none).unwrap_or(current)
-}
+use crate::services::note_collab::{NOTE_DOC_DELETED, NoteCollabEvent, note_collab_hub};
+pub(super) use crate::services::note_documents::*;
+use crate::services::note_publish::{datetime_to_millis, millis_to_datetime, publish_doc_on};
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct NoteDocTopicRequest {
@@ -71,127 +42,6 @@ pub(crate) struct NoteAuthorWriteRequest {
     pub user_id: i32,
 }
 
-#[derive(Debug, Serialize)]
-pub(crate) struct NoteDocResponse {
-    pub id: i32,
-    pub item_id: Option<i32>,
-    pub user_id: i32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub user_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub user_display_name: Option<String>,
-    pub authors: Vec<NoteAuthorFace>,
-    pub title: String,
-    pub content_md: String,
-    pub has_body: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub excerpt: Option<String>,
-    pub topic: Option<String>,
-    pub image: Option<String>,
-    pub status: String,
-    pub scheduled_at: Option<i64>,
-    pub published_at: Option<i64>,
-    pub revision: i64,
-    pub last_error: Option<String>,
-    pub updated_at: i64,
-}
-
-fn note_excerpt(md: &str) -> String {
-    let trimmed = md.trim();
-    if trimmed.chars().count() <= 80 {
-        return trimmed.to_string();
-    }
-    trimmed.chars().take(80).collect()
-}
-
-fn to_response(doc: phantasi_note_docs::Model) -> NoteDocResponse {
-    let has_body = !doc.content_md.trim().is_empty();
-    NoteDocResponse {
-        id: doc.id,
-        item_id: doc.item_id,
-        user_id: doc.user_id,
-        user_name: None,
-        user_display_name: None,
-        authors: Vec::new(),
-        title: doc.title,
-        content_md: doc.content_md,
-        has_body,
-        excerpt: None,
-        topic: doc.topic,
-        image: doc.image,
-        status: doc.status,
-        scheduled_at: doc.scheduled_at.map(datetime_to_millis),
-        published_at: doc.published_at.map(datetime_to_millis),
-        revision: doc.revision,
-        last_error: doc.last_error,
-        updated_at: datetime_to_millis(doc.updated_at),
-    }
-}
-
-// Only called with the bounded excerpt and derived cover from list_query().
-fn to_list_response(doc: phantasi_note_docs::Model) -> NoteDocResponse {
-    let has_body = !doc.content_md.trim().is_empty();
-    let excerpt = has_body.then(|| note_excerpt(&doc.content_md));
-    let mut row = to_response(doc);
-    row.content_md = String::new();
-    row.has_body = has_body;
-    row.excerpt = excerpt;
-    row
-}
-
-fn note_docs_with_authors(
-    docs: Vec<phantasi_note_docs::Model>,
-    authors: std::collections::HashMap<i32, Vec<NoteAuthorFace>>,
-) -> Vec<NoteDocResponse> {
-    docs.into_iter()
-        .map(|doc| {
-            let list = authors.get(&doc.id).cloned().unwrap_or_default();
-            attach_authors(to_list_response(doc), list)
-        })
-        .collect()
-}
-
-fn attach_authors(mut row: NoteDocResponse, authors: Vec<NoteAuthorFace>) -> NoteDocResponse {
-    if let Some(owner) = authors
-        .iter()
-        .find(|author| author.role == "owner")
-        .or_else(|| authors.first())
-    {
-        row.user_id = owner.user_id;
-        row.user_name = owner.user_name.clone();
-        row.user_display_name = owner.user_display_name.clone();
-    }
-    row.authors = authors;
-    row
-}
-
-async fn respond_doc(
-    db: &DatabaseConnection,
-    doc: phantasi_note_docs::Model,
-) -> Result<NoteDocResponse, HttpError> {
-    let mut authors = load_authors_for_docs(db, &[doc.id]).await?;
-    let list = authors.remove(&doc.id).unwrap_or_default();
-    Ok(attach_authors(to_response(doc), list))
-}
-
-pub(super) async fn credit_and_respond(
-    db: &DatabaseConnection,
-    doc: phantasi_note_docs::Model,
-    actor_id: i32,
-) -> Result<NoteDocResponse, HttpError> {
-    ensure_note_author(db, doc.id, actor_id, doc.user_id).await?;
-    respond_doc(db, doc).await
-}
-
-/// 存草稿必须带 revision；对不上就是 409，不带是 400。不给「跳过锁」的口子。
-fn expected_revision(revision: Option<i64>) -> Result<i64, HttpError> {
-    revision.ok_or_else(|| phantasi_http_err(StatusCode::BAD_REQUEST, "A revision is required"))
-}
-
-fn revision_matches(expected: i64, actual: i64) -> bool {
-    expected == actual
-}
-
 /// WS 单帧上限。整篇快照也用不到这么大；再大就是别的东西。
 const WS_MAX_FRAME_BYTES: usize = 256 * 1024;
 /// 客户端能发的事件种类。别的一律丢。
@@ -201,44 +51,12 @@ fn ws_client_kind_allowed(kind: &str) -> bool {
     kind.is_empty() || WS_CLIENT_KINDS.contains(&kind)
 }
 
-fn empty_to_none(value: Option<String>) -> Option<String> {
-    value.and_then(|text| {
-        let trimmed = text.trim().to_string();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed)
-        }
-    })
-}
-
-pub(super) async fn find_doc(
-    db: &DatabaseConnection,
-    id: i32,
-) -> Result<phantasi_note_docs::Model, HttpError> {
-    phantasi_note_docs::Entity::find_by_id(id)
-        .one(db)
-        .await
-        .map_err(|e| phantasi_store_http("find note doc", e))?
-        .ok_or_else(|| phantasi_http_err(StatusCode::NOT_FOUND, "Note draft not found"))
-}
-
 /// `GET /notes/docs` — 管理端文档列表，含草稿和定时。
 pub(crate) async fn list_note_docs(
     State(db): State<DatabaseConnection>,
     _admin: AdminClaims,
 ) -> Result<Json<serde_json::Value>, HttpError> {
-    let docs = phantasi_note_docs::list_query()
-        .order_by_desc(phantasi_note_docs::Column::UpdatedAt)
-        .all(&db)
-        .await
-        .map_err(|e| phantasi_store_http("list note docs", e))?;
-    let ids: Vec<i32> = docs.iter().map(|doc| doc.id).collect();
-    let authors = load_authors_for_docs(&db, &ids).await?;
-    Ok(Json(json!({
-        "success": true,
-        "docs": note_docs_with_authors(docs, authors),
-    })))
+    load_note_docs(&db).await.map(Json)
 }
 
 /// `POST /notes/docs` — 建一篇云端草稿。标题可空。
@@ -248,7 +66,7 @@ pub(crate) async fn create_note_doc(
     Json(req): Json<NoteDocWriteRequest>,
 ) -> Result<Json<serde_json::Value>, HttpError> {
     let user_id = admin_user_id(&admin)?;
-    let now = Utc::now();
+    let now = crate::clock::now();
     let doc = phantasi_note_docs::ActiveModel {
         user_id: Set(user_id),
         title: Set(req.title.unwrap_or_default()),
@@ -280,7 +98,7 @@ pub(crate) async fn create_note_doc(
         doc.revision,
         doc.image.as_deref(),
         &doc.content_md,
-        &crate::services::media::upgrade::configured_origins().await,
+        &crate::services::media::configured_origins().await,
     )
     .await
     .map_err(|error| HttpError(error.into()))?;
@@ -299,19 +117,16 @@ pub(crate) async fn get_note_doc(
     _admin: AdminClaims,
     Path(id): Path<i32>,
 ) -> Result<Json<serde_json::Value>, HttpError> {
-    let doc = find_doc(&db, id).await?;
-    Ok(Json(
-        json!({ "success": true, "doc": respond_doc(&db, doc).await? }),
-    ))
+    load_note_doc(&db, id).await.map(Json)
 }
 
-/// `GET /notes/docs/for-item/{item_id}` — 给已发布笔记找或建对应文档。
+/// `GET /notes/docs/for-item/{item_id}` — 已发布笔记对应的文档。
 pub(crate) async fn get_note_doc_for_item(
     State(db): State<DatabaseConnection>,
     admin: AdminClaims,
     Path(item_id): Path<i32>,
 ) -> Result<Json<serde_json::Value>, HttpError> {
-    let user_id = admin_user_id(&admin)?;
+    admin_user_id(&admin)?;
     let source_id = crate::models::entities::phantasi_items::Entity::find_by_id(item_id)
         .select_only()
         .column(crate::models::entities::phantasi_items::Column::SourceId)
@@ -339,31 +154,7 @@ pub(crate) async fn get_note_doc_for_item(
             json!({ "success": true, "doc": respond_doc(&db, doc).await? }),
         ));
     }
-    // Only legacy published notes without a cloud document need this backfill.
-    let item = crate::models::entities::phantasi_items::Entity::find_by_id(item_id)
-        .one(&db)
-        .await
-        .map_err(|e| phantasi_store_http("find note", e))?
-        .ok_or_else(|| phantasi_http_err(StatusCode::NOT_FOUND, "Note not found"))?;
-    let published = crate::services::note_publish::PublishedNote {
-        id: item.id,
-        link: item.link.clone(),
-    };
-    let doc = upsert_doc_for_published_item(
-        &db,
-        user_id,
-        &published,
-        &item.title,
-        item.content_md.as_deref().unwrap_or(""),
-        item.topic,
-        item.image,
-        Some(datetime_to_millis(item.published_at)),
-    )
-    .await?;
-    Ok(Json(json!({
-        "success": true,
-        "doc": credit_and_respond(&db, doc, user_id).await?,
-    })))
+    Err(phantasi_http_err(StatusCode::NOT_FOUND, "Note not found"))
 }
 
 /// `PUT /notes/docs/{id}` — 存草稿。带 revision，对不上 409。
@@ -374,94 +165,7 @@ pub(crate) async fn update_note_doc(
     Json(req): Json<NoteDocWriteRequest>,
 ) -> Result<Json<serde_json::Value>, HttpError> {
     let user_id = admin_user_id(&admin)?;
-    let expected = expected_revision(req.revision)?;
-    let doc = find_doc(&db, id).await?;
-    if !revision_matches(expected, doc.revision) {
-        return Err(phantasi_http_err(
-            StatusCode::CONFLICT,
-            "Note draft was updated elsewhere",
-        ));
-    }
-    // 只放 Set 过的列进 UPDATE；条件带 revision，两个并发写只有一个能落地。
-    let mut active = <phantasi_note_docs::ActiveModel as std::default::Default>::default();
-    if let Some(title) = req.title {
-        active.title = Set(title);
-    }
-    if let Some(content_md) = req.content_md {
-        active.content_md = Set(content_md);
-    }
-    active.topic = Set(patched_text(doc.topic, req.topic));
-    active.image = Set(patched_text(doc.image, req.image));
-    if let Some(published_at) = req.published_at.and_then(millis_to_datetime) {
-        active.published_at = Set(Some(published_at.into()));
-    }
-    active.updated_at = Set(Utc::now().into());
-    active.revision = Set(expected + 1);
-    active.last_edited_by = Set(Some(user_id));
-    active.last_error = Set(None);
-    // RETURNING binds the acknowledgement to this exact revision. A separate
-    // SELECT could observe another author's later save and mislabel it as ours.
-    let txn = db
-        .begin()
-        .await
-        .map_err(|e| phantasi_store_http("begin note doc save", e))?;
-    let mut saved_rows = phantasi_note_docs::Entity::update_many()
-        .set(active)
-        .filter(phantasi_note_docs::Column::Id.eq(id))
-        .filter(phantasi_note_docs::Column::Revision.eq(expected))
-        .exec_with_returning(&txn)
-        .await
-        .map_err(|e| phantasi_store_http("save note doc", e))?;
-    let saved = saved_rows.pop().ok_or_else(|| {
-        phantasi_http_err(StatusCode::CONFLICT, "Note draft was updated elsewhere")
-    })?;
-    crate::services::media::bind_note_draft(
-        &txn,
-        saved.id,
-        expected,
-        saved.image.as_deref(),
-        &saved.content_md,
-        &crate::services::media::upgrade::configured_origins().await,
-    )
-    .await
-    .map_err(|error| HttpError(error.into()))?;
-    txn.commit()
-        .await
-        .map_err(|e| phantasi_store_http("commit note doc save", e))?;
-    broadcast_saved_doc(&saved, user_id, req.client_request_id);
-    Ok(Json(json!({
-        "success": true,
-        "doc": credit_and_respond(&db, saved, user_id).await?,
-    })))
-}
-
-fn saved_doc_event(
-    saved: &phantasi_note_docs::Model,
-    user_id: i32,
-    client_request_id: Option<String>,
-) -> NoteCollabEvent {
-    NoteCollabEvent {
-        kind: "doc".into(),
-        peer_id: String::new(),
-        user_id,
-        name: None,
-        revision: Some(saved.revision),
-        client_request_id,
-        published_at: saved.published_at.map(datetime_to_millis),
-        cursor: None,
-        title: Some(saved.title.clone()),
-        content_md: Some(saved.content_md.clone()),
-        topic: saved.topic.clone(),
-        image: saved.image.clone(),
-    }
-}
-
-pub(super) fn broadcast_saved_doc(
-    saved: &phantasi_note_docs::Model,
-    user_id: i32,
-    request_id: Option<String>,
-) {
-    note_collab_hub().publish(saved.id, saved_doc_event(saved, user_id, request_id));
+    save_note_doc(&db, user_id, id, req).await.map(Json)
 }
 
 /// `PUT /notes/docs/{id}/topic` — classify without publishing draft content.
@@ -522,6 +226,8 @@ pub(crate) async fn delete_note_doc(
     txn.commit()
         .await
         .map_err(|e| phantasi_store_http("commit note doc delete", e))?;
+    // 还开着这篇的编辑器（别的窗口、别的标签页、别的管理员）要马上知道，不然会一直重连一篇不存在的文档。
+    note_collab_hub().publish_doc_deleted(id);
     Ok(Json(json!({ "success": true })))
 }
 
@@ -557,7 +263,7 @@ pub(crate) async fn publish_note_doc(
     active.content_md = Set(doc.content_md.clone());
     active.topic = Set(doc.topic.clone());
     active.image = Set(doc.image.clone());
-    active.updated_at = Set(Utc::now().into());
+    active.updated_at = Set(crate::clock::now().into());
     active.revision = Set(expected + 1);
     active.last_edited_by = Set(Some(user_id));
     // Claim, author and publish commit together: a failed publish must not
@@ -582,10 +288,15 @@ pub(crate) async fn publish_note_doc(
     }
     doc.revision = expected + 1;
     ensure_note_author(&txn, doc.id, user_id, doc.user_id).await?;
-    let (item, saved) = publish_doc_on(&txn, doc, published_at, expected).await?;
+    let (item, saved) =
+        publish_doc_on(&txn, doc, published_at, expected, req.slug.as_deref()).await?;
+    if let Some(paths) = req.old_paths.as_deref() {
+        crate::services::note_old_paths::set_note_old_paths(&txn, item.id, paths).await?;
+    }
     txn.commit()
         .await
         .map_err(|e| phantasi_store_http("commit note publish", e))?;
+    crate::services::blog::request_rebuild();
     broadcast_saved_doc(&saved, user_id, req.client_request_id);
     Ok(Json(json!({
         "success": true,
@@ -610,7 +321,7 @@ pub(crate) async fn schedule_note_doc(
             "Published notes cannot be scheduled",
         ));
     }
-    let now_ms = Utc::now().timestamp_millis();
+    let now_ms = crate::clock::now().timestamp_millis();
     let at = schedule_at(now_ms, req.scheduled_at).map_err(|err| match err {
         myriad_phantasi_notes::ScheduleError::AlreadyDue => {
             phantasi_http_err(StatusCode::BAD_REQUEST, "That time has already passed")
@@ -641,7 +352,7 @@ pub(crate) async fn schedule_note_doc(
     active.status = Set(NoteDocStatus::Scheduled.as_str().to_string());
     active.scheduled_at = Set(millis_to_datetime(at).map(|value| value.into()));
     active.published_at = Set(millis_to_datetime(at).map(|value| value.into()));
-    active.updated_at = Set(Utc::now().into());
+    active.updated_at = Set(crate::clock::now().into());
     active.revision = Set(expected + 1);
     active.last_edited_by = Set(Some(user_id));
     active.last_error = Set(None);
@@ -665,7 +376,7 @@ pub(crate) async fn schedule_note_doc(
         expected,
         saved.image.as_deref(),
         &saved.content_md,
-        &crate::services::media::upgrade::configured_origins().await,
+        &crate::services::media::configured_origins().await,
     )
     .await
     .map_err(|error| HttpError(error.into()))?;
@@ -726,7 +437,7 @@ pub(crate) async fn unschedule_note_doc(
     });
     active.scheduled_at = Set(None);
     active.last_error = Set(None);
-    active.updated_at = Set(Utc::now().into());
+    active.updated_at = Set(crate::clock::now().into());
     active.revision = Set(expected + 1);
     active.last_edited_by = Set(Some(user_id));
     let txn = db
@@ -749,7 +460,7 @@ pub(crate) async fn unschedule_note_doc(
         expected,
         saved.image.as_deref(),
         &saved.content_md,
-        &crate::services::media::upgrade::configured_origins().await,
+        &crate::services::media::configured_origins().await,
     )
     .await
     .map_err(|error| HttpError(error.into()))?;
@@ -911,6 +622,11 @@ async fn handle_note_doc_socket(
                 if socket.send(Message::Text(msg.into())).await.is_err() {
                     break;
                 }
+                // 文档删了：通知送到就收线，房间不再为它开着。
+                if event.kind == NOTE_DOC_DELETED {
+                    let _ = socket.send(Message::Close(None)).await;
+                    break;
+                }
             }
             Some(msg) = socket.recv() => {
                 match msg {
@@ -1037,7 +753,7 @@ mod tests {
 
     #[test]
     fn saved_event_identifies_revision_and_explicit_clears() {
-        let now = Utc::now().fixed_offset();
+        let now = crate::clock::now().fixed_offset();
         let doc = phantasi_note_docs::Model {
             id: 7,
             user_id: 1,
@@ -1068,10 +784,11 @@ mod tests {
 
     #[test]
     fn draft_save_is_a_conditional_update() {
-        let src = include_str!("note_docs.rs");
+        let src = include_str!("../../services/note_documents.rs");
+        // The editor's HTTP handler and Agent's blog.note.update both save through here.
         let start = src
-            .find("pub(crate) async fn update_note_doc")
-            .expect("update_note_doc");
+            .find("pub(crate) async fn save_note_doc")
+            .expect("save_note_doc");
         let body = &src[start..];
         let end = body[1..]
             .find("\npub(crate) async fn ")
@@ -1093,6 +810,28 @@ mod tests {
         assert!(!ws_client_kind_allowed("doc"));
         assert!(!ws_client_kind_allowed("join"));
         assert!(!ws_client_kind_allowed("leave"));
+        // 只有服务端能宣布文档删了：客户端发一个就能把别人的编辑器全踢掉。
+        assert!(!ws_client_kind_allowed(NOTE_DOC_DELETED));
+    }
+
+    #[test]
+    fn deleting_a_doc_tells_open_editors_after_commit() {
+        let src = include_str!("note_docs.rs");
+        let start = src
+            .find("pub(crate) async fn delete_note_doc")
+            .expect("delete_note_doc");
+        let body = &src[start..];
+        let end = body[1..]
+            .find("\npub(crate) async fn ")
+            .map(|index| index + 1)
+            .unwrap_or(body.len());
+        let delete = &body[..end];
+        let commit = delete.find("txn.commit()").expect("commit");
+        let notify = delete.find("publish_doc_deleted(id)").expect("notify");
+        assert!(
+            notify > commit,
+            "a rolled-back delete must not evict editors"
+        );
     }
 
     #[test]
@@ -1135,7 +874,10 @@ mod tests {
         // the revision the claim captured.
         assert!(publish.contains("db\n        .begin()") || publish.contains("db.begin()"));
         assert!(publish.contains("txn.commit()"));
-        assert!(publish.contains("publish_doc_on(&txn, doc, published_at, expected)"));
+        assert!(
+            publish
+                .contains("publish_doc_on(&txn, doc, published_at, expected, req.slug.as_deref())")
+        );
         assert!(publish.contains("expected_revision"));
         assert!(publish.contains("update_many()"));
         assert!(publish.contains("Column::Revision.eq(expected)"));
@@ -1177,7 +919,7 @@ mod tests {
 
     #[test]
     fn list_docs_strip_body() {
-        let src = include_str!("note_docs.rs");
+        let src = include_str!("../../services/note_documents.rs");
         let start = src.find("fn to_list_response").expect("to_list_response");
         let body = &src[start..];
         assert!(body.contains("row.content_md = String::new()"));

@@ -18,8 +18,8 @@ use axum::{
 };
 
 /// Path prefixes owned entirely by federation. A match requires at least one
-/// character after the prefix, so SEO `/library` and `/reports` (and trailing
-/// slash) stay reachable. `/phantasi` is not a remainder-sibling of `/phantasi/articles/`.
+/// character after the prefix, so SEO `/library` and the bare `/reports` (and
+/// trailing slash) stay off the federation worker. `/phantasi` is not a remainder-sibling of `/phantasi/articles/`.
 const FEDERATION_PATH_PREFIXES: &[&str] = &[
     "/api/federation/",
     "/api/tapp/federation/",
@@ -102,7 +102,6 @@ mod tests {
             "/media/assets/3f2a1b4c-5d6e-7f80-91a2-b3c4d5e6f708/a.png",
             false
         ));
-        assert!(!should_refuse("/media/federation/1/pic.png", false));
         assert!(!should_refuse("/api/media/7/content", false));
         assert!(!should_refuse(
             "/api/phantasi/image-cache/aa/abcdef.png",
@@ -144,19 +143,14 @@ mod tests {
         ] {
             assert!(is_federation_path(path), "{path} must be gated");
         }
-        for path in [
-            "/media/federation",
-            "/media/federation/2026/pic.png",
-            "/media/assets/3f2a1b4c-5d6e-7f80-91a2-b3c4d5e6f708/a.png",
-        ] {
-            assert!(
-                !is_federation_path(path),
-                "{path} is site media and must stay on the web process"
-            );
-        }
+        let media = "/media/assets/3f2a1b4c-5d6e-7f80-91a2-b3c4d5e6f708/a.png";
+        assert!(
+            !is_federation_path(media),
+            "{media} is site media and must stay on the web process"
+        );
     }
 
-    /// SEO `/library` and `/reports` are one segment above object ids; `/phantasi`
+    /// `/library` and `/reports` are one segment above object ids; `/phantasi`
     /// is two (`/phantasi/articles/{id}`). Closed gate must not take SPA paths.
     #[test]
     fn spares_sibling_non_federation_routes() {
@@ -168,10 +162,12 @@ mod tests {
             "/phantasi",
             "/phantasi/",
             "/phantasi/item/42",
-            "/journal",
-            "/journal/",
-            "/journal/notes",
-            "/journal/articles/42",
+            "/studio",
+            "/studio/",
+            "/studio/notes",
+            "/blog",
+            "/blog/",
+            "/blog/posts/hello",
             "/tapp",
             "/tapp/detail/42",
             "/tapp/store",

@@ -1,35 +1,33 @@
 //! Speak intent in → sentence out. Rechecks sight here. Live and notify are
 //! independent channels.
 
-use super::delivery_claim::DeliveryCoordinator;
 use chrono::{DateTime, FixedOffset, Utc};
 use futures::{StreamExt, stream};
-use once_cell::sync::Lazy;
 use sea_orm::DatabaseConnection;
 use std::collections::HashMap;
 
-use super::super::gates::{IngestDecision, decide_ingest, is_task_outcome, is_valuable_event};
+use super::super::gates::{IngestDecision, decide_ingest, is_valuable_event};
 use super::super::store::{
-    affect_from_state, get_or_create_state, get_persona, insert_proactive, latest_open_session,
-    recent_proactive, recently_spoke_event, touch_proactive,
+    affect_from_state, get_or_create_state, get_persona, latest_open_session,
 };
 use super::super::{
-    MoodTransition, MotionContext, MotionPhase, PerformanceDirective, addressee_speaking_section,
-    direct_motion, format_mood_section, local_directive, public_persona_name, refine_motion,
-    resolve_addressee_label, resolve_round_motion_style,
+    MoodTransition, MotionContext, MotionPhase, PerformanceDirective, direct_motion,
+    local_directive, public_persona_name, refine_motion, resolve_round_motion_style,
 };
-use super::{
-    SAME_EVENT_MINUTES, compact_summary, current_sight, is_enabled, is_trivial_line, log_skip,
-};
+use super::compose::{compose_line, sanitize_speech};
+use super::in_person::{InPerson, in_person, say_on_app};
+use super::{current_sight, is_enabled, is_trivial_line, log_skip};
 use crate::services::agent::consciousness::{SpeakIntent, drain_speak_intents, last_live_presence};
 use crate::services::agent::merope::gates::IngestSight;
 use crate::services::agent::notification_preferences::{ACTION_OPEN_AGENT, NotificationEventKey};
 use crate::services::agent::notifications::{
     LiveSpeech, Notification, NotificationPriority, NotificationType, get_notification_manager,
 };
-use crate::services::ai::create_strict_lite_ai_analyzer_with_timeout;
-
-static DELIVERY: Lazy<DeliveryCoordinator> = Lazy::new(DeliveryCoordinator::default);
+use crate::services::agent::speech::{
+    self, Extent, Wish,
+    admit::{admit, goes_on},
+    ledger::{self, Line, Out, Transcript},
+};
 
 fn merope_owns_notify(event_key: &str) -> bool {
     event_key.starts_with("agent.merope.")
@@ -39,7 +37,7 @@ pub async fn tick_speak_intents(db: DatabaseConnection) {
     if !is_enabled().await {
         return;
     }
-    let now = Utc::now();
+    let now = crate::clock::now();
     let mut users: HashMap<i32, Vec<SpeakIntent>> = HashMap::new();
     for intent in drain_speak_intents(now) {
         users.entry(intent.user_id).or_default().push(intent);
@@ -64,36 +62,28 @@ async fn redeem_speak_intent(
     db: &DatabaseConnection,
     intent: SpeakIntent,
 ) -> Result<(), anyhow::Error> {
-    if intent.expires_at <= Utc::now() {
+    if intent.expires_at <= crate::clock::now() {
         return Ok(());
     }
-    let Some(mut claim) = DELIVERY.claim(&intent).await else {
-        log_skip(
-            intent.user_id,
-            &intent.topic,
-            "delivery_already_claimed_or_expired",
-        );
-        return Ok(());
-    };
     let touch = intent.topic == "agent.merope.touch";
+    let mut wish = wish_of(&intent);
+    // What the shared core lets go before a word is written: the same thing
+    // already said to them, their do-not-disturb, a runaway loop.
+    if !goes_on(&admit(db, &wish).await) {
+        log_skip(intent.user_id, &intent.topic, "not_admitted");
+        return Ok(());
+    }
+    if crate::services::agent::consciousness::withdrawn(&intent) {
+        log_skip(intent.user_id, &intent.topic, "withdrawn");
+        return Ok(());
+    }
     let state = get_or_create_state(db, intent.user_id).await?;
     let input_at = state.last_user_message_at;
     let Some(decision) = current_delivery(db, &intent, input_at, false).await else {
         return Ok(());
     };
-    let repeat_minutes = if touch { 1 } else { SAME_EVENT_MINUTES };
-    if recently_spoke_event(db, intent.user_id, &intent.topic, repeat_minutes).await? {
+    if touch && touched_again(db, &intent).await {
         log_skip(intent.user_id, &intent.topic, "recently_spoke");
-        return Ok(());
-    }
-    let last_proactive = state
-        .last_proactive_at
-        .map(|value| value.with_timezone(&Utc));
-    let cooldown = crate::services::agent::merope::self_state::current(db)
-        .await
-        .proactive_cooldown_secs();
-    if within_proactive_cooldown(&intent.topic, last_proactive, Utc::now(), cooldown) {
-        log_skip(intent.user_id, &intent.topic, "proactive_cooldown");
         return Ok(());
     }
 
@@ -101,30 +91,72 @@ async fn redeem_speak_intent(
     let shown = decision.live
         || (source_intent_id.is_some() && is_valuable_event(&intent.topic))
         || speech_is_shown(&intent.topic, decision.notify);
-    let spoken = if touch {
+    // Said in person while her voice is Omni's: the line is made and said in
+    // one breath, its sound on a stream of its own for the face to play.
+    // Only the site's face plays her own voice; the app speaks with its own.
+    let omni = if decision.live && in_person(intent.user_id, touch) == InPerson::Face {
+        crate::GLOBAL_DYNAMIC_CONFIG
+            .read()
+            .await
+            .merope_omni_voice()
+            .ok()
+    } else {
+        None
+    };
+    let voice = omni.and_then(|omni| {
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        let out = crate::services::omni_voice::voice_out(&token, intent.user_id)?;
+        Some((omni, out, token))
+    });
+    let spoken = if touch && voice.is_none() {
         // The consciousness decision already contains the in-person sentence.
         // Do not paraphrase it in a second model call or invent a fallback.
         sanitize_speech(&intent.gist)
     } else if shown {
         // Background composition does not own the foreground activity. A late
         // completion must not reset a newer Chat/Work task to idle.
-        compose_line(db, intent.user_id, &intent.gist).await
+        // Nothing composed, nothing said: she never speaks a stock line.
+        // A touch's sentence is already decided; said in her own voice it is
+        // what she means to say, and what she says is the line.
+        let saying = voice.as_ref().map(|(omni, out, _)| (omni, out));
+        match compose_line(db, &intent, saying).await {
+            Some(line) => line,
+            None => {
+                log_skip(intent.user_id, &intent.topic, "not_composed");
+                return Ok(());
+            }
+        }
     } else {
-        fallback_line(&intent.gist)
+        // Seen by no one: nothing to say, and nothing to pretend was said.
+        log_skip(intent.user_id, &intent.topic, "not_shown");
+        return Ok(());
     };
 
     if is_trivial_line(&spoken) {
         log_skip(intent.user_id, &intent.topic, "trivial_line");
         return Ok(());
     }
-    if let Ok(recent) = recent_proactive(db, intent.user_id, 1).await {
-        if recent
-            .first()
-            .is_some_and(|last| last.content.trim() == spoken.trim())
-        {
-            log_skip(intent.user_id, &intent.topic, "duplicate_line");
-            return Ok(());
-        }
+    // One line at a time to them: wait for whatever of hers is going out
+    // there (or her choice among lines waiting together), then look again
+    // with the words in it, as things stand now.
+    let Some(_turn) = speech::send::turn(
+        intent.user_id,
+        &wish.to,
+        speech::send::hand(wish.source, &spoken),
+    )
+    .await
+    else {
+        log_skip(intent.user_id, &intent.topic, "let_go_for_another");
+        return Ok(());
+    };
+    if touch && touched_again(db, &intent).await {
+        log_skip(intent.user_id, &intent.topic, "recently_spoke");
+        return Ok(());
+    }
+    wish.text = Some(spoken.clone());
+    if !goes_on(&admit(db, &wish).await) {
+        log_skip(intent.user_id, &intent.topic, "not_admitted_as_written");
+        return Ok(());
     }
 
     let Some(decision) = current_delivery(db, &intent, input_at, false).await else {
@@ -153,15 +185,19 @@ async fn redeem_speak_intent(
                     user_id: intent.user_id,
                     phase: MotionPhase::Proactive,
                     mood: mood.clone(),
-                    activity: "talking".to_string(),
-                    user_text: intent
-                        .observation
-                        .clone()
-                        .unwrap_or_else(|| intent.gist.clone()),
+                    // Nobody said anything to her: she speaks up, about what she noticed.
+                    activity: intent.observation.as_deref().map_or_else(
+                        || "talking".to_owned(),
+                        |noticed| format!("speaking up about what she noticed: {noticed}"),
+                    ),
+                    user_text: String::new(),
                     response_text: Some(spoken.clone()),
                     previous_phrases: Vec::new(),
                     task_success: None,
-                    rig_state: last_live_presence(intent.user_id).rig_state,
+                    // The body she acts with is where they are using her.
+                    rig_state: crate::services::agent::consciousness::acting_rig_state(
+                        intent.user_id,
+                    ),
                     motion_style,
                 };
                 let performance = if decision.live {
@@ -191,10 +227,49 @@ async fn redeem_speak_intent(
     let Some(decision) = current_delivery(db, &intent, input_at, false).await else {
         return Ok(());
     };
+    // What it rested on was taken back while it was worded or waited: the
+    // last look before it goes out.
+    if crate::services::agent::consciousness::withdrawn(&intent) {
+        log_skip(intent.user_id, &intent.topic, "withdrawn");
+        return Ok(());
+    }
     // Merope toasts only what it owns. Task / phantasi / sync already have a
     // producer; sending ours as well would be two notices for one event.
     let mut delivered = false;
-    if decision.live && shown {
+    // The `say` it went out as on the app, if it did.
+    let mut said_on_app = None;
+    let target = if decision.live && shown {
+        in_person(intent.user_id, touch)
+    } else {
+        InPerson::Nowhere
+    };
+    if let InPerson::App(device) = &target {
+        // On the app they are using her on: said there, not on the site's face.
+        delivered = say_on_app(
+            db,
+            intent.user_id,
+            device,
+            &intent.id,
+            &intent.topic,
+            &spoken,
+            performance.as_ref(),
+        )
+        .await;
+        if delivered {
+            said_on_app = Some(intent.id.clone());
+        }
+        // Her director refines how she acts it while the app says it.
+        if let Some(context) = pending_motion.take().filter(|_| delivered) {
+            spawn_say_refinement(
+                db.clone(),
+                Some((intent.clone(), input_at)),
+                device.clone(),
+                intent.id.clone(),
+                context,
+            );
+        }
+    }
+    if target == InPerson::Face {
         delivered = emit_live_speech(
             intent.user_id,
             &intent.id,
@@ -203,16 +278,14 @@ async fn redeem_speak_intent(
             performance.as_ref(),
             motion_mood.as_ref(),
             source_intent_id,
+            voice.as_ref().map(|(_, _, token)| token.as_str()),
         );
-        if delivered {
-            claim.delivered(&intent, repeat_minutes);
-        }
         if let Some(context) = pending_motion.take().filter(|_| delivered) {
             let user_id = intent.user_id;
             let id = intent.id.clone();
             let motion_db = db.clone();
             let motion_intent = intent.clone();
-            tokio::spawn(async move {
+            crate::services::agent::merope::background::spawn("speech motion", async move {
                 let Some(performance) = refine_motion(context).await else {
                     return;
                 };
@@ -246,14 +319,71 @@ async fn redeem_speak_intent(
     } else {
         false
     };
-    // The transcript and cooldown describe accepted delivery, not composition.
-    // Suppression or an unavailable transport must not consume either.
-    if delivered || notified {
-        claim.delivered(&intent, repeat_minutes);
-        insert_proactive(db, intent.user_id, &spoken, Some(&intent.topic), notified).await?;
-        let _ = touch_proactive(db, intent.user_id).await;
-    }
+    // What went out, and how much: the ledger has every line it judges by,
+    // one that never went out too, as not said. Only what reached them is
+    // in her transcript there.
+    let exit = match &target {
+        InPerson::App(_) if delivered => "app",
+        InPerson::Face if delivered => "face",
+        _ => "notice",
+    };
+    ledger::write(
+        db,
+        Line {
+            to: &wish.to,
+            source: wish.source,
+            called: wish.called,
+            thing: wish.thing.as_deref(),
+            text: &spoken,
+        },
+        Out::full(if said_on_app.is_some() { "app" } else { "web" }, exit)
+            .extent(if delivered || notified {
+                Extent::Full
+            } else {
+                Extent::None
+            })
+            .line(Some(intent.id.clone())),
+        Some(Transcript {
+            event_key: &intent.topic,
+            notified,
+            say_id: said_on_app.as_deref(),
+            card: intent.card.as_deref(),
+        }),
+    )
+    .await;
     Ok(())
+}
+
+/// Her director's refinement of a line said on the app, sent there as a
+/// `perform` for that line (`sayId`); the app plays it only while the line
+/// is still being said. With `intent`, only while the line would still be
+/// said now.
+pub(super) fn spawn_say_refinement(
+    db: DatabaseConnection,
+    intent: Option<(SpeakIntent, Option<DateTime<FixedOffset>>)>,
+    device: String,
+    say_id: String,
+    context: MotionContext,
+) {
+    let user_id = context.user_id;
+    crate::services::agent::merope::background::spawn("app speech motion", async move {
+        let Some(performance) = refine_motion(context).await else {
+            return;
+        };
+        if let Some((intent, input_at)) = &intent {
+            let touch = intent.topic == "agent.merope.touch";
+            if in_person(user_id, touch) != InPerson::App(device.clone())
+                || !current_delivery(&db, intent, *input_at, true)
+                    .await
+                    .is_some_and(|decision| decision.live)
+            {
+                return;
+            }
+        }
+        if let Ok(value) = serde_json::to_value(performance) {
+            crate::services::agent::link::perform_say(user_id, &device, &say_id, value);
+        }
+    });
 }
 
 async fn current_delivery(
@@ -270,12 +400,19 @@ async fn current_delivery(
         state.last_user_message_at,
         &sight,
         is_enabled().await,
-        Utc::now(),
+        crate::clock::now(),
     )?;
-    let live = last_live_presence(intent.user_id);
-    if (intent.topic == "agent.merope.touch"
-        && (!live.page_visible || !live.face_visible || (!refinement && live.speaking)))
-        || (refinement && !live.face_visible)
+    // The face it is said on: the touched one for a touch; the app shows a
+    // refinement only while it still says the line (it checks that itself).
+    let touch = intent.topic == "agent.merope.touch";
+    let on_app = matches!(in_person(intent.user_id, touch), InPerson::App(_));
+    let live = if touch {
+        super::super::touch::touched_face(intent.user_id)
+    } else {
+        last_live_presence(intent.user_id)
+    };
+    if (touch && (!live.page_visible || !live.face_visible || (!refinement && live.speaking)))
+        || (refinement && !on_app && !live.face_visible)
     {
         return None;
     }
@@ -303,90 +440,6 @@ fn speech_is_shown(event_key: &str, notify: bool) -> bool {
     notify && merope_owns_notify(event_key)
 }
 
-pub fn fallback_line(summary: &str) -> String {
-    match compact_summary(summary).as_str() {
-        "这个人今天第一次来了" => "There you are.".to_string(),
-        "这个人隔了很久又来了" => "It's been a while.".to_string(),
-        "跟这个人的心情掉到了极低" => "I'm here.".to_string(),
-        _ => "Something came up. I wanted to tell you.".to_string(),
-    }
-}
-
-async fn compose_line(db: &DatabaseConnection, user_id: i32, summary: &str) -> String {
-    let fallback = fallback_line(summary);
-    let Some(analyzer) =
-        create_strict_lite_ai_analyzer_with_timeout(Some(std::time::Duration::from_secs(12)))
-            .await
-            .map(crate::services::analyzer::AiAnalyzer::with_light_thinking)
-    else {
-        return fallback;
-    };
-    let soul = crate::services::agent::identity::get_speaking_soul()
-        .await
-        .unwrap_or_else(|| "You are Agent.".to_string());
-    let mind = crate::services::agent::merope::speaking_prompt_plain(
-        &crate::services::agent::merope::speaking_prompt_for_event(db, user_id, summary).await,
-    );
-    let recent = recent_proactive(db, user_id, 6)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|row| format!("- {}", compact_summary(&row.content)))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let recent_block = if recent.is_empty() {
-        "(no prior lines to this person)".to_string()
-    } else {
-        recent
-    };
-    let system =
-        super::super::speaking_prompts::compose_proactive_system(&soul, &mind, &recent_block);
-    let prompt = super::super::speaking_prompts::compose_proactive_user(summary);
-    match crate::services::ai_cost_ledger::with_site_ai_ledger(
-        user_id,
-        "merope",
-        "speak",
-        analyzer.analyze_with_system(&system, &prompt),
-    )
-    .await
-    {
-        Ok(raw) => {
-            let spoken = sanitize_speech(&raw);
-            if is_trivial_line(&spoken) {
-                fallback
-            } else {
-                spoken
-            }
-        }
-        Err(error) => {
-            tracing::debug!(%error, "[Merope] Lite speech failed, using fallback");
-            fallback
-        }
-    }
-}
-
-fn sanitize_speech(raw: &str) -> String {
-    let mut text = raw.trim().to_string();
-    if text.starts_with("```") {
-        text = text
-            .lines()
-            .skip(1)
-            .take_while(|line| !line.trim_start().starts_with("```"))
-            .collect::<Vec<_>>()
-            .join(" ");
-    }
-    let text = text
-        .trim()
-        .trim_matches(|c| c == '"' || c == '“' || c == '”')
-        .trim();
-    let first = text
-        .split_once('\n')
-        .map(|(head, _)| head)
-        .unwrap_or(text)
-        .trim();
-    first.chars().take(160).collect()
-}
-
 fn emit_live_speech(
     user_id: i32,
     id: &str,
@@ -395,6 +448,7 @@ fn emit_live_speech(
     performance: Option<&PerformanceDirective>,
     mood: Option<&MoodTransition>,
     source_intent_id: Option<&str>,
+    voice: Option<&str>,
 ) -> bool {
     let Some(manager) = get_notification_manager() else {
         return false;
@@ -409,6 +463,7 @@ fn emit_live_speech(
             merope_state: mood
                 .map(|mood| serde_json::json!({ "mood": mood, "activity": "talking" })),
             intention_id: source_intent_id.map(str::to_string),
+            voice: voice.map(str::to_string),
         },
     )
 }
@@ -491,83 +546,45 @@ async fn display_name(db: &DatabaseConnection) -> String {
     public_persona_name(true, stored.as_deref())
 }
 
-/// 刚主动说过话就先不再开口。间隔跨事件计算（同一事件的重复另有
-/// `SAME_EVENT_MINUTES` 管），由她自己的精力决定，最短
-/// `BASE_PROACTIVE_COOLDOWN_SECS`，累了就等更久（见 `self_state`）。
-/// 触摸是对当下动作的回应，任务结果是对方在等的事，这两类不受间隔限制。
-fn within_proactive_cooldown(
-    topic: &str,
-    last_proactive_at: Option<DateTime<Utc>>,
-    now: DateTime<Utc>,
-    cooldown_secs: i64,
-) -> bool {
-    if topic == "agent.merope.touch" || is_task_outcome(topic) {
-        return false;
-    }
-    let cooldown =
-        cooldown_secs.max(crate::services::agent::merope::self_state::BASE_PROACTIVE_COOLDOWN_SECS);
-    last_proactive_at
-        .is_some_and(|last| now.signed_duration_since(last) < chrono::Duration::seconds(cooldown))
+/// What she means to say for `intent`, as the shared core takes it: to them,
+/// for the reason its event names, about that event (its id is the same
+/// event within its window: said once, not again), only face to face when
+/// the event is, until it runs out. A touch is being called on.
+fn wish_of(intent: &SpeakIntent) -> Wish {
+    let to = speech::private(intent.user_id);
+    let mut wish = speech::wish(
+        to.clone(),
+        speech::source_of_event(&intent.topic),
+        intent.gist.clone(),
+        to,
+    );
+    let touch = intent.topic == "agent.merope.touch";
+    wish.thing = Some(intent.source_event_id.clone());
+    wish.called = touch;
+    wish.in_person = touch || super::super::gates::said_only_in_person(&intent.topic);
+    wish.keeps_until = Some(speech::micros(intent.expires_at));
+    wish
+}
+
+/// A touch answered a moment ago (within a minute): the only gate on
+/// what she says of an event that is still a rule here, read from the
+/// ledger. The same event to them within fifteen minutes and her cooldown
+/// since she last spoke up are hers to weigh now (`self.speaking`: what she
+/// said lately and whether they answered); the event's own window is still
+/// one thing, said once.
+async fn touched_again(db: &DatabaseConnection, intent: &SpeakIntent) -> bool {
+    let user = intent.user_id;
+    let prefix = super::produce::event_thing_prefix(user, &intent.topic);
+    ledger::last_about(db, user, &prefix, &intent.topic)
+        .await
+        .is_some_and(|at| (crate::clock::now() - at).num_minutes() < 1)
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
-    fn proactive_speech_waits_between_events_but_not_for_touch_or_outcomes() {
-        let now = chrono::Utc::now();
-        let recent = Some(now - chrono::Duration::seconds(30));
-        let old = Some(
-            now - chrono::Duration::seconds(
-                crate::services::agent::merope::self_state::BASE_PROACTIVE_COOLDOWN_SECS + 1,
-            ),
-        );
-        assert!(super::within_proactive_cooldown(
-            "phantasi.digest",
-            recent,
-            now,
-            180
-        ));
-        assert!(!super::within_proactive_cooldown(
-            "phantasi.digest",
-            old,
-            now,
-            180
-        ));
-        assert!(!super::within_proactive_cooldown(
-            "phantasi.digest",
-            None,
-            now,
-            180
-        ));
-        assert!(!super::within_proactive_cooldown(
-            "agent.merope.touch",
-            recent,
-            now,
-            180
-        ));
-        assert!(!super::within_proactive_cooldown(
-            "agent.task_completed",
-            recent,
-            now,
-            180
-        ));
-        // A tired persona waits longer; nothing makes the wait shorter.
-        assert!(super::within_proactive_cooldown(
-            "phantasi.digest",
-            old,
-            now,
-            600
-        ));
-        assert!(super::within_proactive_cooldown(
-            "phantasi.digest",
-            Some(now - chrono::Duration::seconds(100)),
-            now,
-            10
-        ));
-    }
-    #[test]
     fn every_event_rechecks_input_expiry_switch_dnd_and_delivery_surface() {
-        let now = Utc::now();
+        let now = crate::clock::now();
         let input = Some(now.fixed_offset());
         let here = IngestSight {
             on_page: true,
@@ -655,8 +672,9 @@ mod tests {
             .next()
             .unwrap();
         assert!(!src.contains("set_activity("));
-        let before_write = src.split("insert_proactive(").next().unwrap();
-        assert!(before_write.contains("if delivered || notified"));
+        let before_write = src.split("ledger::write(").next().unwrap();
+        let after_write = src.split("ledger::write(").nth(1).unwrap();
+        assert!(after_write.contains("if delivered || notified"));
         assert!(before_write.contains("delivered = emit_live_speech("));
         assert!(before_write.contains("let notified = if"));
         assert!(
@@ -683,7 +701,7 @@ mod tests {
             .next()
             .unwrap();
         let live = source.split("if decision.live && shown").nth(1).unwrap();
-        assert!(live.find("emit_live_speech(").unwrap() < live.find("tokio::spawn").unwrap());
+        assert!(live.find("emit_live_speech(").unwrap() < live.find("background::spawn").unwrap());
         assert!(live.contains("refine_motion(context).await"));
         assert!(live.contains("emit_live_speech_motion(user_id, id, value)"));
         let selection = source
@@ -698,14 +716,37 @@ mod tests {
     }
     use super::*;
 
+    /// She never speaks a stock line: a line nobody will see, or one that
+    /// could not be composed, is not said at all.
+    /// On the app they are using her on, a line is said there and not also
+    /// on the site's face; the face is only for a page in front of them.
     #[test]
-    fn fallback_keeps_human_summary() {
-        assert_eq!(
-            fallback_line("  Steam  解锁了成就  "),
-            "Something came up. I wanted to tell you."
-        );
-        assert_eq!(fallback_line("这个人今天第一次来了"), "There you are.");
-        assert_eq!(fallback_line("这个人隔了很久又来了"), "It's been a while.");
+    fn a_line_said_on_the_app_is_not_also_shown_on_the_face() {
+        let source = include_str!("redeem.rs");
+        let app = source
+            .split("if let InPerson::App(device) = &target {")
+            .nth(1)
+            .and_then(|rest| rest.split("if target == InPerson::Face {").next())
+            .unwrap();
+        assert!(app.contains("say_on_app("));
+        assert!(!app.contains("emit_live_speech"));
+        let face = source
+            .split("if target == InPerson::Face {")
+            .nth(1)
+            .unwrap();
+        assert!(face.contains("emit_live_speech("));
+    }
+
+    #[test]
+    fn nothing_composed_is_nothing_said() {
+        let src = include_str!("redeem.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        assert!(!src.contains("There you are."));
+        assert!(!src.contains("Something came up"));
+        assert!(src.contains("\"not_composed\""));
+        assert!(src.contains("\"not_shown\""));
     }
 
     #[test]
@@ -734,8 +775,12 @@ mod tests {
             .nth(1)
             .expect("redeem path");
         assert!(redeem.contains("if is_trivial_line(&spoken)"));
-        assert!(redeem.contains("last.content.trim() == spoken.trim()"));
-        assert!(redeem.contains("insert_proactive"));
+        // The same line again is the core's to refuse, with the words in it.
+        assert!(redeem.contains("wish.text = Some(spoken.clone())"));
+        assert!(redeem.contains("ledger::write("));
+        // A cooldown or the same topic a while ago are hers to weigh (step 3
+        // of unified speech), not rules here.
+        assert!(!src.contains("proactive_cooldown") && !src.contains("SAME_EVENT_MINUTES"));
         assert!(redeem.contains("emit_speech_notification"));
         assert!(redeem.contains("emit_live_speech"));
         assert!(redeem.contains("if shown {"));

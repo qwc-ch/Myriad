@@ -2,7 +2,7 @@
 
 use myriad_agent_rules::channel::{
     DiscordPrivateComponent, DiscordPrivateText, InboundC2cText, PAIRING_REQUIRED_REPLY,
-    PairingBindResult, PairingLookup, session_key,
+    PairingLookup, session_key,
 };
 use sea_orm::{DatabaseConnection, DbErr};
 use tracing::warn;
@@ -95,7 +95,18 @@ pub async fn handle_component(event: DiscordPrivateComponent, token: &str) {
     {
         warn!(?error, "Discord interaction ack failed");
     }
-    let Ok(db) = crate::services::tapp_registry::database() else {
+    // A button of a game they sit at: the game's, whoever they are.
+    if crate::services::channel_group::pressed(
+        crate::services::channel_platform::ChannelPlatform::Discord,
+        &event.author_id,
+        &event.custom_id,
+    )
+    .await
+    .is_some()
+    {
+        return;
+    }
+    let Ok(db) = crate::services::process_db::database() else {
         warn!("Discord callback skipped: database is not connected");
         return;
     };
@@ -144,6 +155,7 @@ mod tests {
             user_openid: "1001".into(),
             content: "帮我查天气".into(),
             images: Vec::new(),
+            ..Default::default()
         };
         let decision =
             ingest_channel_text(&event, PairingLookup::Unpaired, false, "discord", "1001");

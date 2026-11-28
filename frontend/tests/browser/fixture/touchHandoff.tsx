@@ -1,18 +1,14 @@
-import type { Anime25DCharacterHandle } from '../../../src/features/merope/anime25drig/Anime25DCharacter'
-import type { MotionLeaseHandle } from '../../../src/features/merope/motion/coordinator'
-import type { MeropeRigManifest } from '../../../src/features/merope/rig/types'
+import type { MeropeRigManifest } from '@myriad/figure/rig'
+import type { MotionLeaseHandle } from '@myriad/figure/testing'
+import type { Anime25DCharacterHandle } from '../../../src/features/merope/character/Anime25DCharacter'
+import { Anime25DPlayer } from '@myriad/figure/anime25drig'
+import { applyMotionFrame, createMotionApplyState, MotionRuntime, MusicMotionSource, RigMotionCoordinator, TouchMotionSource } from '@myriad/figure/motion'
+import { dispatchMeropeSpeech, dispatchMeropeSpeechUtterance } from '@myriad/figure/speech'
+import { HumanPerformanceRuntime, TouchGestureTracker } from '@myriad/figure/testing'
 import { createRef } from 'react'
 import { createRoot } from 'react-dom/client'
-import Anime25DCharacter from '../../../src/features/merope/anime25drig/Anime25DCharacter'
-import { Anime25DPlayer } from '../../../src/features/merope/anime25drig/player'
-import { TouchGestureTracker } from '../../../src/features/merope/interaction/touchGesture'
-import { applyMotionFrame, createMotionApplyState } from '../../../src/features/merope/motion/applyFrame'
-import { RigMotionCoordinator } from '../../../src/features/merope/motion/coordinator'
-import { HumanPerformanceRuntime } from '../../../src/features/merope/motion/humanPerformanceRuntime'
-import { MusicMotionSource } from '../../../src/features/merope/motion/musicSource'
-import { MotionRuntime } from '../../../src/features/merope/motion/runtime'
-import { TouchMotionSource } from '../../../src/features/merope/motion/touchSource'
-import { dispatchMeropeSpeech, dispatchMeropeSpeechUtterance } from '../../../src/features/merope/speechEvents'
+import Anime25DCharacter from '../../../src/features/merope/character/Anime25DCharacter'
+import { figureChannel } from '../../../src/features/merope/figureChannel'
 
 /** Exercise the real component port and renderer; only input/time are synthetic. */
 export async function replayCharacterScene(manifest: MeropeRigManifest, scene: 'touch-speech' | 'touch-thinking' | 'default') {
@@ -95,18 +91,18 @@ export async function replayCharacterScene(manifest: MeropeRigManifest, scene: '
       // This loop is synchronous: browser RAF cannot interleave an extra tick.
       player.tick(1 / 60)
       const current = player.getCurrent()
-      for (const key of ['angleX', 'angleY', 'angleZ', 'body'] as const) {
+      for (const key of ['headYaw', 'headPitch', 'headRoll', 'bodyLean'] as const) {
         maxHeadStep = Math.max(maxHeadStep, Math.abs(current[key] - previous[key]))
       }
       if (frame >= 135 && frame < 170) {
-        maxEyeStep = Math.max(maxEyeStep, Math.abs(current.eyeOpenL - previous.eyeOpenL))
-        liftedMaxEye = Math.max(liftedMaxEye, current.eyeOpenL, current.eyeOpenR)
+        maxEyeStep = Math.max(maxEyeStep, Math.abs(current.lidL - previous.lidL))
+        liftedMaxEye = Math.max(liftedMaxEye, current.lidL, current.lidR)
       }
       const presented = player.getPresentedTouch()
       if (presented?.reaction === 'accept') acceptedFrames++
       source.notePresented('panel', presented, now)
       if (speaking && frame >= 195 && frame < 240) {
-        mouthDuringTouch = Math.max(mouthDuringTouch, current.mouthOpen)
+        mouthDuringTouch = Math.max(mouthDuringTouch, current.jaw)
         speechMouthOwned &&= player.getMotionPolicy().mouth === 'speech'
         thoughtDuringSpeech ||= player.getTarget().thinking
       }
@@ -120,8 +116,8 @@ export async function replayCharacterScene(manifest: MeropeRigManifest, scene: '
       maxEyeStep, liftedMaxEye, mouthDuringTouch: withSpeech ? mouthDuringTouch : null, acceptedFrames,
       speechMouthOwned: withSpeech ? speechMouthOwned : null,
       finalTouch: player.getPresentedTouch(), finalOwners: player.getMotionPolicy(),
-      finalThinking: player.getTarget().thinking, finalTalk: player.getTarget().talk,
-      finalEyeOpen: player.getCurrent().eyeOpenL,
+      finalThinking: player.getTarget().thinking, finalTalk: player.getTarget().talking,
+      finalEyeOpen: player.getCurrent().lidL,
       error: gl.getError(), screenshots }
   } finally {
     source.release()
@@ -164,7 +160,7 @@ function replayDefaultPerformance(
       pulse: Math.exp(-((audio.currentTime * 100 / 60) % 1) * 18) * 0.9, presence: 0.5 }),
     connectAudioToAnalyser: () => true,
   }, { isPageVisible: () => true, onVisibility: () => () => {} })
-  const runtime = new MotionRuntime(coordinator, music)
+  const runtime = new MotionRuntime(coordinator, music, figureChannel)
   const release = runtime.retain()
   const tracker = new TouchGestureTracker()
   const state = createMotionApplyState()
@@ -199,7 +195,7 @@ function replayDefaultPerformance(
       if (frame === 330) runtime.mood.set(70, 'thinking', 48)
       if (frame === 420) {
         runtime.mood.set(70, 'idle', 48)
-        dispatchMeropeSpeechUtterance({ ...speech, text: '这首歌真好听。我们慢慢聊吧。' })
+        dispatchMeropeSpeechUtterance(figureChannel, { ...speech, text: '这首歌真好听。我们慢慢聊吧。' })
       }
       const point = { pointerId: 1, atMs: now, x: 0.16 * Math.sin(seconds * 1.5), y: 0, region: 'hair' as const }
       if (frame === 450) runtime.touch.update('panel', tracker.begin(point)!, now)
@@ -215,17 +211,17 @@ function replayDefaultPerformance(
       if (before !== JSON.stringify(player.getCurrent())) resets++
       player.tick(1 / 30)
       const current = player.getCurrent()
-      for (const key of ['angleX', 'angleY', 'angleZ', 'body'] as const) maxStep = Math.max(maxStep, Math.abs(current[key] - previous[key]))
+      for (const key of ['headYaw', 'headPitch', 'headRoll', 'bodyLean'] as const) maxStep = Math.max(maxStep, Math.abs(current[key] - previous[key]))
       const phase = seconds < 3 ? 'idle' : seconds < 8 ? 'music' : seconds < 11 ? 'afterMusic'
         : seconds < 14 ? 'thinking' : seconds < 20 ? 'speechTouch' : 'finalIdle'
       const record = phases[phase] ??= { minYaw: Infinity, maxYaw: -Infinity, minBody: Infinity, maxBody: -Infinity, mouth: 0, frames: 0 }
-      record.minYaw = Math.min(record.minYaw, current.angleX); record.maxYaw = Math.max(record.maxYaw, current.angleX)
-      record.minBody = Math.min(record.minBody, current.body); record.maxBody = Math.max(record.maxBody, current.body)
-      record.mouth = Math.max(record.mouth, current.mouthOpen); record.frames++
+      record.minYaw = Math.min(record.minYaw, current.headYaw); record.maxYaw = Math.max(record.maxYaw, current.headYaw)
+      record.minBody = Math.min(record.minBody, current.bodyLean); record.maxBody = Math.max(record.maxBody, current.bodyLean)
+      record.mouth = Math.max(record.mouth, current.jaw); record.frames++
       if (phase === 'music' && motion.snapshot.owners.headBody === 'music' && motion.behaviors.some(b => b.source === 'music') && current.singing) musicFrames++
       if (seconds >= 9 && current.singing) lateMusicFrames++
       if (phase === 'thinking' && player.getTarget().thinking) thinkingFrames++
-      if (phase === 'speechTouch' && motion.snapshot.owners.mouth === 'speech' && current.talk) speechFrames++
+      if (phase === 'speechTouch' && motion.snapshot.owners.mouth === 'speech' && current.talking) speechFrames++
       if (player.getPresentedTouch()?.reaction === 'accept') touchFrames++
       runtime.touch.notePresented('panel', player.getPresentedTouch(), now)
       if ([75, 195, 315, 405, 495, 615, 765].includes(frame)) {
@@ -234,11 +230,11 @@ function replayDefaultPerformance(
       previous = current
     }
     return { phases, maxStep, resets, musicFrames, lateMusicFrames, thinkingFrames, speechFrames, touchFrames, naturalSpeechEnd,
-      finalThinking: player.getTarget().thinking, finalTalk: player.getTarget().talk,
+      finalThinking: player.getTarget().thinking, finalTalk: player.getTarget().talking,
       finalTouch: player.getPresentedTouch(), finalOwners: player.getMotionPolicy(),
       error: canvas.getContext('webgl2')!.getError(), screenshots }
   } finally {
-    dispatchMeropeSpeech({ ...speech, phase: 'cancel' })
+    dispatchMeropeSpeech(figureChannel, { ...speech, phase: 'cancel' })
     release()
     window.setTimeout = originalTimeout
     window.clearTimeout = originalClearTimeout

@@ -209,7 +209,10 @@ function resolveDefinedLink(
   return `<a href="${escapeHtml(def.href)}"${title} data-linkref="${ref}">${label}</a>`
 }
 
-/** 行内 Markdown → HTML。`  \n` 和 `\\\n` 是硬换行，普通换行只是空格。 */
+/**
+ * 行内 Markdown → HTML。`  \n` 和 `\\\n` 是硬换行；普通换行原样留在文字里，
+ * 浏览器照样显示成空格，读回时还是换行，源码不会被压成一行。
+ */
 function inlineMarkdown(
   text: string,
   defs: ReadonlyMap<string, LinkDef> = EMPTY_DEFS,
@@ -254,7 +257,8 @@ function inlineMarkdown(
   }
   let html = escapeHtml(stashEscapes(protectedText))
     .replaceAll(/(?: {2,}|\\)\n/g, '<br>')
-    .replaceAll('\n', ' ')
+    // 软换行先换成占位符，下面的行内规则仍按空格对待它，最后再换回换行。
+    .replaceAll('\n', SOFT_BREAK)
     .replace(IMAGE_RE, (_m, alt: string, src: string, dq?: string, sq?: string) =>
       imgTag(src, alt, dq ?? sq ?? ''),
     )
@@ -299,10 +303,12 @@ function inlineMarkdown(
     /\uE020(\d+)\uE021/g,
     (_m, index: string) => `<code>${codes[Number(index)]}</code>`,
   )
-  return renderEscapes(html)
+  return renderEscapes(html).replaceAll(SOFT_BREAK, '\n')
 }
 
-const LIST_LINE = /^( *)([-*]|\d+\.) (\[([ x])\] )?(.*)$/i
+const SOFT_BREAK = '\uE030'
+
+const LIST_LINE = /^( *)([-*+]|\d+\.) (\[([ x])\] )?(.*)$/i
 
 export interface MarkdownBlock {
   text: string
@@ -468,7 +474,7 @@ function blockKind(line: string): BlockKind {
   if (/^(-{3,}|\*{3,}|_{3,})$/.test(line.trim())) return 'hr'
   if (/^>(?: |$)/.test(line)) return 'quote'
   if (line.startsWith('|')) return 'table'
-  if (/^[-*] /.test(line)) return 'ul'
+  if (/^[-*+] /.test(line)) return 'ul'
   if (/^\d+\. /.test(line)) return 'ol'
   if (/^\[\^[^\]\s]+\]:/.test(line)) return 'footnote'
   if (LINK_DEF_LINE.test(line)) return 'linkdef'
@@ -478,6 +484,8 @@ function blockKind(line: string): BlockKind {
 interface ListNode {
   text: string
   ordered: boolean
+  /** 无序列表的记号；`-` 是默认，不写进 HTML。 */
+  marker: string
   start: number
   task: boolean | null
   children: ListNode[]
@@ -499,6 +507,7 @@ function parseListTree(block: string, defs: ReadonlyMap<string, LinkDef> = EMPTY
     const node: ListNode = {
       text: inlineMarkdown(match[5] ?? '', defs),
       ordered: /\d/.test(match[2]!),
+      marker: match[2]!,
       start: Number.parseInt(match[2]!, 10) || 1,
       task: match[3] ? match[4]!.toLowerCase() === 'x' : null,
       children: [],
@@ -518,7 +527,8 @@ function renderListTree(nodes: ListNode[]): string {
   const tag = ordered ? 'ol' : 'ul'
   const listAttr =
     (nodes[0]!.task != null ? ' data-task="1"' : '') +
-    (ordered && nodes[0]!.start !== 1 ? ` start="${nodes[0]!.start}"` : '')
+    (ordered && nodes[0]!.start !== 1 ? ` start="${nodes[0]!.start}"` : '') +
+    (!ordered && nodes[0]!.marker !== '-' ? ` data-marker="${nodes[0]!.marker}"` : '')
   const items = nodes
     .map((node) => {
       const attr = node.task == null ? '' : ` data-task="${node.task ? '1' : '0'}"`
@@ -637,7 +647,7 @@ function renderPlainBlock(text: string, defs: ReadonlyMap<string, LinkDef>): str
   if (text.startsWith('>')) {
     return `<blockquote>${renderPlainVisual(text.replace(/^(> ?)/gm, ''), defs)}</blockquote>`
   }
-  if (/^([-*] |\d+\. )/.test(text)) return renderListTree(parseListTree(text, defs))
+  if (/^([-*+] |\d+\. )/.test(text)) return renderListTree(parseListTree(text, defs))
   if (isTableBlock(text)) return renderTable(text, defs)
   return `<p>${inlineMarkdown(text, defs)}</p>`
 }
@@ -872,6 +882,22 @@ function unwrap(html: string, tag: string): string {
   return html.replace(new RegExp(`^<${tag}[^>]*>|</${tag}>$`, 'gi'), '')
 }
 
+/**
+ * 代码块里的 HTML → 代码原文。浏览器在代码块里回车插的是 `<br>`，有时整行包成 `<div>`；
+ * 都要读回换行，不能当字留下，也不能剥掉后把两行粘成一行。
+ * 行尾最后一个 `<br>` 只是让空行撑开高度的占位，不算换行。
+ */
+function preCodeText(html: string): string {
+  return decode(
+    html
+      .replace(/<br\s*\/?>(?=(?:<\/(?:div|p|span|code)>)*$)/i, '')
+      .replace(/<br\s*\/?>(?=<\/(?:div|p)>)/gi, '')
+      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/(?!^)<(?:div|p)\b[^>]*>/gi, '\n')
+      .replace(/<[^>]+>/g, ''),
+  )
+}
+
 interface HtmlBlock {
   tag: string
   attrs: string
@@ -881,16 +907,29 @@ interface HtmlBlock {
 const BLOCK_TAG = /<(\/?)(h[1-6]|p|pre|blockquote|ul|ol|table|hr|li|div)\b([^>]*)>/gi
 
 /** 把顶层块切出来。同名块可以嵌套（列表里的列表），靠深度计数，不靠非贪婪。 */
+/**
+ * 顶层块切分。不传 `only` 时，块外的行内内容（Chrome 在空的 contenteditable 里
+ * 第一行就是根下裸文本，回车后第二行才进 `<div>`）当作一段，不能丢。
+ */
 function splitBlocks(html: string, only?: string): HtmlBlock[] {
   const blocks: HtmlBlock[] = []
   let depth = 0
   let open: { tag: string; attrs: string; bodyStart: number } | null = null
+  let looseStart = 0
+  const pushLoose = (end: number) => {
+    // 紧挨着下一个块的 `<br>` 只是行尾，不是空行。
+    const body = html.slice(looseStart, end).replace(/(?:\s*<br\s*\/?>)+\s*$/i, '').trim()
+    if (!only && body) {
+      blocks.push({ tag: 'p', attrs: '', body })
+    }
+  }
   for (const match of html.matchAll(BLOCK_TAG)) {
     const closing = match[1] === '/'
     const tag = match[2]!.toLowerCase()
     if (only && tag !== only && depth === 0) continue
     if (!closing) {
       if (depth === 0) {
+        pushLoose(match.index)
         open = {
           tag,
           attrs: match[3] ?? '',
@@ -909,7 +948,10 @@ function splitBlocks(html: string, only?: string): HtmlBlock[] {
       })
       open = null
     }
+    if (depth === 0) looseStart = match.index + match[0].length
   }
+  // 整段都是行内内容时交给调用方按行内处理。
+  if (blocks.length) pushLoose(html.length)
   return blocks
 }
 
@@ -929,14 +971,15 @@ function serializeList(body: string, ordered: boolean, listAttrs: string, indent
       const text = inlineHtml(own).trim()
       const taskItem = /data-task=/.test(item.attrs)
       const taskList = /data-task="1"/.test(listAttrs) && !/data-task=/.test(item.attrs)
+      const bullet = /\bdata-marker="([*+])"/.exec(listAttrs)?.[1] ?? '-'
       let marker: string
       if (taskItem || taskList) {
         const checked = /data-task="1"/.test(item.attrs)
-        marker = `- [${checked ? 'x' : ' '}] `
+        marker = `${bullet} [${checked ? 'x' : ' '}] `
       } else {
         marker = ordered
           ? `${index + Number(listAttrs.match(/\bstart="(-?\d+)"/)?.[1] ?? 1)}. `
-          : '- '
+          : `${bullet} `
       }
       const line = `${indent}${marker}${text}`
       const childIndent = indent + ' '.repeat(ordered ? marker.length : 2)
@@ -1121,7 +1164,7 @@ export function visualHtmlToMarkdown(html: string): string {
           }
         }
         const lang = attrs.match(/data-lang="([^"]*)"/)?.[1] ?? ''
-        const code = decode(unwrap(body, 'code'))
+        const code = preCodeText(unwrap(body, 'code'))
         const fence = '`'.repeat(
           Math.max(3, ...[...code.matchAll(/`+/g)].map((run) => run[0].length + 1)),
         )
@@ -1129,10 +1172,10 @@ export function visualHtmlToMarkdown(html: string): string {
       }
       if (tag === 'blockquote') {
         if (/<(?:p|h[1-6]|ul|ol|pre)\b/i.test(body)) {
-          const inner = visualHtmlToMarkdown(body).replaceAll('\n', '\n> ')
-          return inner ? `> ${inner}` : ''
+          const inner = quoteLines(visualHtmlToMarkdown(body))
+          return inner === '>' ? '' : inner
         }
-        return `> ${inlineHtml(body).replaceAll('\n', '\n> ')}`
+        return quoteLines(inlineHtml(body))
       }
       if (tag === 'ul' || tag === 'ol') return serializeList(body, tag === 'ol', attrs, '')
       if (tag === 'table') {
@@ -1189,6 +1232,14 @@ export function visualHtmlToMarkdown(html: string): string {
       return glue + block
     })
     .join('')
+}
+
+/** 每行加 `> `；空行只留 `>`，不在行尾留空格。 */
+function quoteLines(markdown: string): string {
+  return markdown
+    .split('\n')
+    .map((line) => (line ? `> ${line}` : '>'))
+    .join('\n')
 }
 
 function isDefinitionMarkdown(block: string): boolean {
@@ -1664,7 +1715,7 @@ export function inlineMarkdownTail(text: string): { length: number; html: string
 
 /** 粗看一眼像不像 Markdown：贴纯文本时决定要不要按 Markdown 解。 */
 export function looksLikeMarkdown(text: string): boolean {
-  return /!\[[^\]]*\]\([^)\s]+\)|(?<!!)\[[^\]]+\]\([^)\s]+\)|(?<!!)\[[^\]]+\]\[[^\]]*\]|(^|\n)(#{1,6} |[-*] |\d+\. |> |```|:::|\$\$|\[[^\]\s]+\]:)|\*\*[^*\n]+\*\*|`[^`\n]+`|~~[^~\n]+~~|(?<!\$)\$[^$\n]+\$/.test(
+  return /!\[[^\]]*\]\([^)\s]+\)|(?<!!)\[[^\]]+\]\([^)\s]+\)|(?<!!)\[[^\]]+\]\[[^\]]*\]|(^|\n)(#{1,6} |[-*+] |\d+\. |> |```|:::|\$\$|\[[^\]\s]+\]:)|\*\*[^*\n]+\*\*|`[^`\n]+`|~~[^~\n]+~~|(?<!\$)\$[^$\n]+\$/.test(
     text,
   )
 }

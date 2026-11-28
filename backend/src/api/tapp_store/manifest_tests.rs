@@ -1,3 +1,6 @@
+// Unique temp names from the host's clock, not times.
+#![allow(clippy::disallowed_methods)]
+
 use super::{
     RegisterWidgetRequest, TappCategory, TappDirStage, TappManifest, TappSettingDef,
     TappStorageAccess, TappWidgetCategory, TappWidgetDef, WidgetTemplateContents,
@@ -15,7 +18,6 @@ use crate::models::entities::{tapp_widgets, tapps};
 use crate::services::permission_service::UserRole;
 use axum::http::StatusCode;
 use serde_json::json;
-use std::path::PathBuf;
 
 #[test]
 fn permission_errors_return_actionable_service_unavailable() {
@@ -451,7 +453,7 @@ async fn rollback_restore_failure_preserves_both_generations_for_startup_recover
         "version": "2.0.0",
         "core": { "entry": "main.js" }
     });
-    let old_generation = chrono::Utc::now().fixed_offset();
+    let old_generation = crate::clock::now().fixed_offset();
     let new_generation = old_generation + chrono::Duration::seconds(1);
 
     tokio::fs::create_dir_all(&live).await.unwrap();
@@ -530,7 +532,7 @@ async fn ambiguous_database_commit_can_recover_the_preserved_candidate_generatio
         "version": "2.0.0",
         "core": { "entry": "main.js" }
     });
-    let old_generation = chrono::Utc::now().fixed_offset();
+    let old_generation = crate::clock::now().fixed_offset();
     let new_generation = old_generation + chrono::Duration::seconds(1);
 
     tokio::fs::create_dir_all(&live).await.unwrap();
@@ -800,7 +802,7 @@ async fn startup_recovery_restores_database_generation_after_interrupted_update(
         "version": "1.0.0",
         "core": { "entry": "main.js" }
     });
-    let old_generation = chrono::Utc::now().fixed_offset();
+    let old_generation = crate::clock::now().fixed_offset();
     let new_generation = old_generation + chrono::Duration::seconds(1);
 
     tokio::fs::create_dir_all(&live).await.unwrap();
@@ -865,7 +867,7 @@ fn startup_recovery_can_restore_an_interrupted_recovery_discard() {
         "version": "1.0.0",
         "core": { "entry": "main.js" }
     });
-    let expected_generation = chrono::Utc::now().fixed_offset();
+    let expected_generation = crate::clock::now().fixed_offset();
     std::fs::create_dir_all(&live).unwrap();
     std::fs::create_dir_all(&discard).unwrap();
     std::fs::write(live.join("main.js"), "incomplete").unwrap();
@@ -1551,7 +1553,7 @@ fn restricts_widget_categories_to_canonical_tapp_ids() {
 
 #[test]
 fn runtime_widget_owner_binding_prevents_cross_installation_reuse() {
-    let now = chrono::Utc::now().fixed_offset();
+    let now = crate::clock::now().fixed_offset();
     let widget = |subject_id: i32, config: serde_json::Value| tapp_widgets::Model {
         id: 1,
         widget_id: "tapp.com.example.shared.dynamic".to_string(),
@@ -1570,25 +1572,11 @@ fn runtime_widget_owner_binding_prevents_cross_installation_reuse() {
     let public_widget = widget(9, json!({ "source": "runtime", "installationOwnerId": 1 }));
     assert!(super::runtime_widget_belongs_to_installation(
         &public_widget,
-        9,
         1
     ));
     assert!(!super::runtime_widget_belongs_to_installation(
         &public_widget,
-        9,
         9
-    ));
-
-    let legacy_private = widget(9, json!({ "source": "runtime" }));
-    assert!(super::runtime_widget_belongs_to_installation(
-        &legacy_private,
-        9,
-        9
-    ));
-    assert!(!super::runtime_widget_belongs_to_installation(
-        &legacy_private,
-        9,
-        1
     ));
 }
 
@@ -1874,6 +1862,7 @@ fn rejects_unbounded_widget_manifests() {
                 templates: None,
                 settings: Vec::new(),
                 refresh_policy: None,
+                popup: None,
             })
             .collect(),
     );
@@ -1883,7 +1872,7 @@ fn rejects_unbounded_widget_manifests() {
 
 #[test]
 fn batch_detail_mapping_applies_current_role_and_phantasi_capability_rules() {
-    let now = chrono::Utc::now().fixed_offset();
+    let now = crate::clock::now().fixed_offset();
     let tapp = tapps::Model {
         id: 1,
         tapp_id: "com.example.detail".to_string(),
@@ -1911,6 +1900,7 @@ fn batch_detail_mapping_applies_current_role_and_phantasi_capability_rules() {
         error_message: None,
         visibility: "all".to_string(),
         needs_reauthorization: false,
+        approved_remote_media: serde_json::json!([]),
     };
 
     let config = crate::config::DynamicConfig {
@@ -2120,7 +2110,7 @@ fn exports_nested_resource_paths_without_flattening() {
 
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
     let mut names = (0..archive.len())
-        .map(|index| archive.by_index(index).unwrap().name().to_string())
+        .map(|index| archive.by_index(index).unwrap().name().unwrap().to_string())
         .collect::<Vec<_>>();
     names.sort();
     assert_eq!(
@@ -2284,7 +2274,7 @@ async fn recovery_preserves_unpublished_staging_during_install_and_update() {
     let live = owner.join("com.example.app");
     let manifest =
         json!({"id": "com.example.app", "version": "1.0.0", "core": {"entry": "main.js"}});
-    let generation = chrono::Utc::now().fixed_offset();
+    let generation = crate::clock::now().fixed_offset();
     let stage = TappDirStage::create(&live).await.unwrap();
     std::fs::write(
         stage.path().join("manifest.json"),
@@ -2316,21 +2306,24 @@ async fn recovery_preserves_unpublished_staging_during_install_and_update() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// Uses an explicitly supplied disposable database, shared by two connections.
+/// In a schema of its own in the test database, shared by two connections.
 #[tokio::test]
 async fn recovery_waits_for_activation_commit_and_rereads_generation() {
     use sea_orm::{
-        ActiveModelTrait, ConnectionTrait, Database, DatabaseBackend, IntoActiveModel, Schema,
-        Statement, TransactionTrait,
+        ActiveModelTrait, ConnectionTrait, DatabaseBackend, IntoActiveModel, Statement,
+        TransactionTrait,
     };
-    let Ok(url) = std::env::var("TAPP_TEST_DATABASE_URL") else {
+    let Some(url) = crate::db::test_url(&["TAPP_TEST_DATABASE_URL"]) else {
         return;
     };
-    let db = Database::connect(url).await.unwrap();
-    let backend = DatabaseBackend::Postgres;
-    db.execute_raw(backend.build(&Schema::new(backend).create_table_from_entity(tapps::Entity)))
+    // A migrated schema of its own in the test database: nothing is
+    // written to `public` there.
+    let schema = crate::db::IsolatedSchema::migrated(&url, "tapp_recovery").await;
+    let db = schema.db.clone();
+    db.execute_unprepared("INSERT INTO users (id, username) VALUES (987654, 'race')")
         .await
         .unwrap();
+    let backend = DatabaseBackend::Postgres;
     let id = format!("com.example.race{}", uuid::Uuid::new_v4().simple());
     let live = tapp_dir_for(987654, &id).unwrap();
     // A first install can be writing staging before any row or lifecycle lock.
@@ -2338,7 +2331,7 @@ async fn recovery_waits_for_activation_commit_and_rereads_generation() {
     super::recover_tapp_filesystem_state(&db).await.unwrap();
     assert!(first_stage.path().exists());
     drop(first_stage);
-    let old = chrono::Utc::now().fixed_offset();
+    let old = crate::clock::now().fixed_offset();
     let new = old + chrono::Duration::seconds(1);
     let manifest = json!({"id": id, "version": "1.0.0", "core": {"entry": "main.js"}});
     let tapp = tapps::Model {
@@ -2355,6 +2348,7 @@ async fn recovery_waits_for_activation_commit_and_rereads_generation() {
         status: tapps::TappStatus::Installed,
         approved_permissions: json!([]),
         needs_reauthorization: false,
+        approved_remote_media: serde_json::json!([]),
         file_path: "manifest.json".into(),
         code_path: "main.js".into(),
         installed_at: old,
@@ -2419,9 +2413,6 @@ async fn recovery_waits_for_activation_commit_and_rereads_generation() {
         "new"
     );
     activated.commit().await;
-    db.execute_raw(Statement::from_string(backend, "DROP TABLE tapps"))
-        .await
-        .unwrap();
     std::fs::remove_dir_all(live).unwrap();
-    db.close().await.unwrap();
+    schema.drop().await;
 }

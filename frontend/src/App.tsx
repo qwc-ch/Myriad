@@ -1,4 +1,3 @@
-import type { ShellNamespace } from './i18n'
 import type { ModuleVisibilityKey } from './utils/moduleVisibility'
 import { useLazyMotion } from '@lib/lazyMotion'
 import React, {
@@ -28,8 +27,12 @@ import {
 import { BackgroundTappHost, RouteWarmup } from './components/ApplicationStartup'
 import CustomScrollbar from './components/CustomScrollbar'
 import { DocumentReady } from './components/DocumentReady'
+import { isEmbedPath } from './components/embed/embedRoutes'
+import { EmbedWidgetNavigation } from './components/embed/embedWidgetNavigation'
+import { NamespacedPage, SuspensePage } from './components/NamespacedPage'
 import { RenderErrorBoundary } from './components/RenderErrorBoundary'
 import RouteLoader from './components/RouteLoader'
+import { legacyStudioRedirect } from './components/studio/studioRoutes'
 import { AnimationPreferenceProvider } from './contexts/AnimationPreferenceContext'
 import { AuthProvider, useAuth } from './contexts/AuthContext'
 import { I18nNamespace, I18nProvider, useI18n } from './contexts/I18nContext'
@@ -38,8 +41,7 @@ import { LocaleAccountSync } from './contexts/LocaleAccountSync'
 import { MusicPlayerProvider } from './contexts/MusicPlayerContext'
 import { NavigationProvider } from './contexts/NavigationContext'
 import { PageContentProvider } from './contexts/PageContentContext'
-import { ReadingListProvider } from './contexts/ReadingListContext'
-import { AgentPresenceHost } from './features/merope/AgentPresenceHost'
+import { AgentPresenceHost } from './features/merope/presence/AgentPresenceHost'
 import { useRouteScheduler } from './hooks/animation/useRouteScheduler'
 import { isExlight, useAnimationLevel } from './hooks/useAnimationLevel'
 import { AppLayout } from './layouts/AppLayout'
@@ -59,6 +61,7 @@ import {
 } from './utils/moduleVisibility'
 import { isDocumentReady } from './utils/pageLoader'
 import { usePermissionConfig } from './utils/permissionConfig'
+import { safeSameOriginPath } from './utils/safeReturnPath'
 import './styles/fonts.css'
 import './styles/theme.css'
 import './styles/animations.css'
@@ -71,8 +74,10 @@ import './styles/performance.css'
 const {
   home: Home,
   library: Library,
-  phantasi: Phantasi,
-  reports: Reports,
+  embedComments: EmbedComments,
+  embedFriend: EmbedFriend,
+  embedCompanion: EmbedCompanion,
+  embedWidget: EmbedWidget,
   config: Config,
   agentSettings: AgentSettings,
   login: Login,
@@ -139,15 +144,35 @@ function RequireAuth({
   return children
 }
 
+/** 创作台在博客页的覆盖层里，旧地址整页跳过去并展开它。 */
+function LegacyStudioRedirect() {
+  const location = useLocation()
+  return <FullPageReturn to={legacyStudioRedirect(location.pathname, location.search)} />
+}
+
+/** `/blog` 不在 SPA 路由里，回跳必须整页导航。 */
+function FullPageReturn({ to }: { to: string }) {
+  useEffect(() => {
+    window.location.replace(to)
+  }, [to])
+  return null
+}
+
 /** 已登录去首页。解析中不要闪表单。OAuth 错误由 AppLayout toast，重定向不要再带 query。 */
 function GuestOnly({ children }: { children: React.ReactNode }) {
   const { isAuthenticated, hasChecked } = useAuth()
+  const location = useLocation()
 
   if (!hasChecked) {
     return null
   }
 
   if (isAuthenticated) {
+    const requested = safeSameOriginPath(
+      new URLSearchParams(location.search).get('return'),
+      window.location.origin,
+    )
+    if (requested) return <FullPageReturn to={requested} />
     return <Navigate to="/" replace />
   }
 
@@ -303,29 +328,6 @@ function AgentAccessGate({ children }: { children: React.ReactNode }) {
   )
 }
 
-/** fallback null：PageLoader 与页面数据态已覆盖等待，不要再加路由级 spinner。 */
-function SuspensePage({ children }: { children: React.ReactNode }) {
-  return (
-    <Suspense fallback={null}>
-      <DocumentReady>{children}</DocumentReady>
-    </Suspense>
-  )
-}
-
-function NamespacedPage({
-  names,
-  children,
-}: {
-  names: readonly ShellNamespace[]
-  children: React.ReactNode
-}) {
-  return (
-    <I18nNamespace names={names}>
-      <SuspensePage>{children}</SuspensePage>
-    </I18nNamespace>
-  )
-}
-
 /** 路由级兜底：页面渲染抛错时保留 AppLayout 外壳，不再整站白屏。 */
 function RouteErrorBoundary({ children }: { children: React.ReactNode }) {
   const { t } = useI18n()
@@ -370,8 +372,11 @@ function RouteErrorBoundary({ children }: { children: React.ReactNode }) {
  * 因此已提交的路由保持静态终态，下一次路由切换才接入 motion。
  */
 function useRouteMotion(animationKey: string) {
-  const { motion, AnimatePresence } = useLazyMotion(true)
-  const ready = motion && AnimatePresence ? { motion, AnimatePresence } : null
+  const { motion, AnimatePresence, PresenceContext } = useLazyMotion(true)
+  const ready =
+    motion && AnimatePresence
+      ? { motion, AnimatePresence, PresenceContext }
+      : null
   const pin = useRef<{ key: string, isStatic: boolean } | null>(null)
   const firstKey = useRef(animationKey)
   if (pin.current?.key !== animationKey) {
@@ -438,7 +443,7 @@ function AnimatedPage({
     )
   }
 
-  const { AnimatePresence, motion } = fm
+  const { AnimatePresence, motion, PresenceContext } = fm
   return (
     <AnimatePresence mode={presenceMode} initial={presenceInitial}>
       <motion.div
@@ -452,7 +457,10 @@ function AnimatedPage({
         exit={animationsEnabled ? 'exit' : undefined}
         style={wrapperStyle}
       >
-        {children}
+        {/* 退场只等这一层。懒页面可能在退场开始后才挂上，页内 motion 此时登记的退场永远不会完成，mode="wait" 会卡在旧页（#599）。 */}
+        <PresenceContext.Provider value={null}>
+          {children}
+        </PresenceContext.Provider>
       </motion.div>
     </AnimatePresence>
   )
@@ -565,40 +573,7 @@ function AppRoutes() {
             </ModuleVisibilityGuard>
           }
         />
-        {/* /journal/* 单路由，避免列表 ↔ 文章 remount 丢阅读器状态。 */}
-        <Route
-          path="/journal/*"
-          element={
-            <ModuleVisibilityGuard moduleKey="phantasi">
-              <NamespacedPage names={['phantasi']}>
-                <Phantasi />
-              </NamespacedPage>
-            </ModuleVisibilityGuard>
-          }
-        />
-        {/* DEV 专用磁贴预览。lazy() 必须写在 DEV 分支里面，否则动态 import 仍会打进生产 chunk。 */}
-        {import.meta.env.DEV && (
-          <Route
-            path="/dev/phantasi-tiles"
-            element={
-              <NamespacedPage names={['phantasi']}>
-                {React.createElement(
-                  lazy(() => import('./views/PhantasiTilePreview.tsx')),
-                )}
-              </NamespacedPage>
-            }
-          />
-        )}
-        <Route
-          path="/reports"
-          element={
-            <ModuleVisibilityGuard moduleKey="reports">
-              <SuspensePage>
-                <Reports />
-              </SuspensePage>
-            </ModuleVisibilityGuard>
-          }
-        />
+        <Route path="/studio/*" element={<LegacyStudioRedirect />} />
         <Route
           path="/config"
           element={
@@ -715,6 +690,98 @@ function AppRoutes() {
   )
 }
 
+/** 嵌入页本来由 embed.html 接手；构建里没有它时落到这里兜底。 */
+function EmbedRoutes() {
+  return (
+    <Routes>
+      <Route
+        path="/embed/comments/:itemId"
+        element={
+          <NamespacedPage names={['embed']}>
+            <EmbedComments />
+          </NamespacedPage>
+        }
+      />
+      <Route
+        path="/embed/friend-apply"
+        element={
+          <NamespacedPage names={['embed']}>
+            <EmbedFriend />
+          </NamespacedPage>
+        }
+      />
+      <Route
+        path="/embed/companion/:itemId"
+        element={
+          <NamespacedPage names={['embed']}>
+            <EmbedCompanion />
+          </NamespacedPage>
+        }
+      />
+      <Route
+        path="/embed/widget/:type"
+        element={
+          <NamespacedPage names={['embed']}>
+            <EmbedWidget />
+          </NamespacedPage>
+        }
+      />
+      <Route path="*" element={<DocumentReady>{null}</DocumentReady>} />
+    </Routes>
+  )
+}
+
+function AppOrEmbed() {
+  const { pathname } = useLocation()
+  if (isEmbedPath(pathname)) {
+    return (
+      <>
+        <EmbedWidgetNavigation />
+        <EmbedRoutes />
+      </>
+    )
+  }
+  return (
+    <MusicPlayerProvider>
+      <NavigationProvider>
+        <PageContentProvider>
+            <Suspense fallback={null}>
+              <AgentGlobalActions />
+            </Suspense>
+            {/* open_window 全局回退；多窗挂载时 typed handler 覆盖 */}
+            <GlobalAgentWindowHandler />
+            <AgentAccessGate>
+              <AgentPresenceHost />
+              <I18nNamespace names={['merope', 'agentCaps']}>
+                <AgentSessionHost>
+                  <Suspense fallback={null}>
+                    <AgentEngine />
+                    <AgentPanel />
+                  </Suspense>
+                </AgentSessionHost>
+              </I18nNamespace>
+            </AgentAccessGate>
+            <RouteLoader />
+            <CustomScrollbar />
+            <BackgroundTappHost />
+            <RouteWarmup />
+            <TappDataExchangeConsentGate />
+            <AppLayout>
+              <RouteErrorBoundary>
+                <AppRoutes />
+              </RouteErrorBoundary>
+            </AppLayout>
+            {import.meta.env.DEV && (
+              <Suspense fallback={null}>
+                <PerformanceMonitor />
+              </Suspense>
+            )}
+        </PageContentProvider>
+      </NavigationProvider>
+    </MusicPlayerProvider>
+  )
+}
+
 export function App() {
   return (
     <BrowserRouter>
@@ -722,45 +789,7 @@ export function App() {
         <AnimationPreferenceProvider>
           <AuthProvider>
             <LocaleAccountSync />
-            <MusicPlayerProvider>
-              <NavigationProvider>
-                <PageContentProvider>
-                  <ReadingListProvider>
-                    <Suspense fallback={null}>
-                      <AgentGlobalActions />
-                    </Suspense>
-                    {/* open_window 全局回退；多窗挂载时 typed handler 覆盖 */}
-                    <GlobalAgentWindowHandler />
-                    <AgentAccessGate>
-                      <AgentPresenceHost />
-                      <I18nNamespace names={['merope', 'agentCaps']}>
-                        <AgentSessionHost>
-                          <Suspense fallback={null}>
-                            <AgentEngine />
-                            <AgentPanel />
-                          </Suspense>
-                        </AgentSessionHost>
-                      </I18nNamespace>
-                    </AgentAccessGate>
-                    <RouteLoader />
-                    <CustomScrollbar />
-                    <BackgroundTappHost />
-                    <RouteWarmup />
-                    <TappDataExchangeConsentGate />
-                    <AppLayout>
-                      <RouteErrorBoundary>
-                        <AppRoutes />
-                      </RouteErrorBoundary>
-                    </AppLayout>
-                    {import.meta.env.DEV && (
-                      <Suspense fallback={null}>
-                        <PerformanceMonitor />
-                      </Suspense>
-                    )}
-                  </ReadingListProvider>
-                </PageContentProvider>
-              </NavigationProvider>
-            </MusicPlayerProvider>
+            <AppOrEmbed />
           </AuthProvider>
         </AnimationPreferenceProvider>
       </I18nProvider>

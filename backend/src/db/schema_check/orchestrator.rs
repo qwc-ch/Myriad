@@ -8,7 +8,6 @@ use super::ensure_heals::*;
 use super::expected_indexes::get_expected_indexes;
 use super::expected_schema::get_expected_schema;
 use super::introspect::*;
-use super::phantasi_source_dedupe::ensure_phantasi_source_url_key_unique;
 use super::seeds::{ensure_default_config, ensure_default_platforms};
 
 /// Schema 版本号
@@ -20,14 +19,127 @@ use super::seeds::{ensure_default_config, ensure_default_platforms};
 ///
 /// 数字系列 `migrations/001`–`006` 是新库权威建表。没有文件的
 /// `seaql_migrations` 行在 `Migrator::up` 之前删掉。普通缺列走
-/// `get_expected_schema` 通用 ADD。Support floor: product ≥ 0.3.10。
-/// Current: drop July CREATE heals; 003 source applications; 006 identities in TableDef;
-/// 时间线只放帖子（`ensure_timeline_posts_only`）；半撤回转发收尾
-/// （`ensure_repost_state_consistent`）；已发布行的发布幂等键；旧自治授权收窄
-/// （`narrow_legacy_autonomy_grants`）；统一记忆表
-/// （`ensure_agent_memories_table`）；记忆的概念与别名列（`agent_memories.concepts`）；
-/// 记忆的场合放宽到能放下群的标识（`agent_memories.venue` VARCHAR(96)）。
-pub const SCHEMA_VERSION: &str = "2026.09.25.3";
+/// `get_expected_schema` 通用 ADD。Support floor: product ≥ 0.6.1（更老的实例
+/// 先升到 0.6.1）：之前版本的建表、去重、数据修正 heal 都已删掉。
+/// Current (0.6.2): AI 旧设置迁到「源 + 模型」：文本三档、图片、语音
+/// （`upgrade_legacy_ai_settings`）；退役的配置行删掉（`drop_retired_rows`）；从没存过
+/// 的设置从环境变量取一次初值（`seed_from_env`）；旧形状的行改写（`old_rows`）；旧媒体
+/// 地址退场（`retire_legacy_media`）。最低支持版本提到 0.6.2 时，`2026.10.03.1` 就是新的
+/// `SUPPORT_FLOOR_SCHEMA_MARK`。
+/// 2026.10.09.1：同步她的设备表（`agent_sync_devices`，随 004 与
+/// `ensure_persona_sync_tables` 一起建）。
+/// 2026.10.10.1：她的时区 `agent_persona.zone`（空是站点自己的时区），旧库走通用 ADD。
+/// 2026.10.10.2：记忆的取代边 `agent_memories.superseded_by`（写在旧行上）与来源端
+/// `origin`（默认 `site`），旧库走通用 ADD。
+/// 2026.10.10.3：她的心情变化记录 `agent_affect_events` 与锚点 `agent_affect_anchor`（随
+/// 004 与 `ensure_persona_sync_tables` 一起建）。
+/// 2026.10.10.4：人设逐字段的修订 `agent_persona.field_revs`（旧库走通用 ADD）与字段历史
+/// `agent_persona_field_history`（随 004 与 `ensure_persona_sync_tables` 一起建）。
+/// 2026.10.12.1：她主动说的话记下在子机上的 `say` 和「没说完」：
+/// `agent_proactive_messages.say_id`、`metadata`（旧库走通用 ADD）。
+/// 2026.10.12.2：记忆的「会用到的场合」`agent_memory_cues`（随 004 与
+/// `ensure_memory_cues_table` 一起建）。
+/// 2026.10.13.1：她的私聊变了由数据库在 `myriad_conversations` 上报（三张表上的触发器，
+/// 随 004 与 `ensure_conversation_changes` 一起建）。
+/// 2026.10.13.2：她从群里收来的表情包记着收自哪个群 `merope_stickers.kept_from`
+/// （旧库走通用 ADD）。
+/// 2026.10.13.3：她的主机租约 `agent_host_lease`（随 004 与 `ensure_persona_sync_tables`
+/// 一起建，带只增的 epoch 与变化通知）；设备的旧母端标记 `agent_sync_devices.role` 和
+/// 「最多一个母端」索引退场（同一份文件删掉）。
+/// 2026.10.13.4：她不在站点时聊天应用的来信存进 `agent_channel_held`（D3，随 004 与
+/// `ensure_persona_sync_tables` 一起建），回来后按到达顺序读。
+/// 2026.10.13.5：把她搬进空站点的导入会话 `agent_host_import` 和它收到的内容
+/// `agent_host_import_staging`（H3c，随 004 与 `ensure_persona_sync_tables` 一起建）。
+/// 2026.10.13.6：第一次见面时把设备上的她合并进站点的她（H3d）：`agent_host_import`
+/// 加 `kind`、`subject`、`preview`、`retired`（同一份文件里的 ADD COLUMN IF NOT EXISTS）。
+/// 2026.10.14.1：她能住在设备上、搬回站点、用每日备份收回（H3e）：`agent_host_lease`
+/// 的 `state` 加 `moved_out`（列放宽到 12）和上一次搬家 `done`，每日备份的记录
+/// `agent_host_backups`，她住在别处时站点上办事的结果 `agent_kept_for_her`（都在同一份
+/// `persona_sync.sql` 里，随 004 与 `ensure_persona_sync_tables` 一起建）。
+/// 2026.10.15.1：笔记公开 slug `phantasi_items.slug`（旧库走通用 ADD）。
+/// 同一笔记源内的部分唯一索引和已发布笔记的地址改写在 `ensure_note_slugs`
+/// （索引带 WHERE，不进 `get_expected_indexes`，只读漂移检查看不见它）。
+/// 2026.10.15.2：阅读进度 `phantasi_user_states.read_progress` 退场（003 不再建，旧库由
+/// `drop_retired_columns` 删掉）。
+/// 2026.10.18.1：媒体来源加 `kept`（Agent 从群里收下的表情包，原来记成 `channel`）。
+/// 003 的 CHECK 直接带上；旧库由 `ensure_media_sources` 重建 CHECK 并回填存量。
+/// 2026.10.23.1：服务端上她的日志（多端同步 S6）：`agent_log_*` 与执笔权的签发历史
+/// `agent_lease_grants`、各端的位置 `agent_lease_ends`（`persona_log.sql`，随 004 与
+/// `ensure_persona_log_tables` 一起建）。默认不用。
+/// 2026.10.26.1：她在主机上的节点 `agent_nodes` 与节点日志 `agent_node_events`
+/// （`agent_nodes.sql`，随 004 与 `ensure_agent_nodes_tables` 一起建）。
+/// 2026.10.30.1：搬家来的笔记的旧地址 `phantasi_items.old_paths`（旧库走通用 ADD）。
+/// 2026.11.01.1：她的日志按账号分开（`agent_log_*` 的键带 `user_id`），账改成每个受众一份
+/// `agent_log_ledgers`，加伙伴 id `agent_log_partners`、别人的节点 `agent_log_elsewhere`、
+/// 整份下载的 `peer_abi`。旧形状的日志从没开过，`persona_log.sql` 只在表空时重建；
+/// 有行的旧表原样留着，她的日志拒绝打开（`her_log::admit`）。
+/// 2026.11.03.1：她说过的话 `agent_speech_said`（「说过的话」账，她的日志没开时记在站点上；
+/// `speech_said.sql`，随 004 与 `ensure_speech_said_table` 一起建）。
+/// 2026.11.04.1：她把记下的事挂在哪个话题下：话题节点 `agent_topic_nodes` 与记忆的指向
+/// `agent_memory_topics`（`topic_nodes.sql`，随 004 与 `ensure_topic_nodes_tables` 一起建）。
+/// 2026.11.04.2：`agent_memory_topics.topic_id` 可以为空，表示她看过、没挂在任何话题下
+/// （同一份 `topic_nodes.sql` 里补的 `ALTER`）。
+/// 2026.11.04.3：话题上次整理的时间 `agent_topic_nodes.tidied_at`、记忆挂上去的时间
+/// `agent_memory_topics.linked_at`（只有整理之后变过的话题才再看一遍；同一份 `topic_nodes.sql`）。
+/// 2026.11.05.1：执笔权的新一份签出时在 `myriad_her_host` 上通知
+/// （`agent_lease_grants_issued` 触发器，`persona_log.sql`），各进程据此重读她的心智在哪。
+/// 2026.11.05.2：她的节点照共享核心存（站点记忆改用节点 S1）：只追加的节点行
+/// `agent_node_rows`、折叠出的头 `agent_node_heads`、记忆放在哪 `agent_node_placements`、
+/// 拿不准放哪的收件箱 `agent_node_inbox`（`memory_nodes.sql`，随 004 与
+/// `ensure_memory_nodes_tables` 一起建）。开关 `merope_memory_nodes` 默认关，关着时不读不写。
+/// 2026.11.05.3：「她住在哪」只看执笔权（D2）：执笔权可以冻住（`agent_lease_grants` 的
+/// `holder` 可以为空、加 `move_id`、`how` 加 freeze/thaw）；旧的主机租约 `agent_host_lease`
+/// 拆成站点那一份 `agent_her_copy` 和搬家 `agent_her_moves`（`persona_sync.sql`），旧行在
+/// `ensure_persona_log_tables` 里拆进三张表后删表（`lease::take_old_lease`）。
+/// 2026.11.05.4：她的意图（站点记忆改用节点 S2b）：伙伴交代的本机细节
+/// `agent_node_instructions`（交代的那句话、她当下回的一句、交代时的身份与有效授予、
+/// 后来怎样了：做了、改成提起、取消），挂在 `node.intent` 行旁边；那句话被忘掉时一起删
+/// （`memory_nodes.sql`，随 004 与 `ensure_memory_nodes_tables` 一起建）。开关
+/// `merope_memory_nodes` 关着时不判断、不写；只有 `on` 时到点才提起或去做。
+/// 2026.11.06.1：别的端上说的私聊话在站点会话里的副本（D6-e）：`agent_messages` 加
+/// `origin`（说这句的端）、`log_row`（它是她日志里的哪一行），`log_row` 上的
+/// 部分唯一索引（一行只复制一次）；一段别端的话归进站点哪一场会话 `agent_her_segments`（`persona_log.sql`，
+/// 随 004 与 `ensure_persona_log_tables` 一起建；两列旧库走通用 ADD）。
+/// 2026.11.06.2：她的记录进日志（协议 2 b1）：`agent_her_state_rows` 记每个对象在她日志里
+/// 最后一行的摘要，比对时不同就再写一行，站点上没了就写成没了（`persona_log.sql`，随 004 与
+/// `ensure_persona_log_tables` 一起建）。
+/// 2026.11.06.3：把节点之前记下的搬上节点（站点记忆改用节点 S4）：每跑一次记一行
+/// `agent_node_migrations`（只数不写还是真搬、怎么结束的、数了多少写了多少、要问模型那部分
+/// 开跑前估了多少花了多少、停下的原因），下次接着跑时只写还没有的；旧表一行不改
+/// （`memory_nodes.sql`，随 004 与 `ensure_memory_nodes_tables` 一起建）。
+/// 2026.11.06.4：`agent_her_state_rows` 加 `took`（别的端写来、站点已经收进表里的那一行），
+/// 同一行只收一次（`persona_log.sql`，旧库走通用 ADD）。
+/// 2026.11.06.5：`agent_sync_devices` 加 `app_outdated_at`（她的链接因为它说别的协议把它关掉的时候，
+/// 设备页据此说那台设备上的 App 要更新；它下次 hello 被收下就清掉）（`persona_sync.sql`，旧库走通用 ADD）。
+/// 2026.11.07.1：同实例私信每人一行：`federation_channels` 的唯一键改成
+/// `(channel_id, user_id)`，消息外键换成最后一行频道删除时的触发器
+/// （`channel_rows.sql`，随 005 与 `ensure_channel_rows` 一起建）。
+/// 2026.11.16.1：私聊每句话的向量 `agent_message_embeddings`，跟着那句话级联删除（随 004 与
+/// `ensure_message_embeddings_table` 一起建）。
+/// 2026.11.16.2：她被要求忘掉的东西的记号 `agent_forgotten`（记忆记 id、原话记摘要，不存原话），
+/// 设备合并时不让它们回来（随 004 与 `ensure_forgotten_table` 一起建）。
+/// 2026.11.17.1：她调设备（统一调用）：站长按「设备 × 能力组」的批准 `agent_device_call_groups`
+/// （没落过的组按 `calls.defaultApproved`），和每次调用一行的记录 `agent_device_calls`（不存参数、
+/// 结果和设备原文，留 30 天）；两张都随设备行级联删除（`persona_sync.sql`，随 004 与
+/// `ensure_persona_sync_tables` 一起建）。旧二进制不认识它们也照常启动：比对只查缺的，不查多的。
+/// 2026.11.18.1：「现在」的项看过仍成立的记号 `agent_node_kept`（哪条记忆、什么时候听说的；每项留最近
+/// 3 条，项被改或结束、记忆被忘或收回、节点被忘时删；不进她的日志），随 004 与
+/// `ensure_memory_nodes_tables` 一起建（`memory_nodes.sql`）。旧二进制不认识它也照常启动。
+/// 2026.11.18.2：收回的第二次判断 `agent_takeback_check`（哪条记忆、那句话的消息 id、判断到哪一步；不存
+/// 原话；只有确认过的收回才在节点上忘掉），随 004 与 `ensure_memory_nodes_tables` 一起建
+/// （`memory_nodes.sql`）。旧二进制不认识它也照常启动。
+/// 2026.11.19.1：临时主机的代理凭证 `agent_lease_deputies`（发给哪一端、发证时站着的那一任、
+/// 服务端发证时钟、到期（微秒）、次序、发证墙钟、设备回执时间），归类她的行时只认这里的记录；
+/// 随设备移除和她的租约（同步关闭）一起删，随 004 与 `ensure_persona_log_tables` 一起建
+/// （`persona_log.sql`）。旧二进制不认识它也照常启动。
+/// 2026.11.20.1：`agent_sync_devices` 加 `link_versions`（它的链接上次说的版本：hello 里的 App，
+/// 说过 `link.versions` 之后加上核心、契约和站点的判断；只有名字和数字），设备页据此显示落后、
+/// 比站点新、各端不齐（`persona_sync.sql`，旧库走通用 ADD）。旧二进制不认识它也照常启动。
+/// 2026.11.26.1：形象的生成任务 `rig_jobs`、它跑过的每一步 `rig_job_steps`、调用方的
+/// `Idempotency-Key` `rig_job_keys`（进度、租约、取消、出错、结果放在哪、花费记在账上的哪个 id、
+/// 每一步的耗时与算力；`rig_jobs.sql`，随 004 与 `ensure_rig_jobs_tables` 一起建；占位任务的部分
+/// 索引带 WHERE，不进 `get_expected_indexes`）。旧二进制不认识它们也照常启动。
+pub const SCHEMA_VERSION: &str = "2026.11.26.1";
 
 const SCHEMA_LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
 const SCHEMA_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(250);
@@ -221,6 +333,22 @@ async fn do_schema_check(db: &DatabaseConnection) -> Result<(), DbErr> {
         changes_made += seeded_platforms;
     }
 
+    // Old AI settings move to their new keys before seeding: a
+    // seeded default of a new key would read as already chosen.
+    let upgraded = crate::services::config_service::ConfigService::upgrade_legacy_ai_settings(db)
+        .await
+        .map_err(|error| DbErr::Custom(format!("upgrade AI settings: {error:#}")))?;
+    changes_made += upgraded;
+    let dropped = crate::services::retired_configuration::drop_retired_rows(db).await?;
+    if dropped > 0 {
+        tracing::info!(dropped, "Dropped retired configuration rows");
+    }
+    // Environment variables are first values only; from here on the
+    // database is where settings are read.
+    changes_made += crate::services::config_service::ConfigService::seed_from_env(db)
+        .await
+        .map_err(|error| DbErr::Custom(format!("seed settings from env: {error:#}")))?;
+
     // Seed all runtime configuration keys after the explicit default-open
     // entries have had first refusal, preserving any existing administrator
     // choice via ON CONFLICT DO NOTHING.
@@ -228,12 +356,6 @@ async fn do_schema_check(db: &DatabaseConnection) -> Result<(), DbErr> {
     if seeded_config > 0 {
         changes_made += seeded_config;
     }
-
-    // Rebuild `federation_inbox_receipts` before generic ADD COLUMN:
-    // `inbox_scope` is NOT NULL without a default and belongs in the PK.
-    ensure_federation_inbox_receipts_table(db).await?;
-    ensure_read_projection_schema(db).await?;
-    ensure_phantasi_source_url_keys(db).await?;
 
     // 2/3. 比对期望列与索引（整表创建已不再由 schema_check 兜底）
     let drift = report_schema_drift(db).await?;
@@ -257,18 +379,9 @@ async fn do_schema_check(db: &DatabaseConnection) -> Result<(), DbErr> {
         for item in drift.missing_columns.iter().chain(&drift.missing_indexes) {
             let ddl = &item.ddl;
             tracing::debug!("Executing: {}", ddl);
-            // These unique indexes must clean historical duplicates before creation.
-            let result = match item.label.as_str() {
-                "idx_timeline_user_activity" => ensure_timeline_unique(db).await,
-                "idx_delivery_queue_activity_target" => ensure_delivery_queue_unique(db).await,
-                "idx_channels_active_relationship" => {
-                    ensure_channels_active_relationship_unique(db).await
-                }
-                "idx_platform_metadata_user_platform" => ensure_platform_metadata_unique(db).await,
-                "idx_phantasi_sources_url_key" => ensure_phantasi_source_url_key_unique(db).await,
-                _ => db.execute_unprepared(ddl).await.map(|_| ()),
-            };
-            result.map_err(|e| DbErr::Custom(format!("schema repair DDL failed: {ddl}: {e}")))?;
+            db.execute_unprepared(ddl)
+                .await
+                .map_err(|e| DbErr::Custom(format!("schema repair DDL failed: {ddl}: {e}")))?;
         }
 
         tracing::info!("✅ Applied {} schema changes", changes_made);
@@ -276,40 +389,36 @@ async fn do_schema_check(db: &DatabaseConnection) -> Result<(), DbErr> {
         tracing::info!("✅ Database schema is up to date (no changes needed)");
     }
 
-    // Ongoing object/data heals, plus recent (~1 month) CREATE IF NOT EXISTS.
-    ensure_tapp_storage_credential_constraint(db).await?;
+    // Ongoing heals. Structure older than the support floor came with 0.6.1.
+    super::old_rows::rewrite_old_rows(db).await?;
+    super::note_slugs::ensure_note_slugs(db).await?;
+    crate::services::media::retire_legacy_media(db).await?;
     ensure_agent_tasks_status_check(db).await?;
-    ensure_agent_task_engine(db).await?;
-    ensure_room_membership_notify(db).await?;
-    ensure_tapp_storage_quota(db).await?;
-    ensure_timeline_unique(db).await?;
-    ensure_timeline_posts_only(db).await?;
-    ensure_repost_state_consistent(db).await?;
-    ensure_delivery_queue_unique(db).await?;
-    ensure_channels_active_relationship_unique(db).await?;
-    ensure_platform_metadata_unique(db).await?;
-    ensure_agent_intentions_table(db).await?;
-    ensure_agent_autonomy_grants_table(db).await?;
-    narrow_legacy_autonomy_grants(db).await?;
-    ensure_agent_memories_table(db).await?;
-    ensure_agent_merope_tables(db).await?;
-    migrate_diary_facts_to_memories(db).await?;
-    ensure_phantasi_item_topic_index(db).await?;
-    ensure_phantasi_state_revision(db).await?;
-    ensure_phantasi_content_revision(db).await?;
-    ensure_phantasi_note_docs_table(db).await?;
-    ensure_note_editor_history(db).await?;
-    ensure_phantasi_note_authors_table(db).await?;
-    ensure_phantasi_source_applications_table(db).await?;
-    ensure_media_assets_table(db).await?;
-    ensure_phantasi_note_source_unique(db).await?;
-    ensure_phantasi_source_url_key_unique(db).await?;
-    ensure_rsshub_global_url_unique(db).await?;
-    ensure_phantasi_application_pending_unique(db).await?;
-    ensure_tapp_shortcut_chord_unique(db).await?;
-    // last_read_at / rate_* / engagement 等字段：TableDef + 通用 drift ADD（无专用 heal）
+    ensure_media_sources(db).await?;
+    ensure_persona_sync_tables(db).await?;
+    ensure_persona_log_tables(db).await?;
+    ensure_memory_cues_table(db).await?;
+    ensure_message_embeddings_table(db).await?;
+    ensure_forgotten_table(db).await?;
+    ensure_agent_nodes_tables(db).await?;
+    ensure_speech_said_table(db).await?;
+    ensure_topic_nodes_tables(db).await?;
+    ensure_memory_nodes_tables(db).await?;
+    ensure_rig_jobs_tables(db).await?;
+    // Once: what she said of herself, kept as hers before it was kept by
+    // where she said it, goes where she said it. Not worth keeping the site
+    // down for: a failure is logged and tried again at the next start.
+    if let Err(error) =
+        crate::services::agent::memory::unified::sort_out_old_said_of_herself(db).await
+    {
+        tracing::warn!(%error, "Memory: old rows of what she said of herself not sorted");
+    }
+    unlink_note_docs_without_article(db).await?;
+    drop_retired_columns(db).await?;
     ensure_user_lifecycle(db).await?;
+    ensure_conversation_changes(db).await?;
     ensure_federation_foreign_keys(db).await?;
+    ensure_channel_rows(db).await?;
     ensure_single_owner(db).await?;
 
     // 只有所有 repair 都成功且最终只读复核无漂移，才能记录版本并开放服务。

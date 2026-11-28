@@ -13,7 +13,7 @@
   },
   "platform:write": {
     "what": "Allows writing or updating platform data entries.",
-    "chain": "1) App calls write APIs.\n2) Data is stored in site platform storage.\n3) Reports / library views that depend on it may change.",
+    "chain": "1) App calls write APIs.\n2) Data is stored in site platform storage.\n3) Report cards, the report stage, and library views that depend on it may change.",
     "frontend": "In-app import/sync; later site displays.",
     "notes": "High impact — bad writes can pollute stats."
   },
@@ -63,18 +63,18 @@
     "what": "Allows Tripo to generate, rig, or retarget 3D models (image/multiview → GLB).",
     "chain": "1) App uploads a reference image or model.\n2) Host calls Tripo; the API key never enters the sandbox.\n3) Persisted GLB returns an asset_id; Tapp.model3d.getUrl loads it in-sandbox.",
     "frontend": "In-app 3D generation/preview; site “Laboratory” settings.",
-    "notes": "Spends site Tripo credits; not delegated by default. Reading existing GLBs does not need this permission."
+    "notes": "Spends site Tripo credits; not delegated by default, and never delegated to guests. Reading existing GLBs does not need this permission."
   },
   "report:read": {
     "what": "Allows reading existing generated reports.",
     "chain": "1) App requests report content.\n2) Reads from report storage.\n3) Renders inside the app.",
-    "frontend": "Reports module; in-app report views.",
+    "frontend": "Report cards on the home page and the report stage; in-app report views.",
     "notes": "Does not create reports by itself."
   },
   "report:write": {
     "what": "Allows creating, updating, or deleting reports.",
-    "chain": "1) App writes via report APIs.\n2) Report list/content changes.\n3) Reports page updates.",
-    "frontend": "Reports list and detail.",
+    "chain": "1) App writes via report APIs.\n2) Report list/content changes.\n3) Report cards on the home page and the stage update.",
+    "frontend": "Report cards on the home page and the report stage.",
     "notes": "Can delete user-visible reports — sensitive."
   },
   "storage:read": {
@@ -120,10 +120,10 @@
     "notes": "Only declared links work; sandbox window.open stays disabled. Review declared hosts at install time."
   },
   "network:fetch": {
-    "what": "Allows declarative HTTP and loading remote media/images.",
-    "chain": "1) App declares endpoints or remote assets.\n2) Host proxies/validates network access.\n3) Response returns to the sandbox.",
-    "frontend": "External data, covers, media in the app.",
-    "notes": "Subject to proxy/CORS/security policy; outbound risk."
+    "what": "Allows declared server-side HTTP APIs. Remote images and media need media:remote instead.",
+    "chain": "1) App declares HTTP APIs in the manifest.\n2) The server validates and sends the request.\n3) Response returns to the sandbox.",
+    "frontend": "External data the app fetches through the host.",
+    "notes": "Server-side egress on behalf of the viewer; does not open the sandbox CSP for images."
   },
   "media:control": {
     "what": "Allows controlling playback (play, pause, skip, etc.).",
@@ -142,6 +142,12 @@
     "chain": "1) App starts audio.\n2) Only allowed sources play.\n3) Not full arbitrary remote control.",
     "frontend": "In-app SFX / audio clips.",
     "notes": "Different from media:control — focuses on sandboxed sources."
+  },
+  "media:remote": {
+    "what": "Lets the sandbox load remote images, audio and video, but only from the hosts listed in the manifest's remoteMedia and approved at install.",
+    "chain": "1) The Tapp declares hosts in remoteMedia.\n2) The installer approves each host.\n3) The sandbox CSP allows only those hosts; everything else stays blocked.",
+    "frontend": "Game avatars, cover art and other CDN images inside the Tapp, visible to guests and members too.",
+    "notes": "A Tapp can send what it reads about the viewer to these hosts inside image URLs. Only approve CDNs you trust, never the author's own server. Basic level, so every role gets it; network:fetch no longer allows remote images."
   },
   "component:theme": {
     "what": "Allows registering custom theme styles for the site.",

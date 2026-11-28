@@ -46,6 +46,7 @@ import {
   format,
   formatBytes,
   infraCompatibility,
+  isComposeOverrideFailure,
   isDismissedLastFailed,
   isFreshInfraOutcome,
   isTransientUpdaterError,
@@ -429,17 +430,17 @@ export const UpdaterInlinePanel: React.FC<UpdaterInlinePanelProps> = ({
       }
       const current = status?.current_version ?? '—'
       if (opts.composeOverride) {
-        if (!confirm(u.updaterConfirmComposeOverride)) return
+        if (!confirm(`${u.updaterConfirmComposeOverride}\n\n${u.updaterComposeOverwriteWarning}`)) return
       } else if (opts.isDowngrade) {
         if (
           !confirm(
-            format(u.updaterConfirmDowngrade, { version: target, current }),
+            `${format(u.updaterConfirmDowngrade, { version: target, current })}\n\n${u.updaterComposeOverwriteWarning}`,
           )
         ) {
           return
         }
       } else if (opts.needsRisk) {
-        if (!confirm(u.updaterConfirmRisk)) return
+        if (!confirm(`${u.updaterConfirmRisk}\n\n${u.updaterComposeOverwriteWarning}`)) return
       } else if (
         !confirm(format(u.updaterConfirmUpgrade, { version: target }))
       ) {
@@ -482,8 +483,8 @@ export const UpdaterInlinePanel: React.FC<UpdaterInlinePanelProps> = ({
 
     setBusy('check')
     emitUpdaterToast(null)
-    let manifest: ReleaseManifest | null = null
-    let freshStatus: UpdaterStatus | null = null
+    let manifest: ReleaseManifest | null
+    let freshStatus: UpdaterStatus | null
     try {
       manifest = await api.available()
       setAvailable(manifest)
@@ -856,12 +857,12 @@ export const UpdaterInlinePanel: React.FC<UpdaterInlinePanelProps> = ({
                 from: status.last_failed_update.from_version ?? '—',
                 to: status.last_failed_update.to_version ?? '—',
                 reason:
-                  status.last_failed_update.code === 'compose_override_required'
-                    ? u.updaterLastFailedComposeReason
+                  isComposeOverrideFailure(status.last_failed_update)
+                    ? `${u.updaterLastFailedComposeReason} ${u.updaterComposeOverwriteWarning}`
                     : status.last_failed_update.reason,
               })}
             </span>
-            {status.last_failed_update.code === 'compose_override_required' &&
+            {isComposeOverrideFailure(status.last_failed_update) &&
               status.last_failed_update.to_version && (
                 <button
                   type="button"

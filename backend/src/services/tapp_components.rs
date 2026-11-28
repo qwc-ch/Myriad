@@ -203,7 +203,7 @@ pub async fn register_component(
 ) -> Result<RegisteredComponent, ComponentRegistryError> {
     let type_str = component_type.as_str();
     let component_id = validate_component_config(component_type, &config)?.to_string();
-    let now = chrono::Utc::now().fixed_offset();
+    let now = crate::clock::now().fixed_offset();
     let storage_key = component_storage_key(type_str, &component_id);
     let registered_at = now.to_rfc3339();
 
@@ -224,14 +224,14 @@ pub async fn register_component(
         .await
         .map_err(|_| ComponentRegistryError::Database)?;
 
-    if let Some(existing) = existing {
+    let stored = if let Some(existing) = existing {
         let mut active: tapp_storage::ActiveModel = existing.into();
         active.value = Set(component_data);
         active.updated_at = Set(now);
         active
             .update(db)
             .await
-            .map_err(|_| ComponentRegistryError::UpdateFailed)?;
+            .map_err(|_| ComponentRegistryError::UpdateFailed)?
     } else {
         let storage = tapp_storage::ActiveModel {
             id: NotSet,
@@ -247,8 +247,9 @@ pub async fn register_component(
         storage
             .insert(db)
             .await
-            .map_err(|_| ComponentRegistryError::RegisterFailed)?;
-    }
+            .map_err(|_| ComponentRegistryError::RegisterFailed)?
+    };
+    crate::services::tapp_storage::record_storage_media(db, stored.id, Some(owner_id)).await;
 
     Ok(RegisteredComponent {
         id: component_id,

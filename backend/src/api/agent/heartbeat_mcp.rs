@@ -414,81 +414,193 @@ pub(crate) async fn list_skills() -> Result<Json<Value>, HttpError> {
     Ok(Json(json!({ "skills": skills_json })))
 }
 
-/// 获取记忆条目（当前用户）
-pub(crate) async fn list_memories(
+/// Looking into her, for the site admin: who she is lately, what she wants
+/// and thinks, and what she holds about each person and group, with how
+/// each changed (see `merope::observe`). Read only.
+/// GET /api/agent/mind
+pub(crate) async fn get_mind(
     State(db): State<DatabaseConnection>,
     Extension(claims): Extension<Claims>,
 ) -> Result<Json<Value>, HttpError> {
-    let user_id = parse_user_id(&claims)?;
-    let entries = crate::services::agent::memory::unified::list(&db, user_id, 50)
+    require_current_admin(&claims, &db).await?;
+    Ok(Json(
+        crate::services::agent::merope::api::observe::snapshot(&db).await,
+    ))
+}
+
+/// All of her memory, for the site admin: each row with whose it is (hers,
+/// a person's, a group's), where it came from, and who or which group.
+/// GET /api/agent/memory/all
+pub(crate) async fn list_all_memories(
+    State(db): State<DatabaseConnection>,
+    Extension(claims): Extension<Claims>,
+) -> Result<Json<Value>, HttpError> {
+    require_current_admin(&claims, &db).await?;
+    use crate::services::agent::memory::manage::{self, Whose};
+    let rows = manage::list_all(&db, 2000)
         .await
         .map_err(memory_store_http)?;
-    let memories_json: Vec<Value> = entries
+    let people: Vec<i32> = rows
         .iter()
-        .map(|e| {
+        .filter_map(|row| match manage::whose(row) {
+            Whose::Person(user_id) => Some(user_id),
+            _ => None,
+        })
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let names = person_names(&db, &people).await;
+    let memories: Vec<Value> = rows
+        .iter()
+        .map(|row| {
+            let (scope, person, group) = match manage::whose(row) {
+                Whose::Hers => ("her", None, None),
+                Whose::Person(user_id) => ("person", Some(user_id), None),
+                Whose::Group(venue) => ("group", None, Some(venue)),
+            };
+            // Her note on someone from outside names them in its evidence.
+            let stranger = row
+                .evidence
+                .as_deref()
+                .filter(|_| row.source == crate::services::agent::merope::api::strangers::SOURCE)
+                .and_then(|evidence| serde_json::from_str::<Value>(evidence).ok())
+                .and_then(|evidence| evidence["name"].as_str().map(str::to_string));
             json!({
-                "id": e.id,
-                "memoryType": e.kind,
-                "content": e.content,
-                "source": e.source,
-                "createdAt": e.created_at.to_rfc3339(),
-                "importance": e.importance,
+                "id": row.id,
+                "content": row.content,
+                "memoryType": row.kind,
+                "source": row.source,
+                "scope": scope,
+                "category": manage::category(row),
+                "personId": person,
+                "personName": person.and_then(|id| names.get(&id).cloned()),
+                "group": group,
+                "strangerName": stranger,
+                "createdAt": row.created_at.to_rfc3339(),
+                "updatedAt": row.updated_at.to_rfc3339(),
             })
         })
         .collect();
-
-    Ok(Json(json!({ "memories": memories_json })))
+    Ok(Json(json!({ "memories": memories })))
 }
 
-fn memory_store_http(error: sea_orm::DbErr) -> HttpError {
-    tracing::error!(%error, "agent memory store failed");
-    HttpError(AppError::internal("Failed to access memory"))
+async fn person_names(
+    db: &DatabaseConnection,
+    ids: &[i32],
+) -> std::collections::HashMap<i32, String> {
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+    if ids.is_empty() {
+        return Default::default();
+    }
+    db.query_all_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "SELECT id, coalesce(nullif(display_name, ''), username, '') AS name FROM users WHERE id = ANY($1)",
+        [ids.to_vec().into()],
+    ))
+    .await
+    .unwrap_or_default()
+    .iter()
+    .filter_map(|row| {
+        Some((
+            row.try_get::<i32>("", "id").ok()?,
+            row.try_get::<String>("", "name").ok()?,
+        ))
+    })
+    .collect()
 }
 
-/// 删除记忆条目（仅本人）
-pub(crate) async fn delete_memory(
+/// How one memory came to be (site admin): what it replaced and what
+/// replaced it, retired rows with why, oldest first. Read only.
+/// GET /api/agent/memory/all/:id/history
+pub(crate) async fn memory_history(
     State(db): State<DatabaseConnection>,
     Extension(claims): Extension<Claims>,
     Path(memory_id): Path<String>,
 ) -> Result<Json<Value>, HttpError> {
-    let user_id = parse_user_id(&claims)?;
-    let removed = crate::services::agent::memory::unified::retire(
-        &db,
-        user_id,
-        std::slice::from_ref(&memory_id),
-        "deleted",
-    )
-    .await
-    .map_err(memory_store_http)?;
-    if removed > 0 {
-        Ok(Json(json!({ "success": true })))
-    } else {
-        Err(HttpError::from((
-            StatusCode::NOT_FOUND,
-            Json(AppError::public_json("Memory not found")),
-        )))
+    require_current_admin(&claims, &db).await?;
+    let rows = crate::services::agent::memory::manage::lineage(&db, &memory_id)
+        .await
+        .map_err(memory_store_http)?;
+    if rows.is_empty() {
+        return memory_found(false);
     }
+    let history: Vec<Value> = rows
+        .iter()
+        .map(|row| {
+            json!({
+                "id": row.id,
+                "content": row.content,
+                "memoryType": row.kind,
+                "source": row.source,
+                "createdAt": row.created_at.to_rfc3339(),
+                "retiredAt": row.invalid_at.map(|at| at.to_rfc3339()),
+                "retiredBecause": row.invalid_reason,
+                "replacedBy": row.superseded_by,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "history": history })))
 }
 
-/// 更新记忆条目（仅本人）
-pub(crate) async fn update_memory(
+/// Confirm a Work lesson or pattern drawn from one run (site admin): Work
+/// goes about things by it from now on.
+/// POST /api/agent/memory/all/:id/confirm
+pub(crate) async fn confirm_tried_memory(
+    State(db): State<DatabaseConnection>,
+    Extension(claims): Extension<Claims>,
+    Path(memory_id): Path<String>,
+) -> Result<Json<Value>, HttpError> {
+    // Read only while she is not on the site (D5).
+    crate::services::persona_sync::lease::refuse_edit_while_away()?;
+    require_current_admin(&claims, &db).await?;
+    let confirmed = crate::services::agent::memory::manage::confirm_tried(&db, &memory_id)
+        .await
+        .map_err(memory_store_http)?;
+    memory_found(confirmed)
+}
+
+/// Edit any memory (site admin).
+/// PUT /api/agent/memory/all/:id
+pub(crate) async fn update_any_memory(
     State(db): State<DatabaseConnection>,
     Extension(claims): Extension<Claims>,
     Path(memory_id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, HttpError> {
-    let user_id = parse_user_id(&claims)?;
+    // Read only while she is not on the site (D5).
+    crate::services::persona_sync::lease::refuse_edit_while_away()?;
+    require_current_admin(&claims, &db).await?;
     let content = body["content"].as_str().ok_or_else(|| {
         HttpError::from((
             StatusCode::BAD_REQUEST,
             Json(AppError::public_json("Missing field: content")),
         ))
     })?;
-    let updated =
-        crate::services::agent::memory::unified::update_content(&db, user_id, &memory_id, content)
-            .await
-            .map_err(memory_store_http)?;
-    if updated {
+    let updated = crate::services::agent::memory::manage::update_any(&db, &memory_id, content)
+        .await
+        .map_err(memory_store_http)?;
+    memory_found(updated)
+}
+
+/// Have her forget any memory (site admin): it, its earlier versions, what
+/// was derived from them and the words they came from are deleted, not kept.
+/// DELETE /api/agent/memory/all/:id
+pub(crate) async fn delete_any_memory(
+    State(db): State<DatabaseConnection>,
+    Extension(claims): Extension<Claims>,
+    Path(memory_id): Path<String>,
+) -> Result<Json<Value>, HttpError> {
+    // Read only while she is not on the site (D5).
+    crate::services::persona_sync::lease::refuse_edit_while_away()?;
+    require_current_admin(&claims, &db).await?;
+    let removed = crate::services::agent::memory::manage::forget_any(&db, &memory_id)
+        .await
+        .map_err(memory_store_http)?;
+    memory_found(removed)
+}
+
+fn memory_found(changed: bool) -> Result<Json<Value>, HttpError> {
+    if changed {
         Ok(Json(json!({ "success": true })))
     } else {
         Err(HttpError::from((
@@ -496,6 +608,11 @@ pub(crate) async fn update_memory(
             Json(AppError::public_json("Memory not found")),
         )))
     }
+}
+
+fn memory_store_http(error: sea_orm::DbErr) -> HttpError {
+    tracing::error!(%error, "agent memory store failed");
+    HttpError(AppError::internal("Failed to access memory"))
 }
 
 /// 删除技能
@@ -540,6 +657,56 @@ pub(crate) async fn cancel_chat_turn(
         .unwrap_or("");
     let cancelled = crate::services::agent::turn::cancel_chat_turn(user_id, session_id).await;
     Ok(Json(json!({ "success": cancelled })))
+}
+
+/// They spoke over her reply while it was read aloud in this browser, and
+/// she stopped `heardChars` characters in. Marks that reply as maybe not
+/// heard to the end: kept with the run if it is still being written, on the
+/// saved reply otherwise. Only the caller's own reply in their own session.
+pub(crate) async fn mark_heard_cut_off(
+    State(db): State<DatabaseConnection>,
+    Extension(claims): Extension<Claims>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, HttpError> {
+    let user_id = parse_user_id(&claims)?;
+    let field = |name: &str| body.get(name).and_then(Value::as_str).unwrap_or("");
+    let (session_id, run_id) = (field("sessionId"), field("runId"));
+    let heard = body.get("heardChars").and_then(Value::as_u64);
+    let (Some(heard), false, false) = (heard, session_id.is_empty(), run_id.is_empty()) else {
+        return Err(HttpError::from((
+            StatusCode::BAD_REQUEST,
+            Json(AppError::public_json(
+                "Missing sessionId, runId or heardChars",
+            )),
+        )));
+    };
+    let owned = agent_sessions::Entity::find_by_id(session_id)
+        .filter(agent_sessions::Column::UserId.eq(user_id))
+        .one(&db)
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "agent session store failed");
+            HttpError(AppError::internal("Failed to find session"))
+        })?
+        .is_some();
+    if !owned {
+        return Ok(Json(json!({ "success": false })));
+    }
+    if crate::services::agent::turn::note_heard(user_id, session_id, run_id, heard).await {
+        return Ok(Json(json!({ "success": true })));
+    }
+    let marked = crate::services::agent::sessions::mark_spoken_reply_cut_off_at(
+        &db,
+        session_id,
+        run_id,
+        Some(heard),
+    )
+    .await
+    .map_err(|error| {
+        tracing::error!(%error, "could not mark a cut-off reply");
+        HttpError(AppError::internal("Failed to mark the reply"))
+    })?;
+    Ok(Json(json!({ "success": marked })))
 }
 
 /// Cancel every cancellable task for the user (Pending/Running/WaitingForInput/Paused), then `process`.
@@ -605,7 +772,7 @@ pub(crate) async fn interrupt_session(
 
     let request = crate::services::agent::UserRequest {
         raw_input: new_input.clone(),
-        timestamp: chrono::Utc::now(),
+        timestamp: crate::clock::now(),
         user_id,
         context: None,
     };
@@ -614,7 +781,7 @@ pub(crate) async fn interrupt_session(
     match new_agent.process(request).await {
         Ok(response) => {
             // Same camelCase agent wire shape as POST /process (ApiResponse::from).
-            let api_response: crate::api::agent::types::ApiResponse = response.into();
+            let api_response: crate::services::agent::run::ApiResponse = response.into();
             Ok(Json(json!({
                 "success": true,
                 "cancelledTasks": cancelled_count,

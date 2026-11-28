@@ -1,10 +1,10 @@
-import type { NoteAiRequest } from '../components/phantasi/notes/noteAiEdit'
-import type { NoteAiResult } from '../components/phantasi/notes/useNoteAiEdit'
 import { currentCopy } from '../i18n/localeCopy'
 import { getDefaultLocale } from '../i18n/locales'
 import { getCSRFToken } from '../utils/csrf'
+// 直接从源头取，不经 userFacingError：那边带着整张错误码表，评论、伴读这些嵌入页只在出错时才要它。
+import { httpStatusMessage } from '../utils/httpStatus'
 import { phantasiSubject } from '../utils/phantasiSubject'
-import { httpStatusMessage, isUselessErrorText } from '../utils/userFacingError'
+import { isUselessErrorText } from '../utils/uselessErrorText'
 import { ApiError, apiService } from './api'
 
 export type AnnotationType =
@@ -138,6 +138,22 @@ export async function regenerateAnnotations(
       signal,
     },
   )
+}
+
+export interface CompanionStatus {
+  success: boolean
+  /** Cloud voice cache is keyed by source and article. */
+  source_id: number
+  annotations: number
+  podcast: boolean
+}
+
+/** What the article's companion already has. Never generates. */
+export async function getCompanion(
+  itemId: number,
+  signal?: AbortSignal,
+): Promise<CompanionStatus> {
+  return request<CompanionStatus>(`/items/${itemId}/companion`, { signal })
 }
 
 export interface PodcastDialogue {
@@ -507,14 +523,5 @@ export async function generateStyleTags(
   return request<StyleTagsResponse>(`/sources/${sourceId}/style-tags`, {
     method: 'POST',
     signal,
-  })
-}
-
-/** Full current editor source, including unsaved text; never fetched from published HTML. */
-export async function editNoteWithAi(input: NoteAiRequest, signal: AbortSignal): Promise<NoteAiResult> {
-  return request<NoteAiResult>('/notes/edit', {
-    method: 'POST',
-    body: JSON.stringify(input),
-    signal: AbortSignal.any([signal, AbortSignal.timeout(5 * 60 * 1000)]),
   })
 }

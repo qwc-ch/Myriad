@@ -13,8 +13,8 @@ use std::sync::{Arc, OnceLock};
 
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait,
-    IntoActiveModel, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, Statement,
+    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
+    QueryOrder, QuerySelect, Statement,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{RwLock, broadcast};
@@ -191,7 +191,7 @@ impl Notification {
             body: body.into(),
             user_id: Some(user_id),
             metadata: None,
-            created_at: Utc::now(),
+            created_at: crate::clock::now(),
             read: false,
         }
     }
@@ -262,6 +262,10 @@ pub struct LiveSpeech {
     pub merope_state: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub intention_id: Option<String>,
+    /// Said in her own voice (Omni): the token of the stream its sound is on
+    /// (`GET /api/speech/voice/{token}`), heard instead of reading `body`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice: Option<String>,
 }
 
 pub fn event_is_for_user(event: &NotificationEvent, user_id: i32) -> bool {
@@ -335,23 +339,6 @@ impl NotificationManager {
         // 512：降低高扇出时 Lagged 频率；仍会在 Lagged 时发 resync
         let (tx, _) = broadcast::channel(512);
         let mut history = VecDeque::with_capacity(max_history);
-
-        // 启动时删除 `user_id IS NULL` 的通知：没有共享可变通知。
-        match notif_entity::Entity::delete_many()
-            .filter(notif_entity::Column::UserId.is_null())
-            .exec(&db)
-            .await
-        {
-            Ok(result) if result.rows_affected > 0 => tracing::warn!(
-                "[Notifications] Removed {} legacy ownerless notifications",
-                result.rows_affected
-            ),
-            Ok(_) => {}
-            Err(error) => tracing::warn!(
-                "[Notifications] Failed to remove legacy ownerless notifications: {}",
-                error
-            ),
-        }
 
         match notif_entity::Entity::find()
             .order_by_desc(notif_entity::Column::CreatedAt)
@@ -611,7 +598,7 @@ impl NotificationManager {
 
     /// 清理过期通知（保留最近 keep_days 天）
     pub async fn cleanup_old(&self, keep_days: i64) {
-        let cutoff = Utc::now() - chrono::Duration::days(keep_days);
+        let cutoff = crate::clock::now() - chrono::Duration::days(keep_days);
         self.history
             .write()
             .await
@@ -964,6 +951,7 @@ mod tests {
             performance: None,
             merope_state: None,
             intention_id: None,
+            voice: None,
         };
         assert!(!manager.emit_live_speech(2, speech()));
         let mut stream = manager.subscribe();
@@ -1034,7 +1022,7 @@ mod tests {
                 "old",
                 "old",
             );
-            notification.created_at = Utc::now() - chrono::Duration::days(31);
+            notification.created_at = crate::clock::now() - chrono::Duration::days(31);
             notification
         };
         manager.history.write().await.push_back(old());
@@ -1170,6 +1158,7 @@ mod tests {
                 performance: None,
                 merope_state: None,
                 intention_id: None,
+                voice: None,
             },
         };
         assert!(event_is_for_user(&live, 2));
@@ -1480,6 +1469,22 @@ mod tests {
             let stored = notification_type.as_str();
             assert_eq!(NotificationType::from_str(stored).as_str(), stored);
         }
+    }
+}
+
+/// Her mood changed outside a run (a Work outcome, how their words read to
+/// her, music they listened to): every listener of this process hears it
+/// now, and every other process's through the notification bridge, so the
+/// link that carries her mood to an app hears it wherever it is served.
+pub async fn announce_merope_state(
+    db: &DatabaseConnection,
+    user_id: i32,
+    mood: super::merope::MoodTransition,
+    activity: String,
+) {
+    bridge::publish_merope_state(db, user_id, &mood, &activity).await;
+    if let Some(manager) = get_notification_manager() {
+        manager.emit_merope_state(user_id, mood, activity);
     }
 }
 

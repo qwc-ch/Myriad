@@ -46,12 +46,12 @@ pub async fn create_ai_analyzer_for_tier_with_timeout(
     request_timeout: Option<std::time::Duration>,
 ) -> Option<AiAnalyzer> {
     let config = GLOBAL_DYNAMIC_CONFIG.read().await;
-    // Lite jobs must not silently spend Standard when the Lite tier is off.
-    if tier == ModelTier::Lite && !config.lite_enabled {
+    // Lite jobs must not silently spend Standard when Lite has no model.
+    if tier == ModelTier::Lite && !config.lite_on() {
         return None;
     }
     if config.tier_falls_back_to_standard(tier) {
-        warn_tier_fallback(tier, &config.openai_model);
+        warn_tier_fallback(tier, &config.ai_model);
     }
     let resolved = config.resolve_ai_config(tier);
 
@@ -75,13 +75,24 @@ pub async fn create_ai_analyzer_for_tier_with_timeout(
         Some(resolved.base_url)
     };
 
-    Some(match request_timeout {
+    let analyzer = match request_timeout {
         Some(timeout) => {
             AiAnalyzer::new_with_timeout(provider, api_key, resolved.model, base_url, timeout).await
         }
         None => AiAnalyzer::new(provider, api_key, resolved.model, base_url).await,
+    };
+    Some(if tier == ModelTier::Lite {
+        analyzer.with_output_cap(LITE_OUTPUT_CAP)
+    } else {
+        analyzer
     })
 }
+
+/// Most output a Lite call asks for when it names none, thinking included.
+/// Lite talks and judges in short replies; asking for the model's whole
+/// window instead has the gateway hold credit for all of it, and refuse the
+/// call outright when the balance is below that.
+const LITE_OUTPUT_CAP: u32 = 8192;
 
 /// Creates an analyzer only when an explicit Lite model is configured.
 /// Credentials may still come from the shared provider vault, but the model
@@ -96,13 +107,30 @@ pub async fn create_strict_lite_ai_analyzer_with_timeout(
     lite_analyzer(resolved, request_timeout).await
 }
 
-/// Lite for small typed judgments (see `lite_judge_model`): a fast model
+/// Lite's provider and credentials with another model on them: for a
+/// benchmark that answers with the model a published result used.
+#[cfg(test)]
+pub async fn create_lite_ai_analyzer_as(
+    model: &str,
+    request_timeout: Option<std::time::Duration>,
+) -> Option<AiAnalyzer> {
+    let mut resolved = GLOBAL_DYNAMIC_CONFIG
+        .read()
+        .await
+        .resolve_strict_lite_ai_config()?;
+    resolved.model = model.to_string();
+    lite_analyzer(resolved, request_timeout).await
+}
+
+/// Lite for small typed judgments (see `aux_judge_model`): a fast model
 /// deciding, while Lite's own model speaks. Judgments are short, so it
 /// thinks little: measured on the judgment suite, the same decisions in
 /// about two thirds of the time.
 pub async fn create_lite_judge_ai_analyzer_with_timeout(
     request_timeout: Option<std::time::Duration>,
 ) -> Option<AiAnalyzer> {
+    // A decisions model writes no text: judgments that do run on Lite's.
+    super::learn_judge_model_kind().await;
     let resolved = GLOBAL_DYNAMIC_CONFIG
         .read()
         .await
@@ -110,6 +138,18 @@ pub async fn create_lite_judge_ai_analyzer_with_timeout(
     lite_analyzer(resolved, request_timeout)
         .await
         .map(AiAnalyzer::with_light_thinking)
+}
+
+/// The embedding model (`aux_embedding_model`), when one is set: what a
+/// memory means, as a vector. `None`: recall goes by words alone.
+pub async fn create_lite_embedding_analyzer_with_timeout(
+    request_timeout: Option<std::time::Duration>,
+) -> Option<AiAnalyzer> {
+    let resolved = GLOBAL_DYNAMIC_CONFIG
+        .read()
+        .await
+        .resolve_lite_embedding_ai_config()?;
+    lite_analyzer(resolved, request_timeout).await
 }
 
 async fn lite_analyzer(
@@ -136,10 +176,11 @@ async fn lite_analyzer(
         Some(resolved.base_url)
     };
 
-    Some(match request_timeout {
+    let analyzer = match request_timeout {
         Some(timeout) => {
             AiAnalyzer::new_with_timeout(provider, api_key, resolved.model, base_url, timeout).await
         }
         None => AiAnalyzer::new(provider, api_key, resolved.model, base_url).await,
-    })
+    };
+    Some(analyzer.with_output_cap(LITE_OUTPUT_CAP))
 }

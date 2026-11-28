@@ -50,7 +50,7 @@ identically, because they are pure application features backed by PostgreSQL.
 | Requirement | Version | Notes |
 | --- | --- | --- |
 | Linux host | any modern distro | Examples below use Debian/Ubuntu `apt`. Adapt package names for RHEL/Arch. |
-| **Rust** | stable **1.98+** | Install via [rustup](https://rustup.rs/). Image builds pin `rust:1.98-bookworm`; see `docs/development/BUILD.md`. |
+| **Rust** | stable **1.99+** | Install via [rustup](https://rustup.rs/). Image builds pin `rust:1.99-bookworm`; see `docs/development/BUILD.md`. |
 | **Node.js** | **20+** (22 recommended) | For building the frontend only — not needed at runtime. |
 | **pnpm** | **10.x** | Enable via `corepack enable`. |
 | **PostgreSQL** | **17+** (18 recommended) | Server + client tools. Stock Docker Compose uses 18; 17+ is required for `transaction_timeout`. |
@@ -87,9 +87,13 @@ corepack enable
 ```bash
 sudo mkdir -p /opt/src && sudo chown "$USER" /opt/src
 cd /opt/src
-git clone https://github.com/Myriad-You/Myriad.git
+git clone --recurse-submodules https://github.com/Myriad-You/Myriad.git
 cd Myriad
 ```
+
+The shared core is the `core/` git submodule, her 2.5D figure the `figure/`
+git submodule and the Tapp contract and runtime the `tapp/` git submodule; the
+backend and frontend do not build without them.
 
 ---
 
@@ -276,6 +280,7 @@ openssl rand -base64 48   # JWT_SECRET
 | `MYRIAD_SETUP_SECRET` | only if pre-set | unset | Required for setup writes **only** when this env is already set (orchestration / compose). Native wizard that types the DB itself does not need it. See [SETUP_BOOTSTRAP.md](./SETUP_BOOTSTRAP.md). |
 | `DATA_DIR` | no | `data` | App data root (phantasi, tapps). Relative to working dir. Leave default. |
 | `CACHE_DIR` | no | `cache` | Cache root. Relative to working dir. Leave default. |
+| `MYRIAD_RIG_JOBS_AT_ONCE` | no | `1` | How many figure generation jobs (turn keys, See-through splits) run at once across processes. Each holds the See-through Space and the image provider for tens of minutes; raise it only when both can take more. |
 | `MYRIAD_UPDATER_URL` / `UPDATE_TOKEN` | no | — | Docker updater proxy only. **Leave unset** on native installs; a harmless startup warning is logged. |
 
 ---
@@ -394,6 +399,7 @@ server {
         proxy_set_header Upgrade    $http_upgrade;
         proxy_set_header Connection $connection_upgrade;
         proxy_buffering off;
+        # Also Merope rig work, which waits on image providers up to 15 min.
         proxy_read_timeout 3600s;
     }
 }
@@ -454,19 +460,52 @@ domain.
 All durable state lives in **PostgreSQL** plus the small `/opt/myriad/data`
 directory (tapps, phantasi assets, agent memory files). `cache/` is disposable.
 
-```bash
-# Database (run as a user that can auth as 'myriad')
-pg_dump -U myriad -h 127.0.0.1 -d myriad -Fc -f /var/backups/myriad_$(date +%F).dump
+Keep the backup in two parts, as [BACKUP.md](BACKUP.md) explains: a data
+part without any key (keep as many as you like) and a keys part (`.env`, the
+data key and her log's key rows) of which you keep **only the newest copy**.
+Forgetting deletes a key; an older copy of the keys still opens what was
+forgotten.
 
-# App data
-tar czf /var/backups/myriad_data_$(date +%F).tar.gz -C /opt/myriad data
+```bash
+# Data part (run as a user that can auth as 'myriad')
+pg_dump -U myriad -h 127.0.0.1 -d myriad -Fc \
+  --exclude-table-data=public.agent_log_audience_keys \
+  --exclude-table-data=public.agent_log_object_keys \
+  -f /var/backups/myriad_$(date +%F).dump
+tar czf /var/backups/myriad_data_$(date +%F).tar.gz -C /opt/myriad \
+  --exclude=data/.secret-key --exclude='data/..secret-key.tmp-*' data
+
+# Keys part: overwrite the one copy (with every backup; rewriting it more
+# often only makes forgetting reach the backups sooner)
+install -d -m 700 /var/lib/myriad-keys
+umask 077
+cp /opt/myriad/.env /opt/myriad/data/.secret-key /var/lib/myriad-keys/
+for t in agent_log_audience_keys agent_log_object_keys; do
+  psql -U myriad -h 127.0.0.1 -d myriad -c "COPY $t TO STDOUT" > /var/lib/myriad-keys/$t.copy
+done
 ```
+
+Do not keep `/var/lib/myriad-keys` in versioned storage or snapshots.
 
 Restore:
 
 ```bash
 pg_restore -U myriad -h 127.0.0.1 -d myriad --clean --if-exists /var/backups/myriad_YYYY-MM-DD.dump
+for t in agent_log_audience_keys agent_log_object_keys; do
+  psql -U myriad -h 127.0.0.1 -d myriad -v ON_ERROR_STOP=1 <<SQL
+BEGIN;
+CREATE TEMP TABLE restore_keys (LIKE $t) ON COMMIT DROP;
+\copy restore_keys FROM '/var/lib/myriad-keys/$t.copy'
+INSERT INTO $t SELECT * FROM restore_keys r
+  WHERE EXISTS (SELECT 1 FROM users u WHERE u.id = r.user_id) ON CONFLICT DO NOTHING;
+COMMIT;
+SQL
+done
+install -m 600 -o myriad -g myriad /var/lib/myriad-keys/.secret-key /opt/myriad/data/.secret-key
 ```
+
+Restore the data key before the backend starts: without it the backend makes
+a new one and nothing sealed opens again.
 
 Automate with a cron/systemd-timer entry.
 
@@ -481,6 +520,7 @@ of which is touched by a rebuild. Migrations run automatically on the next start
 ```bash
 cd /opt/src/Myriad
 git pull
+git submodule update --init
 
 # Rebuild artifacts
 (cd backend  && cargo build --release)

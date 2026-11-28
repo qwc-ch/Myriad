@@ -4,6 +4,11 @@ trustPolicy: no-downgrade
 auditConfig:
   ignoreGhsas:
     - GHSA-qwww-vcr4-c8h2
+    # braces <=3.0.3 has no patched release (2026-10-03). It is only pulled by
+    # Stylelint's dev-time glob matching; scripts/config supply fixed patterns,
+    # never runtime user input. Revisit when braces/Stylelint ships a fix or
+    # untrusted patterns are accepted. See .github/dependency-audit/README.md.
+    - GHSA-vfj7-8cjw-p6xm
 # TUI / --detach start redirects stdin to /dev/null. pnpm 11's
 # verifyDepsBeforeRun=install then aborts with
 # ERR_PNPM_ABORTED_REMOVE_MODULES_DIR_NO_TTY when it needs to
@@ -20,18 +25,42 @@ confirmModulesPurge: false
 trustPolicyExclude:
   - ua-parser-js
 
+# The figure interface names the renderer's types but does not pin the renderer: it reads the one
+# @myriad/figure pins, linked at node_modules/@myriad-you/figure-player for it.
+publicHoistPattern:
+  - '@myriad-you/figure-player'
+
 shellEmulator: true
 
+# figure/ (Myriad-You/myriad-figure, a submodule like core/) is the 2.5D figure package.
+# tapp/runtime/ is the Tapp runtime every host shares.
+# packages/figure-interface/ declares what the site needs from @myriad/figure.
+packages:
+  - .
+  - ../figure
+  - packages/figure-interface
+  - ../tapp/runtime
+
 overrides:
-  brace-expansion: '>=5.0.9'
+  brace-expansion: '>=5.0.12'
   chokidar: '>=5.0.0'
   colord: ^2.10.0
-  fast-uri: '>=4.1.4'
+  fast-uri: '>=4.1.5'
+  # GHSA-mrwp-f3q8-3g9p: keep custom credentials from following cross-origin redirects (axios under the Agora SDK).
+  follow-redirects: '>=1.16.2'
   js-yaml: ^4.3.2
+  # GHSA-238p-pmpm-9mq7: patch KaTeX inherited renderer options in Markdown tools.
+  katex: ^0.18.7
   nanoid: 3.3.18
   postcss: '>=8.5.28'
+  # GHSA-rj75-hqrm-r3gf: keep selector tokenization linear for flat selectors.
+  postcss-selector-parser: ^7.1.6
   semver: '>=7.8.5'
+  # GHSA-68fv-2mgg-jv7q: reject malformed indexed source-map offsets.
+  source-map-js: ^1.2.2
   svgo: '>=4.1.0'
+  # GHSA-5gmw-xhrv-c9v3 / GHSA-85c8-ppgw-ccpr: worker option hardening.
+  tinypool: ^2.1.2
   ua-parser-js: 0.7.41
 # React 19: motion.div 把 [MeasureLayout, html] 无 key 塞进 Context，开发态会报
 # "Each child in a list should have a unique key" / <Context> ← ForwardRef(motion.div)。

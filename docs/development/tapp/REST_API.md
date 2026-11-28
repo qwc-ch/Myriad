@@ -1,7 +1,7 @@
 # Tapp REST API
 
 本文记录当前宿主调用的 Tapp 后端路由。第三方 Tapp 代码通常应使用
-[Tapp SDK](API_REFERENCE.md)，不要直接拼接这些 URL；SDK 会处理身份、CSRF、字段转换、
+[Tapp SDK](https://github.com/Myriad-You/myriad-tapp/blob/main/docs/API_REFERENCE.md)，不要直接拼接这些 URL；SDK 会处理身份、CSRF、字段转换、
 权限预检和错误解包。
 
 架构与安全边界见 [Tapp 架构](ARCHITECTURE.md)。路由权威来源是
@@ -126,10 +126,11 @@ interface TappResources {
 | 方法   | 路径                                 | 说明                                    |
 | ------ | ------------------------------------ | --------------------------------------- |
 | POST   | `/api/tapps/install`                 | direct/store 统一安装                   |
-| POST   | `/api/tapps/install-file`            | multipart 上传 `.tapp`，字段名 `file`   |
+| POST   | `/api/tapps/install-file`            | multipart 上传 `.tapp`，字段名 `file`；可选 `permissions` / `remoteMedia`（JSON 数组字符串） |
 | POST   | `/api/tapps/cleanup-temporary`       | 私有安装清理（见下「私有安装清理」）    |
 | PUT    | `/api/tapps/list-card-sizes`         | 写入**当前登录用户**个人列表布局        |
 | POST   | `/api/tapps/{tappId}/update`         | direct/store 更新，保留用户数据         |
+| PUT    | `/api/tapps/{tappId}/remote-media`   | 批准 `remoteMedia` 域名（见下）         |
 | POST   | `/api/tapps/{tappId}/start`          | 持久化 owner 自己的 running 状态        |
 | POST   | `/api/tapps/{tappId}/stop`           | 停止 owner 安装并撤销对应 Runtime Grant |
 | DELETE | `/api/tapps/{tappId}?keep_data=true` | 卸载；可选保留存储/设置/共享数据        |
@@ -233,6 +234,18 @@ PUT body 只写调用者个人行：`{ "sizes": { "<tappId>": "1x1"|"2x1" }, "or
 `permissions` 是用户同意的申请子集（批准权限的来源），不是当前授予权限；后端先与
 Manifest 声明权限求交集并保存为 `approved_permissions`，再按当前实时角色和动态下放
 配置生成**授予权限**。
+
+`remoteMedia`（可选，字符串数组）是安装者同意的远端图片域名，与 Manifest `remoteMedia` 求交集后
+保存为 `approved_remote_media`。和 `permissions` 不同，**缺省一个都不批准**：域名能收到 Tapp
+读到的访客数据，必须由人点名。更新时缺省保留仍在声明里的原批准，新增域名不生效；覆盖安装时
+传入的是本次同意的新增域名。409 冲突详情里的 `newRemoteMedia` 列出尚未批准的声明域名。
+
+`PUT /api/tapps/{tappId}/remote-media`，body `{ "hosts": ["cdn.example.com"] }`：把批准集替换为
+声明 ∩ `hosts`，返回 `{ "id", "approvedRemoteMedia" }`。身份与更新相同：管理员批公开安装，
+普通用户批自己的私有安装。
+
+`GET /api/tapps/{tappId}` 返回 `granted_remote_media`（声明 ∩ 批准，且授予集里有
+`media:remote` 时才非空），沙箱 CSP 只读它；`approved_remote_media` 只下发给管理员和私有安装本人。
 
 安装/更新资源先进入 staging，校验后原子替换在线目录；数据库失败恢复旧目录。卸载把文件
 移入隔离目录后，在一个事务中清理安装记录、Manifest/动态 Widget、调度任务及执行历史；
@@ -364,7 +377,7 @@ storage entity 也不会序列化密文；数据库约束只允许 `_credentials
 | DELETE | `/api/tapps/{tappId}/storage/{key}`      | 删除值                                      |
 
 storage 路由要求 optional_auth + Runtime Grant。读取需要 `storage:read`；写入、删除和清空
-需要 `storage:write`。`storage:read` 与 `platform:read` 均为 **guest-safe basic**（见 [MANIFEST · 权限](MANIFEST.md) 与
+需要 `storage:write`。`storage:read` 与 `platform:read` 均为 **guest-safe basic**（见 [MANIFEST · 权限](https://github.com/Myriad-You/myriad-tapp/blob/main/docs/MANIFEST.md) 与
 `permission_service::requires_authenticated_subject`）：签名游客 session 可作为 subject，
 私有 storage 落在负 id 命名空间下，平台 **读** 走 optional_auth 的公开站点缓存。
 通用 storage 使用当前 subject 命名空间，并拒绝访问 `_settings.`、`_shared.`、`_private.`、`_component:`、
@@ -396,7 +409,7 @@ Widget 注册 body 除 `id`、`name`、`default_size`、`sizes` 等元数据外�
 
 不存在 `/api/tapp-store/...` 路由。
 
-**商店安装语义**（完整协议见 [Tapp 商店](STORE.md)）：
+**商店安装语义**（完整协议见 [Tapp 商店](https://github.com/Myriad-You/myriad-tapp/blob/main/docs/STORE.md)）：
 
 - `source: "store"` 时 `storeSource` 必须是已配置源的 **数字 id**、完整 `index.json` URL，或可规范化匹配到已配置源的 base URL；禁止传字面量 `"store"` / `"direct"`。
 - 后端从该源拉 `index.json` 与 `download` / `manifest.assets` 文件，校验索引与 Manifest 的 `category` 一致后进入与 direct 相同的 staging 安装。
@@ -453,7 +466,7 @@ Widget 注册 body 除 `id`、`name`、`default_size`、`sizes` 等元数据外�
 `{ "success": true, "enabled": false, "source": "site_analytics" }`，不查表、无 `scope`。
 开启时响应含 `enabled: true`、`source: "site_analytics"` 与上表 `scope`。
 
-SDK 与示例见 [API_REFERENCE · 访问统计](API_REFERENCE.md#访问统计-api)。
+SDK 与示例见 [API_REFERENCE · 访问统计](https://github.com/Myriad-You/myriad-tapp/blob/main/docs/API_REFERENCE.md#访问统计-api)。
 
 AI 权限、每分钟速率、每日 calls/tokens 与 cooldown 全由后端执行。配额在模型调用前事务预留、
 完成后按实际估算结算、失败/取消释放未消耗 token；calls 仍记录一次尝试。AI Task 还校验
@@ -477,16 +490,17 @@ Manifest operation/model tier/context/output 声明，并将任务绑定 subject
 | `AI_TASK_INPUT_LIMIT` | 413 | 缩小请求；`input` 除 `referenceImages` 外仍受 256 KiB 限制，含参考图时另有 base64 序列化总上限 |
 
 供应商调用失败体现在任务的 `failed` 状态和 `AI_PROVIDER_ERROR` 中，错误详情不会原样返回应用。
-完整参数、上传转换和复用生成图片示例见 [AI API](API_REFERENCE.md#ai-api)。
+完整参数、上传转换和复用生成图片示例见 [AI API](https://github.com/Myriad-You/myriad-tapp/blob/main/docs/API_REFERENCE.md#ai-api)。
 
 除按日聚合的配额计数外，每次受治理的 AI 调用（完成/失败/取消）都会追加一条
-`tapp_ai_cost_ledger` 流水：subject、安装 owner、Tapp、任务、来源（runtime 或
+`ai_cost_ledger` 流水：subject、安装 owner、Tapp、任务、来源（runtime 或
 scheduler）、operation、provider/model、输入/输出 token 估算与终态。同一账本也接收
-站内其它出账点（Agent、报告、Agent 人设、Playground、语音、图像等）；文字走
-`AiAnalyzer` 钩子，图像/语音走对应运行时钩子。未标明来源的调用记为 `internal`。
+站内其它出账点（Agent、报告、Agent 人设、Playground、语音、图像等）；这些调用不是
+Tapp 发起的，没有 `tapp_id`，靠来源区分。文字走 `AiAnalyzer` 钩子，图像/语音走对应
+运行时钩子。未标明来源的调用记为 `internal`。账本是平台设施，Tapp 只是调用方之一。
 受治理任务在 provider 调用外包一层 suppress，避免与任务级 `record_ai_cost` 重复。
 账本 append-only、不随每日重置，`GET /api/tapp/ai/v2/ledger` 供登录用户读取本人逐次
-流水与按 Tapp 汇总；管理端 `GET /api/analytics/ai-usage` 按日/用户/模型/来源聚合。
+流水（站内调用的 `tappId` 为 `null`）与按 Tapp 汇总；管理端 `GET /api/analytics/ai-usage` 按日/用户/模型/来源聚合。
 这两个端点是宿主 UI 能力，不进入沙箱 SDK。`cost_micro_usd` 列预留给后续接入定价源，
 当前为 NULL。
 
@@ -508,7 +522,7 @@ scheduler）、operation、provider/model、输入/输出 token 估算与终态�
 卸载也会清理 requester 状态；提供方 Tapp 停止或卸载会清理指向它的请求与 Grant。consume
 必须携带匹配 Tapp ID、subject 与安装 owner 的 provider Runtime Grant，服务端先删除一次性 token，再验证响应 schema、
 `maxBytes` 和 `maxRecords`，因此失败
-也不能重放。详细 SDK 契约见 [Data Exchange API](API_REFERENCE.md#跨-tapp-data-exchange-api)。
+也不能重放。详细 SDK 契约见 [Data Exchange API](https://github.com/Myriad-You/myriad-tapp/blob/main/docs/API_REFERENCE.md#跨-tapp-data-exchange-api)。
 
 ### Event Broker 与 Agent Interaction
 
@@ -542,10 +556,10 @@ Interaction 的动作截止时间独立于终态保留时间；所有副本都�
 
 联邦写操作、消息、私有 Room 与文件等仍走各自 SDK/宿主路径，且对游客不可用；见
 [ARCHITECTURE 所有权与可见性](ARCHITECTURE.md#所有权与可见性) 与
-[API_REFERENCE Channel/Room](API_REFERENCE.md#channel--room--ring--trust--传输摘要)。
+[API_REFERENCE Channel/Room](https://github.com/Myriad-You/myriad-tapp/blob/main/docs/API_REFERENCE.md#channel--room--ring--trust--传输摘要)。
 Phantasi / 语音 / 联邦 REST 宿主代理路径已统一按 Grant 归因：带 `X-Tapp-Runtime-Grant` 的请求在服务端按路由强制 Tapp
 权限并记录归因日志（共享 `host_attribution` 中间件；路由→权限表见
-`docs/development/tapp/fixtures/host_route_permissions.json`，**先改 fixture 再改映射**）。
+`tapp/docs/fixtures/host_route_permissions.json`，**先改 fixture 再改映射**）。
 `GET /api/federation/public/rooms/*` 与 `GET /api/federation/public/limits` **不**列入该表。联邦 E2E 密钥交换与 Channel/Room
 WebSocket 升级不能携带 Grant 头，因此 Tapp Bridge 先调用
 `POST /api/federation/channels/{channelId}/ws-ticket` 或
@@ -698,7 +712,7 @@ owner 可在 Tapp 详情里停用**该安装**的 `/tapi`（响应 403 `ROUTE_PA
 `/tapi` 验签替代 CSRF；带站点 Cookie 的 POST 也不要求 `X-CSRF-Token`。
 请求体超过 1 MiB 返回 413 `ROUTE_BODY_TOO_LARGE`。入站密钥泄露后应立刻在详情页轮换。
 
-签名规则见 [Manifest · 入站路由](MANIFEST.md#入站路由-apisroute)。
+签名规则见 [Manifest · 入站路由](https://github.com/Myriad-You/myriad-tapp/blob/main/docs/MANIFEST.md#入站路由-apisroute)。
 
 ## 修改路由时的同步项
 
@@ -706,7 +720,7 @@ owner 可在 Tapp 详情里停用**该安装**的 `/tapi`（响应 403 `ROUTE_PA
 
 1. 后端路由注册、中间件和 handler 内授权；
 2. `frontend/src/tapp/services/TappApiService.ts` 的 Cookie、CSRF 和字段转换；
-3. sandbox handler 与 `shared/tapp_sandbox_contract.json`（动作权限表）；
+3. sandbox handler 与 `tapp/shared/tapp_sandbox_contract.json`（动作权限表）；
 4. `sdkGenerator.ts` 的公开方法；
-5. 本文和 [SDK API](API_REFERENCE.md)；
+5. 本文和 [SDK API](https://github.com/Myriad-You/myriad-tapp/blob/main/docs/API_REFERENCE.md)；
 6. Page、Widget、headless 三种宿主是否都应暴露该能力。

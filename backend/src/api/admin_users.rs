@@ -170,7 +170,7 @@ fn user_row_to_json(row: &QueryResult, identities: &[Value]) -> Value {
         .ok()
         .flatten();
     let online = last_seen
-        .map(|t| Utc::now().signed_duration_since(t).num_seconds() <= ONLINE_WINDOW_SECS)
+        .map(|t| crate::clock::now().signed_duration_since(t).num_seconds() <= ONLINE_WINDOW_SECS)
         .unwrap_or(false);
     json!({
         "id": row.try_get::<i32>("", "id").unwrap_or(0),
@@ -494,10 +494,12 @@ pub async fn update_user(
     }
 
     params.push(SeaValue::Int(Some(user_id)));
+    params.push(crate::clock::now().into());
     let sql = format!(
-        "UPDATE users SET {}, updated_at = NOW() WHERE id = ${}",
+        "UPDATE users SET {}, updated_at = ${}::timestamptz WHERE id = ${}",
         sets.join(", "),
-        params.len()
+        params.len(),
+        params.len() - 1
     );
     let update = Statement::from_sql_and_values(DatabaseBackend::Postgres, &sql, params);
     if let Some(txn) = login_methods_txn {
@@ -895,17 +897,22 @@ mod tests {
             ConnectOptions, ConnectionTrait, Database, DatabaseBackend, DatabaseConnection,
             Statement, TransactionTrait,
         };
-        let Ok(url) = std::env::var("AUTH_TEST_DATABASE_URL")
-            .or_else(|_| std::env::var("PHANTASI_TEST_DATABASE_URL"))
+        let Some(url) =
+            crate::db::test_url(&["AUTH_TEST_DATABASE_URL", "PHANTASI_TEST_DATABASE_URL"])
         else {
             return;
         };
         let admin = Database::connect(&url).await.unwrap();
         let scope = format!("last_admin_{}", uuid::Uuid::new_v4().simple());
+        let turn = crate::db::SCHEMA_WORK
+            .acquire()
+            .await
+            .expect("never closed");
         admin
             .execute_unprepared(&format!("CREATE SCHEMA {scope}"))
             .await
             .unwrap();
+        drop(turn);
         let connect = || {
             let mut options = ConnectOptions::new(url.clone());
             options
@@ -955,10 +962,15 @@ mod tests {
             .unwrap()
             .and_then(|row| row.try_get::<i64>("", "n").ok())
             .unwrap_or(0);
+        let turn = crate::db::SCHEMA_WORK
+            .acquire()
+            .await
+            .expect("never closed");
         admin
             .execute_unprepared(&format!("DROP SCHEMA {scope} CASCADE"))
             .await
             .ok();
+        drop(turn);
         assert!(
             left ^ right,
             "exactly one concurrent last-admin demote may commit"
@@ -973,7 +985,7 @@ mod tests {
     #[tokio::test]
     async fn user_delete_is_owned_by_schema_lifecycle() {
         use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
-        let Ok(url) = std::env::var("AUTH_TEST_DATABASE_URL") else {
+        let Some(url) = crate::db::test_url(&["AUTH_TEST_DATABASE_URL"]) else {
             return;
         };
         let isolated = crate::db::IsolatedSchema::migrated(&url, "user_lifecycle_test").await;
@@ -991,7 +1003,7 @@ INSERT INTO federation_room_members (room_id, actor_url, is_local, membership_st
 VALUES ('room', 'https://site.example/users/gone', TRUE, 'joined', 10);
 INSERT INTO tapps (tapp_id, user_id, name, version, manifest, file_path, code_path)
 VALUES ('com.example.a', 10, 'A', '1', '{}', '', ''), ('com.example.a', 0, 'A', '1', '{}', '', '');
-INSERT INTO tapp_ai_cost_ledger (subject_id, owner_id, tapp_id, task_id, source, operation, provider, model, status)
+INSERT INTO ai_cost_ledger (subject_id, owner_id, tapp_id, task_id, source, operation, provider, model, status)
 VALUES (10, 10, 't', 'k', 'agent', 'chat', 'p', 'm', 'ok'), (0, 0, 't', 'k', 'agent', 'chat', 'p', 'm', 'ok');
 "#,
         )
@@ -1029,10 +1041,7 @@ VALUES (10, 10, 't', 'k', 'agent', 'chat', 'p', 'm', 'ok'), (0, 0, 't', 'k', 'ag
             1
         );
         assert_eq!(count("SELECT count(*) AS n FROM tapps").await, 1);
-        assert_eq!(
-            count("SELECT count(*) AS n FROM tapp_ai_cost_ledger").await,
-            1
-        );
+        assert_eq!(count("SELECT count(*) AS n FROM ai_cost_ledger").await, 1);
 
         // Existing DBs: a missing FK is healed after clearing orphans only.
         db.execute_unprepared(
@@ -1063,7 +1072,7 @@ VALUES (10, 10, 't', 'k', 'agent', 'chat', 'p', 'm', 'ok'), (0, 0, 't', 'k', 'ag
         // guest (negative) subjects stay unconstrained.
         let ledger = |subject: i32| {
             format!(
-                "INSERT INTO tapp_ai_cost_ledger (subject_id, owner_id, tapp_id, task_id, \
+                "INSERT INTO ai_cost_ledger (subject_id, owner_id, tapp_id, task_id, \
                  source, operation, provider, model, status) \
                  VALUES ({subject}, 0, 't', 'k', 'agent', 'chat', 'p', 'm', 'ok')"
             )
@@ -1091,7 +1100,7 @@ VALUES (10, 10, 't', 'k', 'agent', 'chat', 'p', 'm', 'ok'), (0, 0, 't', 'k', 'ag
         writer.commit().await.unwrap();
         deleting.await.unwrap().unwrap();
         assert_eq!(
-            count("SELECT count(*) AS n FROM tapp_ai_cost_ledger WHERE subject_id = 11").await,
+            count("SELECT count(*) AS n FROM ai_cost_ledger WHERE subject_id = 11").await,
             0
         );
 
@@ -1111,7 +1120,7 @@ VALUES (10, 10, 't', 'k', 'agent', 'chat', 'p', 'm', 'ok'), (0, 0, 't', 'k', 'ag
         deleter.commit().await.unwrap();
         assert!(writing.await.unwrap().is_err());
         assert_eq!(
-            count("SELECT count(*) AS n FROM tapp_ai_cost_ledger WHERE subject_id = 12").await,
+            count("SELECT count(*) AS n FROM ai_cost_ledger WHERE subject_id = 12").await,
             0
         );
 

@@ -14,12 +14,10 @@ use myriad_module_visibility::{MODULE_VISIBILITY_PREFERENCES_KEY, ModuleVisibili
 
 pub(crate) const SETTINGS_BACKUP_FORMAT: &str = "myriad-settings-backup";
 pub(crate) const SETTINGS_BACKUP_VERSION: u32 = 2;
-pub(crate) const MIN_SETTINGS_BACKUP_VERSION: u32 = 1;
+/// v2 since 0.2.2. Backups carry the product that wrote them from 0.6.1 on
+/// (`product_version`), so a later floor can be a product release.
+pub(crate) const MIN_SETTINGS_BACKUP_VERSION: u32 = 2;
 pub(crate) const MAX_SETTINGS_BACKUP_ENTRIES: usize = 10_000;
-
-pub(crate) fn default_setting_schema_version() -> u32 {
-    1
-}
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SettingDescriptor {
@@ -41,7 +39,6 @@ fn live_setting_descriptor(key: &str) -> Option<SettingDescriptor> {
 pub struct SettingsBackupEntry {
     pub key: String,
     pub value: Value,
-    #[serde(default = "default_setting_schema_version")]
     pub schema_version: u32,
     pub description: Option<String>,
     pub category: Option<String>,
@@ -80,6 +77,9 @@ async fn load_user_locale(db: &DatabaseConnection, user_id: i32) -> Option<Strin
 pub struct SettingsBackup {
     pub format: String,
     pub version: u32,
+    /// The product release that wrote it; absent before 0.6.1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub product_version: Option<String>,
     pub exported_at: String,
     pub contains_secrets: bool,
     pub configurations: Vec<SettingsBackupEntry>,
@@ -142,6 +142,33 @@ fn is_sensitive_configuration_key(key: &str) -> bool {
     crate::services::data_key::is_sensitive_config_key(key)
 }
 
+/// A backup from before tiers were a source and one model: its old rows,
+/// plus old fields its settings snapshot had and the rows did not (a v1
+/// deploy's environment), in the new keys.
+fn legacy_ai_tier_values(backup: &SettingsBackup) -> std::collections::HashMap<String, Value> {
+    use crate::services::config_service::legacy_ai_settings::{is_legacy_key, upgrade};
+    let mut stored: std::collections::HashMap<String, Value> = backup
+        .configurations
+        .iter()
+        .map(|entry| (entry.key.clone(), entry.value.clone()))
+        .collect();
+    for field in &backup.effective_config.ai_config.config_fields {
+        // The snapshot's form named three keys differently.
+        let key = match field.key.as_str() {
+            "provider" => "ai_provider",
+            "lite_provider" => "lite_ai_provider",
+            "pro_provider" => "pro_ai_provider",
+            other => other,
+        };
+        if is_legacy_key(key) && !super::secrets::is_masked_secret_value(&field.value) {
+            stored
+                .entry(key.to_string())
+                .or_insert_with(|| Value::String(field.value.clone()));
+        }
+    }
+    upgrade(&stored)
+}
+
 fn merge_settings_backup_entries(
     backup: &SettingsBackup,
 ) -> std::collections::HashMap<String, SettingsBackupEntry> {
@@ -153,13 +180,72 @@ fn merge_settings_backup_entries(
         .map(|entry| (entry.key.clone(), entry))
         .collect();
 
+    // Validate fake-IP snapshot fields individually in the restore planner.
+    // The strict save projection would reject the entire snapshot for one bad
+    // CIDR, dropping unrelated settings and hiding the invalid key in preview.
+    let mut snapshot = backup.effective_config.clone();
+    snapshot.ui_config.config_fields.retain(|field| {
+        if !matches!(
+            field.key.as_str(),
+            "outbound_fake_ip_ranges" | "allow_rfc2544_benchmark_range"
+        ) {
+            return true;
+        }
+        entries
+            .entry(field.key.clone())
+            .or_insert(SettingsBackupEntry {
+                key: field.key.clone(),
+                value: Value::String(field.value.clone()),
+                schema_version: 1,
+                description: None,
+                category: Some("general".into()),
+                is_encrypted: Some(false),
+                is_public: Some(false),
+            });
+        false
+    });
+
+    // The first version of this PR stored a boolean. Restore it through the
+    // CIDR key so it cannot silently revive after the new list is cleared.
+    if let Some(mut legacy) = entries.remove("allow_rfc2544_benchmark_range") {
+        let enabled = legacy.value.as_bool() == Some(true)
+            || legacy
+                .value
+                .as_str()
+                .is_some_and(|v| v == "true" || v == "1");
+        legacy.key = "outbound_fake_ip_ranges".into();
+        legacy.value = if enabled {
+            json!(["198.18.0.0/15"])
+        } else {
+            json!([])
+        };
+        entries.entry(legacy.key.clone()).or_insert(legacy);
+    }
+
+    // Old text-model settings come back in their new keys; the old keys are
+    // retired and never restored as they are.
+    for (key, value) in legacy_ai_tier_values(backup) {
+        let is_encrypted = is_sensitive_configuration_key(&key);
+        entries.insert(
+            key.clone(),
+            SettingsBackupEntry {
+                key,
+                value,
+                schema_version: 1,
+                description: None,
+                category: Some("general".to_string()),
+                is_encrypted: Some(is_encrypted),
+                is_public: Some(false),
+            },
+        );
+    }
+
     // v1 部署可能从环境变量取值。快照里有、备份行里没有的键在这里补上；
     // 下线键不补。`collect_database_updates` 只发出快照 bag 里实际存在的字段。
-    let extra_updates =
-        collect_database_updates(&backup.effective_config).unwrap_or_else(|error| {
-            tracing::error!(%error, "settings backup could not project effective_config");
-            std::collections::HashMap::new()
-        });
+    let extra_updates = collect_database_updates(&snapshot).unwrap_or_else(|error| {
+        tracing::error!(%error, "settings backup could not project effective_config");
+        std::collections::HashMap::new()
+    });
     for (key, value) in extra_updates {
         let Some(descriptor) = live_setting_descriptor(&key) else {
             continue;
@@ -231,11 +317,20 @@ fn normalize_registered_setting_value(key: &str, value: Value) -> Result<Value, 
     }
 
     match key {
+        "outbound_fake_ip_ranges" => {
+            crate::services::outbound_security::parse_configured_fake_ip_ranges(&value)
+                .map(|ranges| json!(ranges))
+        }
         MODULE_VISIBILITY_PREFERENCES_KEY => {
             normalize::<ModuleVisibilityPreferences>(value, ModuleVisibilityPreferences::normalized)
         }
         HITOKOTO_CONFIG_KEY => normalize::<HitokotoConfig>(value, HitokotoConfig::normalized),
         REPORT_SETTINGS_KEY => normalize::<ReportSettings>(value, ReportSettings::normalized),
+        // Same entry-by-entry read as the live path.
+        crate::services::report_styles::REPORT_STYLES_KEY => {
+            crate::services::report_styles::ReportStylesConfig::from_stored(value)
+                .and_then(|styles| serde_json::to_value(styles).map_err(|e| e.to_string()))
+        }
         "library_source_preferences" => normalize::<crate::api::profile::LibrarySourcePreferences>(
             value,
             crate::api::profile::LibrarySourcePreferences::normalized,
@@ -272,6 +367,18 @@ pub(crate) fn build_settings_restore_plan(backup: &SettingsBackup) -> SettingsRe
             }
             Err(_) => invalid_keys.push(entry_key),
         }
+    }
+    // The portrait style token belongs to the URL it came with: when that
+    // URL fails the policy and is skipped, its token is skipped too, so the
+    // stored URL keeps the stored token and no backup's token is bound to an
+    // origin it was not given for.
+    if invalid_keys.iter().any(|key| key == "merope_persona_url")
+        && let Some(index) = entries
+            .iter()
+            .position(|entry| entry.key == "merope_persona_token")
+    {
+        entries.remove(index);
+        invalid_keys.push("merope_persona_token".to_string());
     }
 
     entries.sort_by(|left, right| left.key.cmp(&right.key));
@@ -452,7 +559,8 @@ pub async fn export_settings(
     let backup = SettingsBackup {
         format: SETTINGS_BACKUP_FORMAT.to_string(),
         version: SETTINGS_BACKUP_VERSION,
-        exported_at: chrono::Utc::now().to_rfc3339(),
+        product_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        exported_at: crate::clock::now().to_rfc3339(),
         contains_secrets: true,
         configurations,
         effective_config,
@@ -540,7 +648,6 @@ async fn bind_restored_media(
     txn: &impl ConnectionTrait,
     entries: &mut [SettingsBackupEntry],
     origins: &[String],
-    legacy: &crate::services::media::LegacyPaths,
 ) -> Result<Vec<UnresolvedRestoredMedia>, crate::services::media::MediaError> {
     let mut unresolved = Vec::new();
     for entry in entries {
@@ -548,12 +655,10 @@ async fn bind_restored_media(
         let raw = text.as_deref().unwrap_or("");
         let (stored, dead) = match entry.key.as_str() {
             key @ ("ui_wallpaper_url" | "site_og_image" | "site_favicon") => {
-                crate::services::media::bind_restored_site_image(txn, key, raw, origins, legacy)
-                    .await?
+                crate::services::media::bind_restored_site_image(txn, key, raw, origins).await?
             }
             "dashboard_layout" => {
-                crate::services::media::bind_restored_dashboard_layout(txn, raw, origins, legacy)
-                    .await?
+                crate::services::media::bind_restored_dashboard_layout(txn, raw, origins).await?
             }
             _ => continue,
         };
@@ -576,33 +681,78 @@ async fn bind_restored_media(
     Ok(unresolved)
 }
 
+/// Settings restore: a restored service URL whose origin differs from the
+/// stored one, with no token in the same backup, clears the stored token.
+pub(crate) async fn bind_restored_persona_style_token(
+    txn: &impl sea_orm::ConnectionTrait,
+    entries: &mut Vec<SettingsBackupEntry>,
+) -> Result<(), sea_orm::DbErr> {
+    let Some(url) = entries
+        .iter()
+        .find(|entry| entry.key == "merope_persona_url")
+        .map(|entry| entry.value.as_str().unwrap_or_default().to_string())
+    else {
+        return Ok(());
+    };
+    if entries
+        .iter()
+        .any(|entry| entry.key == "merope_persona_token")
+    {
+        return Ok(());
+    }
+    let current: Option<String> = txn
+        .query_one_raw(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT value #>> '{}' AS url FROM configurations WHERE key = 'merope_persona_url'"
+                .to_string(),
+        ))
+        .await?
+        .and_then(|row| row.try_get::<Option<String>>("", "url").ok().flatten());
+    if let Some(cleared) = crate::services::persona_style::token_after_url_change(current.as_deref(), Some(&url), None) {
+        entries.push(SettingsBackupEntry {
+            key: "merope_persona_token".into(),
+            value: serde_json::json!(cleared),
+            schema_version: 1,
+            description: None,
+            category: None,
+            is_encrypted: Some(true),
+            is_public: Some(false),
+        });
+    }
+    Ok(())
+}
+
 /// Write restored settings in the caller's transaction, media bindings included.
 /// Returns the local media citations left unresolved.
 pub(crate) async fn write_restored_configurations(
     txn: &impl ConnectionTrait,
     mut entries: Vec<SettingsBackupEntry>,
     origins: &[String],
-    legacy: &crate::services::media::LegacyPaths,
 ) -> Result<Vec<UnresolvedRestoredMedia>, RestoreWriteError> {
     // Entries come from `build_settings_restore_plan`, which already dropped
     // settings failing their save policy; nothing here publishes those.
-    let unresolved = bind_restored_media(txn, &mut entries, origins, legacy)
+    // A restored portrait style service URL of another origin, without its
+    // token in the same backup, clears the stored token: the token is bound
+    // to the origin it was given for.
+    bind_restored_persona_style_token(txn, &mut entries).await?;
+    let unresolved = bind_restored_media(txn, &mut entries, origins)
         .await
         .map_err(RestoreWriteError::Media)?;
+    let now = crate::clock::now();
     for entry in entries {
         txn.execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
             r#"
                 INSERT INTO configurations
                     (key, value, description, category, is_encrypted, is_public, created_at, updated_at)
-                VALUES ($1, $2, $3, $4, $5, $6, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                VALUES ($1, $2, $3, $4, $5, $6, $7::timestamptz, $7::timestamptz)
                 ON CONFLICT (key) DO UPDATE SET
                     value = EXCLUDED.value,
                     description = COALESCE(EXCLUDED.description, configurations.description),
                     category = COALESCE(EXCLUDED.category, configurations.category),
                     is_encrypted = COALESCE(EXCLUDED.is_encrypted, configurations.is_encrypted),
                     is_public = COALESCE(EXCLUDED.is_public, configurations.is_public),
-                    updated_at = CURRENT_TIMESTAMP
+                    updated_at = $7::timestamptz
             "#,
             vec![
                 entry.key.clone().into(),
@@ -614,6 +764,7 @@ pub(crate) async fn write_restored_configurations(
                 entry.category.into(),
                 entry.is_encrypted.into(),
                 entry.is_public.into(),
+                now.into(),
             ],
         ))
         .await?;
@@ -654,10 +805,8 @@ pub async fn restore_settings(
         .notification_preferences
         .normalized();
 
-    // Same origin set as saving the wallpaper and the media upgrade backfill.
-    let origins = crate::services::media::upgrade::configured_origins().await;
-    let legacy =
-        crate::services::media::LegacyPaths::from_data_paths(crate::services::data_paths::paths());
+    // Same origin set as saving the wallpaper.
+    let origins = crate::services::media::configured_origins().await;
     let transaction = match db.begin().await {
         Ok(transaction) => transaction,
         Err(error) => {
@@ -676,14 +825,14 @@ pub async fn restore_settings(
         RestoreWriteError,
     > = async {
         let unresolved =
-            write_restored_configurations(&transaction, entries, &origins, &legacy).await?;
+            write_restored_configurations(&transaction, entries, &origins).await?;
 
         let notification_value = serde_json::to_value(&notification_preferences)
             .map_err(|error| sea_orm::DbErr::Custom(error.to_string()))?;
         let update_result = transaction
             .execute_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
-                "UPDATE users SET notification_preferences = $1, locale = COALESCE($3, locale), updated_at = CURRENT_TIMESTAMP WHERE id = $2",
+                "UPDATE users SET notification_preferences = $1, locale = COALESCE($3, locale), updated_at = $4::timestamptz WHERE id = $2",
                 vec![
                     notification_value.into(),
                     user_id.into(),
@@ -694,6 +843,7 @@ pub async fn restore_settings(
                         .and_then(crate::api::reports::locale::parse_stored_ui_locale)
                         .map(|value| value.to_string())
                         .into(),
+                    crate::clock::now().into(),
                 ],
             ))
             .await?;
@@ -745,11 +895,9 @@ pub async fn restore_settings(
 
     // The configuration just proven to load inside the committed transaction.
     // Same Arc as AppState.dynamic_config after from_shared — write via State.
-    let cadence = new_config.site_seo_review_cadence.clone();
-    *dynamic_config.write().await = new_config;
+    crate::services::config_service::install_dynamic_config(&dynamic_config, new_config).await;
     crate::services::http_client::reload_global_client().await;
     crate::services::oauth::registry::REGISTRY.reload().await;
-    crate::services::agent::heartbeat::sync_seo_review_cadence(&cadence).await;
 
     if let Err(error) = reconcile_platform_auto_refresh(&db).await {
         tracing::error!(
@@ -785,13 +933,14 @@ mod settings_backup_tests {
     use super::*;
     use crate::api::config::{
         AiConfig, ConfigField, ConfigResponse, MODULE_VISIBILITY_PREFERENCES_KEY,
-        PlatformAutoFetchConfig, PlatformConfig, collect_database_updates, db_or_env_clearable,
-        deploy_env_key, is_masked_secret_value, normalize_music_playlist_id,
-        platform_configured_flags, public_ui_config_value, sanitize_google_site_verification,
+        PlatformAutoFetchConfig, PlatformConfig, collect_database_updates, deploy_env_key,
+        is_masked_secret_value, normalize_music_playlist_id, sanitize_google_site_verification,
         sanitize_http_base_url, sanitize_proxy_url, sanitize_site_favicon_url,
         sanitize_site_og_image_url, sanitize_umami_script_url, sanitize_wallpaper_url,
         should_write_env_field, update_env_var,
     };
+    use crate::services::config_service::public_ui_config_value;
+    use crate::services::platform_id::platform_configured_flags;
 
     fn empty_config() -> ConfigResponse {
         ConfigResponse::default()
@@ -801,6 +950,7 @@ mod settings_backup_tests {
         SettingsBackup {
             format: SETTINGS_BACKUP_FORMAT.to_string(),
             version: SETTINGS_BACKUP_VERSION,
+            product_version: None,
             exported_at: "2026-01-01T00:00:00Z".to_string(),
             contains_secrets: true,
             configurations,
@@ -848,24 +998,12 @@ mod settings_backup_tests {
         backup.version = MIN_SETTINGS_BACKUP_VERSION;
         assert!(validate_settings_backup(&backup).is_ok());
 
+        // v1 (before 0.2.2) is below the floor.
+        backup.version = 1;
+        assert!(validate_settings_backup(&backup).is_err());
+
         backup.version = SETTINGS_BACKUP_VERSION + 1;
         assert!(validate_settings_backup(&backup).is_err());
-    }
-
-    #[test]
-    fn deserializes_v1_entries_without_per_setting_schema_version() {
-        let mut value = serde_json::to_value(backup_with_entries(vec![entry("github_enabled")]))
-            .expect("backup should serialize");
-        value["version"] = json!(MIN_SETTINGS_BACKUP_VERSION);
-        value["configurations"][0]
-            .as_object_mut()
-            .expect("entry should be an object")
-            .remove("schema_version");
-
-        let backup: SettingsBackup =
-            serde_json::from_value(value).expect("v1 backup should deserialize");
-        assert_eq!(backup.configurations[0].schema_version, 1);
-        assert!(validate_settings_backup(&backup).is_ok());
     }
 
     #[test]
@@ -954,6 +1092,61 @@ mod settings_backup_tests {
     }
 
     #[test]
+    fn an_old_backup_restores_its_text_models_in_the_new_keys() {
+        let value = |key: &str, value: Value| SettingsBackupEntry {
+            value,
+            ..entry(key)
+        };
+        let mut backup = backup_with_entries(vec![
+            value("ai_provider", json!("openai")),
+            value("openai_model", json!("minimax/minimax-m3")),
+            value("openai_base_url", json!("https://openrouter.ai/api/v1")),
+            value("lite_enabled", json!(true)),
+            value("lite_openai_model", json!("qwen3.8-omni-flash")),
+            value("lite_ai_source", json!("dashscope")),
+            value("lite_judge_model", json!("openai/gpt-6-luna")),
+        ]);
+        // A v1 deploy's key came from its environment: only in the snapshot.
+        backup.effective_config.ai_config.config_fields = vec![ConfigField {
+            key: "openai_api_key".to_string(),
+            value: "sk-or-env".to_string(),
+            ..Default::default()
+        }];
+        let plan = build_settings_restore_plan(&backup);
+        let restored = |key: &str| {
+            plan.entries
+                .iter()
+                .find(|entry| entry.key == key)
+                .map(|entry| entry.value.clone())
+        };
+        assert_eq!(restored("ai_model"), Some(json!("minimax/minimax-m3")));
+        assert_eq!(restored("ai_source"), Some(json!("openrouter")));
+        assert_eq!(restored("lite_ai_model"), Some(json!("qwen3.8-omni-flash")));
+        assert_eq!(restored("lite_ai_source"), Some(json!("dashscope")));
+        assert_eq!(
+            restored("aux_judge_model"),
+            Some(json!("openai/gpt-6-luna"))
+        );
+        assert_eq!(
+            restored("provider_openrouter_api_key"),
+            Some(json!("sk-or-env"))
+        );
+        // The old keys themselves are not written back.
+        for old in [
+            "ai_provider",
+            "openai_model",
+            "lite_enabled",
+            "lite_openai_model",
+        ] {
+            assert_eq!(restored(old), None, "{old}");
+            assert!(
+                plan.preview.ignored_keys.iter().any(|key| key == old),
+                "{old}"
+            );
+        }
+    }
+
+    #[test]
     fn restore_plan_writes_unknown_live_keys_and_counts_preserve_from_current() {
         let backup = backup_with_entries(vec![
             entry("github_enabled"),
@@ -1017,6 +1210,41 @@ mod settings_backup_tests {
         assert_eq!(modules.get("library"), Some(&json!("admin")));
         assert!(modules.contains_key("phantasi"));
         assert!(!modules.contains_key("removed_module"));
+    }
+
+    #[test]
+    fn restore_plan_reads_report_styles_back_like_the_live_read() {
+        use crate::services::report_styles::{REPORT_STYLES_KEY, ReportStylesConfig};
+        let mut styles = entry(REPORT_STYLES_KEY);
+        styles.value = json!({
+            "current": "mine",
+            "custom": [{
+                "id": "mine",
+                "name": "我的",
+                "voice": "owner",
+                "tone": "x".repeat(260),
+                "length": "short",
+                "chapters": ["taste", "taste", "epilogue"],
+                "avoid": ["宝藏"]
+            }]
+        });
+        let mut broken = entry(REPORT_STYLES_KEY);
+        broken.value = json!({ "custom": "nope" });
+
+        let plan = build_settings_restore_plan(&backup_with_entries(vec![styles]));
+        let restored: ReportStylesConfig =
+            serde_json::from_value(plan.entries[0].value.clone()).unwrap();
+        assert_eq!(restored.current, "mine");
+        assert_eq!(restored.custom[0].tone.chars().count(), 200);
+        assert_eq!(restored.custom[0].chapters, vec!["taste".to_string()]);
+        assert_eq!(
+            crate::services::report_styles::parse_stored_styles(plan.entries[0].value.clone()),
+            restored
+        );
+
+        let plan = build_settings_restore_plan(&backup_with_entries(vec![broken]));
+        assert!(plan.entries.is_empty());
+        assert_eq!(plan.preview.invalid_keys, vec![REPORT_STYLES_KEY]);
     }
 
     #[test]
@@ -1172,6 +1400,32 @@ mod settings_backup_tests {
     }
 
     #[test]
+    fn saves_qq_group_switch_and_normalized_allowlist() {
+        let mut config = empty_config();
+        config.ai_config.config_fields = vec![
+            ui_field("qq_bot_groups_enabled", "true"),
+            ui_field("qq_bot_group_ids", " group-b，group-a group-b "),
+        ];
+        let set = collect_database_updates(&config).expect("valid config");
+        assert_eq!(set.get("qq_bot_groups_enabled"), Some(&json!(true)));
+        assert_eq!(set.get("qq_bot_group_ids"), Some(&json!("group-a,group-b")));
+
+        config.ai_config.config_fields = vec![ui_field("qq_bot_group_ids", "group-a,<bad>")];
+        assert!(
+            collect_database_updates(&config).is_err(),
+            "a malformed group id must not save as a list that silently misses a group"
+        );
+
+        config.ai_config.config_fields = vec![
+            ui_field("qq_bot_groups_enabled", "false"),
+            ui_field("qq_bot_group_ids", ""),
+        ];
+        let cleared = collect_database_updates(&config).expect("valid config");
+        assert_eq!(cleared.get("qq_bot_groups_enabled"), Some(&json!(false)));
+        assert_eq!(cleared.get("qq_bot_group_ids"), Some(&json!("")));
+    }
+
+    #[test]
     fn saves_feishu_bot_write_only_credentials() {
         let mut config = empty_config();
         config.ai_config.config_fields = vec![
@@ -1209,6 +1463,70 @@ mod settings_backup_tests {
         assert_eq!(cleared.get("feishu_bot_enabled"), Some(&json!(false)));
         assert_eq!(cleared.get("feishu_bot_app_id"), Some(&json!("")));
         assert_eq!(cleared.get("feishu_bot_app_secret"), Some(&Value::Null));
+    }
+
+    /// OneBot's URL is routing information (readable back, clearable), while the
+    /// access token is a write-only secret: a mask keeps it, an empty clears it.
+    #[test]
+    fn saves_onebot_routable_url_and_write_only_token() {
+        let mut config = empty_config();
+        config.ai_config.config_fields = vec![
+            ui_field("onebot_bot_enabled", "true"),
+            ui_field("onebot_bot_groups_enabled", "true"),
+            ui_field("onebot_bot_group_ids", "777， 555 555"),
+            ui_field("onebot_bot_ws_url", "ws://127.0.0.1:3001"),
+            ui_field("onebot_bot_access_token", "ob-secret-value"),
+        ];
+        let set = collect_database_updates(&config).expect("valid config");
+        assert_eq!(set.get("onebot_bot_group_ids"), Some(&json!("555,777")));
+        assert_eq!(set.get("onebot_bot_enabled"), Some(&json!(true)));
+        assert_eq!(set.get("onebot_bot_groups_enabled"), Some(&json!(true)));
+        assert_eq!(
+            set.get("onebot_bot_ws_url"),
+            Some(&json!("ws://127.0.0.1:3001"))
+        );
+        assert_eq!(
+            set.get("onebot_bot_access_token"),
+            Some(&json!("ob-secret-value"))
+        );
+
+        config.ai_config.config_fields = vec![
+            ui_field("onebot_bot_enabled", "true"),
+            ui_field("onebot_bot_ws_url", "ws://127.0.0.1:3001"),
+            ui_field("onebot_bot_access_token", "••••••••"),
+        ];
+        let masked = collect_database_updates(&config).expect("valid config");
+        assert_eq!(masked.get("onebot_bot_enabled"), Some(&json!(true)));
+        assert_eq!(
+            masked.get("onebot_bot_ws_url"),
+            Some(&json!("ws://127.0.0.1:3001"))
+        );
+        assert!(
+            !masked.contains_key("onebot_bot_access_token"),
+            "mask must keep the stored token"
+        );
+
+        config.ai_config.config_fields = vec![ui_field("onebot_bot_group_ids", "555, abc")];
+        assert!(
+            collect_database_updates(&config).is_err(),
+            "a typo must not save as a list that silently misses a group"
+        );
+
+        config.ai_config.config_fields = vec![
+            ui_field("onebot_bot_enabled", "false"),
+            ui_field("onebot_bot_group_ids", ""),
+            ui_field("onebot_bot_ws_url", ""),
+            ui_field("onebot_bot_access_token", ""),
+        ];
+        let cleared = collect_database_updates(&config).expect("valid config");
+        assert_eq!(cleared.get("onebot_bot_group_ids"), Some(&json!("")));
+        assert_eq!(cleared.get("onebot_bot_enabled"), Some(&json!(false)));
+        assert_eq!(
+            cleared.get("onebot_bot_ws_url"),
+            Some(&json!("")),
+            "the URL is clearable, not sealed"
+        );
+        assert_eq!(cleared.get("onebot_bot_access_token"), Some(&Value::Null));
     }
 
     #[test]
@@ -1280,41 +1598,6 @@ mod settings_backup_tests {
     }
 
     #[test]
-    fn saves_agora_realtime_talk_fields() {
-        let mut config = empty_config();
-        config.ai_config.config_fields = vec![
-            ui_field("agora_convo_enabled", "true"),
-            ui_field("agora_app_id", "970ca35de60c44645bbae8a215061b33"),
-            ui_field("agora_api_base", "https://api.agora.io/cn"),
-        ];
-        let updates = collect_database_updates(&config).expect("valid config");
-        assert_eq!(updates.get("agora_convo_enabled"), Some(&json!(true)));
-        assert_eq!(
-            updates.get("agora_app_id"),
-            Some(&json!("970ca35de60c44645bbae8a215061b33"))
-        );
-        assert_eq!(
-            updates.get("agora_api_base"),
-            Some(&json!("https://api.agora.io/cn"))
-        );
-    }
-
-    #[test]
-    fn saving_vendors_without_agora_clears_legacy_realtime_talk() {
-        let mut config = empty_config();
-        config.ai_config.config_fields = vec![ui_field(
-            "ai_vendor_sources",
-            r#"[{"slug":"openai","kind":"openai","display_name":"OpenAI","enabled":true}]"#,
-        )];
-        let updates = collect_database_updates(&config).expect("valid config");
-        assert_eq!(updates.get("agora_convo_enabled"), Some(&json!(false)));
-        assert_eq!(updates.get("agora_app_id"), Some(&json!("")));
-        assert_eq!(updates.get("agora_app_certificate"), Some(&json!("")));
-        assert_eq!(updates.get("agora_customer_id"), Some(&json!("")));
-        assert_eq!(updates.get("agora_customer_secret"), Some(&json!("")));
-    }
-
-    #[test]
     fn tripo_config_is_independent_clamped_and_keeps_masked_key() {
         let mut config = empty_config();
         config.tripo_config.config_fields = vec![
@@ -1381,6 +1664,124 @@ mod settings_backup_tests {
         config.ui_config.config_fields = vec![ui_field("precise_location_enabled", "false")];
         let off = collect_database_updates(&config).expect("valid config");
         assert_eq!(off.get("precise_location_enabled"), Some(&json!(false)));
+    }
+
+    #[test]
+    fn ui_fake_ip_cidrs_persist_normalized_arrays_and_can_be_cleared() {
+        let mut config = empty_config();
+        config.ui_config.config_fields = vec![ui_field(
+            "outbound_fake_ip_ranges",
+            "198.19.1.2/15, fdfe:dcba:9876::1/48\n198.18.0.0/15",
+        )];
+        let on = collect_database_updates(&config).expect("valid config");
+        assert_eq!(
+            on.get("outbound_fake_ip_ranges"),
+            Some(&json!(["198.18.0.0/15", "fdfe:dcba:9876::/48"]))
+        );
+
+        config.ui_config.config_fields = vec![ui_field("outbound_fake_ip_ranges", "")];
+        let off = collect_database_updates(&config).expect("valid config");
+        assert_eq!(off.get("outbound_fake_ip_ranges"), Some(&json!([])));
+
+        for invalid in ["198.18.0.0/15,bad", "127.0.0.0/8", "0.0.0.0/0", "fe80::/10"] {
+            config.ui_config.config_fields = vec![ui_field("outbound_fake_ip_ranges", invalid)];
+            assert!(
+                collect_database_updates(&config).is_err(),
+                "accepted {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn backup_fake_ip_ranges_use_the_same_validation_as_the_settings_form() {
+        assert_eq!(
+            super::normalize_registered_setting_value(
+                "outbound_fake_ip_ranges",
+                json!(["198.19.1.2/15", "fdfe:dcba:9876::1/48"])
+            )
+            .unwrap(),
+            json!(["198.18.0.0/15", "fdfe:dcba:9876::/48"])
+        );
+        for invalid in [
+            json!(["198.18.0.0/15", "::/0"]),
+            json!([false]),
+            json!(true),
+        ] {
+            assert!(
+                super::normalize_registered_setting_value("outbound_fake_ip_ranges", invalid)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn restore_plan_migrates_legacy_fake_ip_and_preserves_explicit_cidr_policy() {
+        let legacy = entry("allow_rfc2544_benchmark_range");
+        let plan = build_settings_restore_plan(&backup_with_entries(vec![legacy.clone()]));
+        assert_eq!(plan.entries.len(), 1);
+        assert_eq!(plan.entries[0].key, "outbound_fake_ip_ranges");
+        assert_eq!(plan.entries[0].value, json!(["198.18.0.0/15"]));
+
+        for value in [json!([]), json!(["fdfe:dcba:9876::/48"])] {
+            let plan = build_settings_restore_plan(&backup_with_entries(vec![
+                legacy.clone(),
+                SettingsBackupEntry {
+                    value: value.clone(),
+                    ..entry("outbound_fake_ip_ranges")
+                },
+            ]));
+            assert_eq!(plan.entries.len(), 1);
+            assert_eq!(plan.entries[0].value, value);
+        }
+        let invalid = build_settings_restore_plan(&backup_with_entries(vec![
+            legacy,
+            SettingsBackupEntry {
+                value: json!(["198.18.0.0/15", "::/0"]),
+                ..entry("outbound_fake_ip_ranges")
+            },
+        ]));
+        assert!(invalid.entries.is_empty());
+        assert_eq!(invalid.preview.invalid_keys, ["outbound_fake_ip_ranges"]);
+    }
+
+    #[test]
+    fn restore_snapshot_invalid_fake_ip_keeps_other_settings_and_reports_the_key() {
+        let mut backup = backup_with_entries(vec![]);
+        backup.effective_config.ui_config.config_fields = vec![
+            ui_field("outbound_fake_ip_ranges", "198.18.0.0/15, ::/0"),
+            ui_field("site_title", "Restored title"),
+        ];
+        let plan = build_settings_restore_plan(&backup);
+        assert!(
+            plan.entries
+                .iter()
+                .any(|entry| entry.key == "site_title" && entry.value == json!("Restored title"))
+        );
+        assert!(
+            !plan
+                .entries
+                .iter()
+                .any(|entry| entry.key == "outbound_fake_ip_ranges")
+        );
+        assert_eq!(plan.preview.invalid_keys, ["outbound_fake_ip_ranges"]);
+    }
+
+    #[test]
+    fn restore_snapshot_fake_ip_migrates_legacy_and_honors_explicit_empty_cidrs() {
+        let mut backup = backup_with_entries(vec![]);
+        backup.effective_config.ui_config.config_fields =
+            vec![ui_field("allow_rfc2544_benchmark_range", "true")];
+        let legacy = build_settings_restore_plan(&backup);
+        assert_eq!(legacy.entries.len(), 1);
+        assert_eq!(legacy.entries[0].key, "outbound_fake_ip_ranges");
+        assert_eq!(legacy.entries[0].value, json!(["198.18.0.0/15"]));
+
+        backup.configurations = vec![entry("allow_rfc2544_benchmark_range")];
+        backup.effective_config.ui_config.config_fields =
+            vec![ui_field("outbound_fake_ip_ranges", "")];
+        let cleared = build_settings_restore_plan(&backup);
+        assert_eq!(cleared.entries.len(), 1);
+        assert_eq!(cleared.entries[0].value, json!([]));
     }
 
     #[test]
@@ -1602,6 +2003,56 @@ mod settings_backup_tests {
         );
     }
 
+    /// A restored portrait style URL that fails the policy is skipped, and
+    /// the token that came with it is skipped too: the stored pair stays as
+    /// it was, and the preview names both.
+    #[test]
+    fn restore_plan_skips_the_style_token_with_a_style_url_failing_the_policy() {
+        let plan_for = |url: &str| {
+            build_settings_restore_plan(&backup_with_entries(vec![
+                SettingsBackupEntry {
+                    value: json!(url),
+                    ..entry("merope_persona_url")
+                },
+                SettingsBackupEntry {
+                    value: json!("restored-token-0123456789"),
+                    ..entry("merope_persona_token")
+                },
+            ]))
+        };
+        for refused in [
+            "http://169.254.169.254",
+            "http://[fd00:ec2::254]",
+            "http://persona.example.com",
+        ] {
+            let plan = plan_for(refused);
+            assert!(
+                !plan
+                    .entries
+                    .iter()
+                    .any(|e| e.key.starts_with("merope_persona_")),
+                "{refused}"
+            );
+            assert_eq!(
+                plan.preview.invalid_keys,
+                vec!["merope_persona_token", "merope_persona_url"],
+                "{refused}"
+            );
+        }
+        let plan = plan_for("https://persona.example.com/");
+        assert_eq!(
+            plan.entries
+                .iter()
+                .filter(|e| e.key.starts_with("merope_persona_"))
+                .map(|e| (e.key.as_str(), e.value.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("merope_persona_token", json!("restored-token-0123456789")),
+                ("merope_persona_url", json!("https://persona.example.com")),
+            ]
+        );
+    }
+
     #[test]
     fn restore_plan_marks_url_settings_failing_the_save_policy_invalid() {
         /// Restored value, or `None` when the plan skips the setting as invalid.
@@ -1795,24 +2246,6 @@ mod settings_backup_tests {
     }
 
     #[test]
-    fn clearable_db_empty_wins_over_env_fallback() {
-        // UI clear writes Some(""); that must not be treated as "missing → env".
-        assert_eq!(
-            db_or_env_clearable(Some(String::new()), "GA_MEASUREMENT_ID", ""),
-            ""
-        );
-        assert_eq!(
-            db_or_env_clearable(Some("G-ABC".into()), "GA_MEASUREMENT_ID", ""),
-            "G-ABC"
-        );
-        // None = never set; may use env (unset here → default).
-        assert_eq!(
-            db_or_env_clearable(None, "MYRIAD_TEST_UNSET_ENV_KEY_XYZ", "fallback"),
-            "fallback"
-        );
-    }
-
-    #[test]
     fn ui_empty_base_url_does_not_overwrite() {
         let mut config = empty_config();
         config.ui_config.config_fields = vec![ui_field("base_url", "")];
@@ -1862,7 +2295,6 @@ mod settings_backup_tests {
         // quotas are not (an empty quota must not be written as a cleared secret).
         assert!(!should_write_env_field("agora_app_certificate", ""));
         assert!(should_write_env_field("user_ai_daily_tokens", ""));
-        assert!(should_write_env_field("openai_max_tokens", ""));
     }
 
     #[test]
@@ -1989,19 +2421,6 @@ mod settings_backup_tests {
         assert_eq!(updates.get("steam_id"), Some(&json!(null)));
         assert_eq!(updates.get("psn_online_id"), Some(&json!(null)));
         assert_eq!(updates.get("psn_npsso"), Some(&json!(null)));
-    }
-
-    #[test]
-    fn platform_resolve_prefers_explicit_empty_db_over_env() {
-        let env_key = "MYRIAD_TEST_PLATFORM_RESOLVE_EMPTY";
-        unsafe { std::env::set_var(env_key, "stale-from-env") };
-        assert_eq!(db_or_env_clearable(Some(String::new()), env_key, ""), "");
-        assert_eq!(db_or_env_clearable(None, env_key, ""), "stale-from-env");
-        assert_eq!(
-            db_or_env_clearable(Some("from-db".to_string()), env_key, ""),
-            "from-db"
-        );
-        unsafe { std::env::remove_var(env_key) };
     }
 
     #[test]

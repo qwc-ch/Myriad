@@ -118,6 +118,22 @@ fn parse_subject(claims: &mut Claims) -> Result<AuthSubject, Box<Response>> {
     Ok(subject)
 }
 
+/// How far `exp` may be past, as `jsonwebtoken` allows by default.
+const SESSION_LEEWAY_SECS: i64 = 60;
+
+/// Signature and the claims' shape; `exp` is checked against the site's
+/// clock ([`session_expired`]), not this host's.
+fn session_validation() -> Validation {
+    let mut validation = Validation::default();
+    validation.validate_exp = false;
+    validation
+}
+
+/// A session whose `exp` is past at `now` (the site's clock, seconds).
+fn session_expired(exp: i64, now: i64) -> bool {
+    exp < now - SESSION_LEEWAY_SECS
+}
+
 /// Build claims for a durable user session (login / register / password reissue).
 pub fn mint_session_claims(
     user_id: i32,
@@ -126,7 +142,7 @@ pub fn mint_session_claims(
     is_owner: bool,
     token_version: i64,
 ) -> Claims {
-    let now = chrono::Utc::now().timestamp();
+    let now = crate::clock::now().timestamp();
     Claims {
         sub: user_id.to_string(),
         username: username.into(),
@@ -242,12 +258,42 @@ enum AuthLoadSlot {
     Waiter(watch::Receiver<()>),
 }
 
+#[cfg(not(test))]
 fn auth_cache() -> &'static StdMutex<AuthCache> {
     AUTH_CACHE.get_or_init(|| StdMutex::new(AuthCache::default()))
 }
 
+#[cfg(not(test))]
 fn auth_cache_inflight() -> &'static StdMutex<HashMap<i32, Arc<watch::Sender<()>>>> {
     AUTH_CACHE_INFLIGHT.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+/// Under test: the thread's own snapshots, or the process-wide ones the
+/// site runs on while the thread is on them (`principal` module docs).
+#[cfg(test)]
+fn auth_cache() -> &'static StdMutex<AuthCache> {
+    thread_local! {
+        static OWN: &'static StdMutex<AuthCache> = Box::leak(Box::default());
+    }
+    if crate::services::principal::process_wide::on() {
+        AUTH_CACHE.get_or_init(|| StdMutex::new(AuthCache::default()))
+    } else {
+        OWN.with(|own| *own)
+    }
+}
+
+/// Under test: as [`auth_cache`].
+#[cfg(test)]
+fn auth_cache_inflight() -> &'static StdMutex<HashMap<i32, Arc<watch::Sender<()>>>> {
+    thread_local! {
+        static OWN: &'static StdMutex<HashMap<i32, Arc<watch::Sender<()>>>> =
+            Box::leak(Box::default());
+    }
+    if crate::services::principal::process_wide::on() {
+        AUTH_CACHE_INFLIGHT.get_or_init(|| StdMutex::new(HashMap::new()))
+    } else {
+        OWN.with(|own| *own)
+    }
 }
 
 /// Read a cache entry, returning `Some(None)` for a cached missing account and
@@ -600,12 +646,12 @@ pub fn record_user_presence(claims: &Claims, db: DatabaseConnection) {
                 DatabaseBackend::Postgres,
                 "UPDATE users SET \
                      online_seconds = online_seconds + CASE \
-                         WHEN last_seen_at IS NOT NULL AND NOW() - last_seen_at <= make_interval(secs => $2) \
-                         THEN EXTRACT(EPOCH FROM (NOW() - last_seen_at))::BIGINT \
+                         WHEN last_seen_at IS NOT NULL AND $3::timestamptz - last_seen_at <= make_interval(secs => $2) \
+                         THEN EXTRACT(EPOCH FROM ($3::timestamptz - last_seen_at))::BIGINT \
                          ELSE 0 END, \
-                     last_seen_at = NOW() \
+                     last_seen_at = $3::timestamptz \
                  WHERE id = $1",
-                [user_id.into(), PRESENCE_SESSION_GAP_SECS.into()],
+                [user_id.into(), PRESENCE_SESSION_GAP_SECS.into(), crate::clock::now().into()],
             ))
             .await;
         if let Err(e) = result {
@@ -974,7 +1020,7 @@ pub(crate) async fn revalidate_bound_claims(
     claims: &Claims,
     db: &DatabaseConnection,
 ) -> Result<Claims, Box<Response>> {
-    if claims.exp <= chrono::Utc::now().timestamp() {
+    if claims.exp <= crate::clock::now().timestamp() {
         return Err(unauthorized_session_response());
     }
     let mut claims = claims.clone();
@@ -1018,9 +1064,9 @@ pub async fn bump_token_version(
     let row = db
         .query_one_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            "UPDATE users SET token_version = COALESCE(token_version, 0) + 1, updated_at = NOW() \
+            "UPDATE users SET token_version = COALESCE(token_version, 0) + 1, updated_at = $3::timestamptz \
              WHERE id = $1 AND COALESCE(token_version, 0)::BIGINT = $2 RETURNING token_version",
-            [user_id.into(), expected_version.into()],
+            [user_id.into(), expected_version.into(), crate::clock::now().into()],
         ))
         .await?;
     let new_version = row.map(|r| row_session_epoch(&r)).transpose()?;
@@ -1078,7 +1124,7 @@ fn verify_guest_session(secret: &[u8], token: &str) -> Option<String> {
 /// Stable negative subject id for a browser guest session.
 ///
 /// ## Capacity / collision bound
-/// Postgres `tapp_runtime_registry.subject_id` (and related columns) are
+/// Postgres `runtime_registry.subject_id` (and related columns) are
 /// `INTEGER`, so the id must fit in signed 32-bit. We use the full negative
 /// `i32` range `i32::MIN ..= -1` (~2³¹ values). Birthday bound for ~50%
 /// collision probability among *distinct concurrent guest sessions* is on the
@@ -1161,8 +1207,8 @@ pub async fn optional_auth_middleware(
                 username: format!("guest:{}", &session_id[..8]),
                 is_admin: false,
                 is_owner: false,
-                exp: chrono::Utc::now().timestamp() + GUEST_SESSION_MAX_AGE,
-                iat: chrono::Utc::now().timestamp(),
+                exp: crate::clock::now().timestamp() + GUEST_SESSION_MAX_AGE,
+                iat: crate::clock::now().timestamp(),
                 tv: 0,
                 subject: Some(AuthSubject(guest_id)),
             }
@@ -1227,8 +1273,16 @@ pub(crate) fn verify_signed(token: &str) -> Result<Claims, Box<Response>> {
     let token_data = decode::<Claims>(
         token,
         &DecodingKey::from_secret(jwt_secret.as_bytes()),
-        &Validation::default(),
+        &session_validation(),
     )
+    .map_err(|e| e.to_string())
+    .and_then(|data| {
+        if session_expired(data.claims.exp, crate::clock::now().timestamp()) {
+            Err("expired by the site's clock".to_string())
+        } else {
+            Ok(data)
+        }
+    })
     .map_err(|e| {
         tracing::debug!("Invalid JWT token: {:?}", e);
         Box::new(
@@ -1368,6 +1422,18 @@ async fn clear_invalid_cookie_response(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_session_expires_by_the_sites_clock() {
+        let now = 1_761_200_000;
+        assert!(!super::session_expired(now + 3600, now));
+        assert!(!super::session_expired(now - 60, now), "leeway");
+        assert!(super::session_expired(now - 61, now));
+        // The signature is still checked; only exp moved to the site's clock.
+        let validation = super::session_validation();
+        assert!(!validation.validate_exp);
+        assert!(validation.required_spec_claims.contains("exp"));
+    }
+
+    #[test]
     fn admin_recheck_requires_positive_subject() {
         let src = include_str!("auth.rs");
         let body = src
@@ -1454,7 +1520,7 @@ mod tests {
     #[tokio::test]
     async fn session_epoch_decodes_strictly() {
         use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
-        let Ok(url) = std::env::var("MYRIAD_MEDIA_TEST_DATABASE_URL") else {
+        let Some(url) = crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"]) else {
             return;
         };
         let db = sea_orm::Database::connect(url).await.unwrap();
@@ -1659,8 +1725,29 @@ mod tests {
     }
 
     #[test]
+    fn fixed_hs256_session_token_stays_wire_compatible() {
+        // Signed independently with HMAC-SHA256, before choosing a JWT provider.
+        let legacy = concat!(
+            "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJzdWIiOiI0MiIsInVzZXJuYW1lIjoibGVnYWN5LXN",
+            "lc3Npb24iLCJpc19hZG1pbiI6dHJ1ZSwiaXNfb3duZXIiOmZhbHNlLCJleHAiOjQxMDI0NDQ4MDAsIml",
+            "hdCI6MTcwMDAwMDAwMCwidHYiOjd9.4ukAEW1qKx70z0DMNpfu5-oLj-R53WnifR7KVlCaOE8",
+        );
+        let verified = jsonwebtoken::decode::<super::Claims>(
+            legacy,
+            &jsonwebtoken::DecodingKey::from_secret(TEST_JWT_SECRET.as_bytes()),
+            &jsonwebtoken::Validation::default(),
+        )
+        .expect("legacy session signature");
+        assert_eq!(verified.claims.sub, "42");
+        assert_eq!(verified.claims.username, "legacy-session");
+        assert!(verified.claims.is_admin);
+        assert!(!verified.claims.is_owner);
+        assert_eq!(verified.claims.tv, 7);
+    }
+
+    #[test]
     fn jwt_issue_and_verify_roundtrip() {
-        // jsonwebtoken 11: HS256 encode/decode via rust_crypto backend must stay
+        // jsonwebtoken 11: HS256 encode/decode via AWS-LC backend must stay
         // wire-compatible for login cookies and Authorization Bearer tokens.
         ensure_jwt_secret();
         let claims = mint_session_claims(42, "roundtrip-user", true, false, 7);
@@ -1781,7 +1868,7 @@ mod tests {
     async fn role_read_failures_are_unavailable_and_recover_without_demotion() {
         use crate::services::tapp_ownership::{TappAccessError, subject_is_admin};
         use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseBackend, Statement};
-        let Ok(url) = std::env::var("AUTH_TEST_DATABASE_URL") else {
+        let Some(url) = crate::db::test_url(&["AUTH_TEST_DATABASE_URL"]) else {
             return;
         };
         let mut options = ConnectOptions::new(url);
@@ -1871,7 +1958,7 @@ mod tests {
     async fn logout_epoch_update_rejects_stale_and_concurrent_replays() {
         use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseBackend, Statement};
 
-        let Ok(url) = std::env::var("AUTH_TEST_DATABASE_URL") else {
+        let Some(url) = crate::db::test_url(&["AUTH_TEST_DATABASE_URL"]) else {
             return;
         };
         let mut options = ConnectOptions::new(url);
@@ -2243,6 +2330,46 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Keeps the process-wide snapshot cache the site runs on: every other
+    /// test uses its thread's own (`principal` module docs).
+    #[test]
+    fn process_wide_auth_cache_hits_expires_and_is_invalidated() {
+        let _wide = crate::services::principal::process_wide::enter();
+        let snapshot = AuthSnapshot {
+            token_version: 3,
+            is_admin: true,
+            is_owner: false,
+        };
+        invalidate_auth_cache_local(4242);
+        assert!(auth_cache_get(4242).is_none());
+        auth_cache_put(4242, Some(snapshot));
+        assert!(matches!(auth_cache_get(4242), Some(Some(got)) if got.token_version == 3));
+        assert!(
+            super::AUTH_CACHE
+                .get()
+                .expect("made")
+                .lock()
+                .unwrap()
+                .entries
+                .contains_key(&4242),
+            "the process-wide cache, not the thread's"
+        );
+        // Past its time it is not read.
+        super::auth_cache()
+            .lock()
+            .unwrap()
+            .entries
+            .get_mut(&4242)
+            .expect("kept")
+            .inserted_at = Instant::now()
+            .checked_sub(AUTH_CACHE_TTL)
+            .expect("long enough up");
+        assert!(auth_cache_get(4242).is_none());
+        auth_cache_put(4242, Some(snapshot));
+        invalidate_auth_cache_local(4242);
+        assert!(auth_cache_get(4242).is_none());
+    }
+
     #[test]
     fn auth_cache_positive_role_and_session_snapshot_is_reusable() {
         let _test_guard = auth_cache_test_guard();
@@ -2399,7 +2526,7 @@ mod tests {
     #[tokio::test]
     async fn a_bound_realtime_capability_expires_before_database_access() {
         let mut claims = mint_session_claims(7, "alice", false, false, 0);
-        claims.exp = chrono::Utc::now().timestamp() - 1;
+        claims.exp = crate::clock::now().timestamp() - 1;
         let error = revalidate_bound_claims(&claims, &DatabaseConnection::default())
             .await
             .expect_err("expired binding must fail before a database query");

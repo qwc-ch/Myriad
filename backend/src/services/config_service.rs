@@ -4,6 +4,24 @@ use sea_orm::{ConnectionTrait, DatabaseConnection, Statement};
 use serde_json::Value as JsonValue;
 use std::collections::HashMap;
 
+pub(crate) mod env_seed;
+pub(crate) mod legacy_ai_settings;
+
+/// Install a complete config and its process-wide policies under the same
+/// write lock. HTTP callers pass the config handle extracted from AppState;
+/// bootstrap and background services pass the process-shared handle.
+pub async fn install_dynamic_config(
+    target: &tokio::sync::RwLock<DynamicConfig>,
+    config: DynamicConfig,
+) {
+    let mut current = target.write().await;
+    crate::services::memory_profile::apply_from_saver_flag(config.memory_saver_enabled);
+    crate::services::outbound_security::apply_dynamic_config(&config);
+    *current = config;
+    // 整份配置刚从库里重读过（保存、恢复备份之后）：模块可见性也跟着重读。
+    crate::services::module_visibility::invalidate_module_visibility_cache(None);
+}
+
 /// Optional config string: null / "" / whitespace → None.
 /// Empty `Some("")` must not reach outbound auth headers.
 fn opt_nonempty_string(v: &JsonValue) -> Option<String> {
@@ -19,7 +37,26 @@ fn opt_nonempty_string(v: &JsonValue) -> Option<String> {
 /// back; `every_saved_setting_is_read_back` checks that.
 macro_rules! standard_fields {
     ($($rule:ident: [$($field:ident),* $(,)?]),* $(,)?) => {
-        #[cfg(test)]
+        /// Agent `config.get` ui 段：与公开 UI 运行时同类的非密钥字段。
+pub(crate) fn public_ui_config_value(config: &crate::config::DynamicConfig) -> JsonValue {
+    serde_json::json!({
+        "analytics_enabled": config.analytics_enabled,
+        "pwa_enabled": config.pwa_enabled,
+        "wallpaper_url": config.ui_wallpaper_url,
+        "wallpaper_blur": config.ui_wallpaper_blur,
+        "evocative_parallax": config.ui_evocative_parallax,
+        "evocative_dynamic_blur": config.ui_evocative_dynamic_blur,
+        "evocative_ripple": config.ui_evocative_ripple,
+        "evocative_fps": config.ui_evocative_fps,
+        "evocative_ripple_quality": config.ui_evocative_ripple_quality,
+        "music_enabled": config.music_enabled,
+        "music_source": config.music_source,
+        "site_title": config.site_title,
+        "site_description": config.site_description,
+    })
+}
+
+#[cfg(test)]
         const STANDARD_KEYS: &[&str] = &[$($(stringify!($field)),*),*];
 
         fn read_standard_fields(config: &mut DynamicConfig, map: &HashMap<String, JsonValue>) {
@@ -72,68 +109,33 @@ macro_rules! read_rule {
 
 standard_fields! {
     text: [
-        ai_provider,
-        gemini_model,
-        openai_model,
-        openai_base_url,
-        topic_style,
-        lite_ai_provider,
-        lite_gemini_model,
-        lite_openai_model,
-        lite_openai_base_url,
-        lite_judge_model,
-        pro_ai_provider,
-        pro_gemini_model,
-        pro_openai_model,
-        pro_openai_base_url,
-        ai_image_provider,
-        ai_image_model,
-        ai_image_volcengine_base_url,
-        speech_provider,
-        speech_openai_base_url,
-        provider_openai_base_url,
-        provider_volcengine_base_url,
         ai_source,
+        ai_model,
         lite_ai_source,
+        lite_ai_model,
+        aux_judge_model,
+        aux_embedding_model,
+        aux_ai_source,
         pro_ai_source,
+        pro_ai_model,
+        ai_image_model,
         ai_image_source,
         speech_source,
         speech_stt_model,
         speech_tts_model,
         speech_tts_voice,
-        agora_app_id,
-        agora_app_certificate,
-        agora_customer_id,
-        agora_api_base,
+        merope_voice_mode,
+        merope_voice_voice,
         site_visibility_policy,
     ],
     opt_text: [
-        gemini_api_key,
-        openai_api_key,
-        openweather_api_key,
-        lite_gemini_api_key,
-        lite_openai_api_key,
-        pro_gemini_api_key,
-        pro_openai_api_key,
         ui_wallpaper_url,
-        ui_theme,
-        ui_primary_color,
-        ui_secondary_color,
-        ai_image_openai_api_key,
-        ai_image_openrouter_api_key,
-        ai_image_volcengine_api_key,
         tripo_api_key,
-        tencent_secret_id,
-        tencent_secret_key,
-        tencent_region,
-        speech_openai_api_key,
-        speech_openrouter_api_key,
         provider_openai_api_key,
         provider_openrouter_api_key,
         provider_gemini_api_key,
         provider_tinyfish_api_key,
         provider_volcengine_api_key,
-        agora_customer_secret,
         base_url,
         site_title,
         site_description,
@@ -179,10 +181,13 @@ standard_fields! {
         psn_online_id,
         psn_npsso,
         see_through_hf_token,
+        see_through_space,
+        merope_persona_token,
         qq_bot_app_secret,
         telegram_bot_token,
         discord_bot_token,
         feishu_bot_app_secret,
+        onebot_bot_access_token,
     ],
     flag: [
         ui_evocative_parallax,
@@ -195,9 +200,7 @@ standard_fields! {
         user_perm_ai_search,
         user_perm_ai_image,
         user_perm_3d_generate,
-        user_perm_report_write,
         user_perm_network_fetch,
-        user_perm_media_control,
         user_perm_component_theme,
         user_perm_shortcut_register,
         user_perm_event_publish,
@@ -214,25 +217,12 @@ standard_fields! {
         guest_perm_ai_chat,
         guest_perm_ai_search,
         guest_perm_ai_image,
-        guest_perm_3d_generate,
-        guest_perm_report_write,
         guest_perm_network_fetch,
-        guest_perm_media_control,
-        guest_perm_component_theme,
-        guest_perm_shortcut_register,
         guest_perm_event_publish,
-        guest_perm_scheduler_register,
-        guest_perm_speech_tts,
-        guest_perm_speech_asr,
         guest_perm_storage_write,
-        guest_perm_federation_post,
-        guest_perm_federation_channel,
-        guest_perm_federation_room,
-        guest_perm_phantasi_comment_write,
         proxy_enabled,
     ],
     flag_or_text: [
-        lite_enabled,
         pro_enabled,
         site_noindex,
     ],
@@ -250,7 +240,6 @@ standard_fields! {
         psn_enabled,
     ],
     int32: [
-        openai_max_tokens,
         ui_wallpaper_blur,
         ui_evocative_fps,
         fetch_interval_hours,
@@ -320,6 +309,33 @@ impl ConfigService {
         Ok(Self::parse_config(map).music_proxy_enabled)
     }
 
+    /// A few stored settings by key, in one query: for a reader that needs
+    /// two or three standalone rows, not the whole configuration. Keys never
+    /// stored are absent. Each caller parses its own rows.
+    pub async fn load_values_on(
+        db: &impl ConnectionTrait,
+        keys: &[&str],
+    ) -> Result<HashMap<String, JsonValue>> {
+        let keys: Vec<String> = keys.iter().map(|key| key.to_string()).collect();
+        let rows = db
+            .query_all_raw(Statement::from_sql_and_values(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT key, value FROM configurations WHERE key = ANY($1)",
+                [keys.into()],
+            ))
+            .await
+            .context("Failed to load configurations")?;
+        let mut values = HashMap::new();
+        for row in rows {
+            let key = row.try_get::<String>("", "key")?;
+            let value = row.try_get::<JsonValue>("", "value")?;
+            let value = crate::services::data_key::open_config_value(&key, value)
+                .with_context(|| format!("Failed to decrypt configuration {key}"))?;
+            values.insert(key, value);
+        }
+        Ok(values)
+    }
+
     /// 从数据库加载所有配置
     pub async fn load_config(&self) -> Result<DynamicConfig> {
         Self::load_config_on(&self.db).await
@@ -328,6 +344,23 @@ impl ConfigService {
     /// Full configuration as seen by `db`, which may be an open transaction:
     /// a writer can prove what it wrote still loads before committing it.
     pub async fn load_config_on(db: &impl ConnectionTrait) -> Result<DynamicConfig> {
+        Ok(Self::parse_config(Self::load_stored_on(db).await?))
+    }
+
+    /// Configuration as this version reads it once its startup has run,
+    /// without writing: the old AI settings a database still holds until then
+    /// are read through the same upgrade. For read-only tools pointed at a
+    /// site that has not restarted onto this version.
+    #[cfg(test)]
+    pub async fn load_config_upgraded_on(db: &impl ConnectionTrait) -> Result<DynamicConfig> {
+        let mut stored = Self::load_stored_on(db).await?;
+        let upgraded = legacy_ai_settings::upgrade(&stored);
+        stored.extend(upgraded);
+        Ok(Self::parse_config(stored))
+    }
+
+    /// Every stored setting, secrets opened.
+    async fn load_stored_on(db: &impl ConnectionTrait) -> Result<HashMap<String, JsonValue>> {
         let sql = "SELECT key, value FROM configurations";
         let rows = db
             .query_all_raw(Statement::from_string(
@@ -350,12 +383,67 @@ impl ConfigService {
                 config_map.insert(key, value);
             }
         }
+        Ok(config_map)
+    }
 
-        Ok(Self::parse_config(config_map))
+    /// Settings never stored take their environment variable once (see
+    /// [`env_seed`]); everything reads the database after that.
+    pub async fn seed_from_env(db: &DatabaseConnection) -> Result<usize> {
+        let stored = Self::load_stored_on(db).await?;
+        let seeds = env_seed::seeds(&stored, |name| std::env::var(name).ok());
+        let shadowed = env_seed::shadowed(&stored, |name| std::env::var(name).ok());
+        if !shadowed.is_empty() {
+            tracing::warn!(
+                variables = ?shadowed,
+                "These environment variables differ from the stored settings and are not used; change the settings in /config"
+            );
+        }
+        let count = seeds.len();
+        if count > 0 {
+            let keys: Vec<&String> = seeds.keys().collect();
+            tracing::info!(?keys, "Settings taken from the environment");
+            Self::update_configs_on(db, seeds).await?;
+        }
+        Ok(count)
+    }
+
+    /// Rewrite the old AI settings in the new keys and drop the old
+    /// ones, in one transaction (see [`legacy_ai_settings`]). Must run before
+    /// defaults are seeded: a seeded default would read as already chosen.
+    pub async fn upgrade_legacy_ai_settings(db: &DatabaseConnection) -> Result<usize> {
+        use sea_orm::TransactionTrait;
+        let txn = db
+            .begin()
+            .await
+            .context("Failed to begin AI settings upgrade")?;
+        let stored = Self::load_stored_on(&txn).await?;
+        let old: Vec<&str> = legacy_ai_settings::legacy_keys()
+            .filter(|key| stored.contains_key(*key))
+            .collect();
+        let updates = legacy_ai_settings::upgrade(&stored);
+        if old.is_empty() && updates.is_empty() {
+            return Ok(0);
+        }
+        Self::update_configs_on(&txn, updates).await?;
+        txn.execute_raw(Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "DELETE FROM configurations WHERE key = ANY($1)",
+            [old.iter()
+                .map(|key| key.to_string())
+                .collect::<Vec<_>>()
+                .into()],
+        ))
+        .await
+        .context("Failed to drop old AI settings")?;
+        txn.commit()
+            .await
+            .context("Failed to commit AI settings upgrade")?;
+        tracing::info!(count = old.len(), "Upgraded the old AI settings");
+        Ok(old.len())
     }
 
     /// 从配置映射解析为 DynamicConfig
-    fn parse_config(map: HashMap<String, JsonValue>) -> DynamicConfig {
+    pub(crate) fn parse_config(map: HashMap<String, JsonValue>) -> DynamicConfig {
         let mut config = DynamicConfig::default();
         read_standard_fields(&mut config, &map);
 
@@ -416,15 +504,6 @@ impl ConfigService {
             }
         }
 
-        // AI 图片生成配置
-        if let Some(v) = map.get("ai_image_openai_base_url") {
-            if let Some(s) = v.as_str() {
-                if !s.trim().is_empty() {
-                    config.ai_image_openai_base_url = s.to_string();
-                }
-            }
-        }
-
         if let Some(v) = map.get("merope_enabled") {
             config.merope_enabled = v
                 .as_bool()
@@ -443,6 +522,16 @@ impl ConfigService {
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .and_then(crate::services::merope_rig::normalize_asset_id);
+        }
+        if let Some(v) = map.get("merope_persona_url") {
+            // Kept as stored, even when it no longer passes the URL policy:
+            // `persona_style::configured` then reports a configuration error
+            // instead of drawing in this build's own style.
+            config.merope_persona_url = v
+                .as_str()
+                .map(str::trim)
+                .filter(|url| !url.is_empty())
+                .map(str::to_string);
         }
 
         // Tripo 3D 独立配置
@@ -480,14 +569,6 @@ impl ConfigService {
         if let Some(v) = map.get("tripo_max_download_mb").and_then(|v| v.as_i64()) {
             config.tripo_max_download_mb = v as i32;
         }
-        // 腾讯云语音服务配置 (TTS/ASR)
-        if let Some(v) = map.get("speech_reuse_text_credentials") {
-            if let Some(b) = v.as_bool() {
-                config.speech_reuse_text_credentials = b;
-            } else if let Some(s) = v.as_str() {
-                config.speech_reuse_text_credentials = s == "true" || s == "1";
-            }
-        }
         if let Some(v) = map.get("ai_vendor_sources") {
             if let Ok(parsed) =
                 serde_json::from_value::<Vec<crate::config::AiVendorSource>>(v.clone())
@@ -499,12 +580,6 @@ impl ConfigService {
                 }
             }
         }
-        if let Some(v) = map.get("agora_convo_enabled") {
-            config.agora_convo_enabled = v
-                .as_bool()
-                .or_else(|| v.as_str().map(|s| s == "true" || s == "1"))
-                .unwrap_or(config.agora_convo_enabled);
-        }
         if let Some(v) = map.get("qq_bot_enabled") {
             config.qq_bot_enabled = v
                 .as_bool()
@@ -513,6 +588,15 @@ impl ConfigService {
         }
         if let Some(v) = map.get("qq_bot_app_id") {
             config.qq_bot_app_id = v.as_str().map(str::trim).unwrap_or("").to_string();
+        }
+        if let Some(v) = map.get("qq_bot_groups_enabled") {
+            config.qq_bot_groups_enabled = v
+                .as_bool()
+                .or_else(|| v.as_str().map(|s| s == "true" || s == "1"))
+                .unwrap_or(config.qq_bot_groups_enabled);
+        }
+        if let Some(v) = map.get("qq_bot_group_ids") {
+            config.qq_bot_group_ids = v.as_str().map(str::trim).unwrap_or("").to_string();
         }
         if let Some(v) = map.get("telegram_bot_enabled") {
             config.telegram_bot_enabled = v
@@ -526,6 +610,12 @@ impl ConfigService {
                 .or_else(|| v.as_str().map(|s| s == "true" || s == "1"))
                 .unwrap_or(config.discord_bot_enabled);
         }
+        if let Some(v) = map.get("discord_bot_hear_other_bots") {
+            config.discord_bot_hear_other_bots = v
+                .as_bool()
+                .or_else(|| v.as_str().map(|s| s == "true" || s == "1"))
+                .unwrap_or(config.discord_bot_hear_other_bots);
+        }
         if let Some(v) = map.get("feishu_bot_enabled") {
             config.feishu_bot_enabled = v
                 .as_bool()
@@ -534,6 +624,24 @@ impl ConfigService {
         }
         if let Some(v) = map.get("feishu_bot_app_id") {
             config.feishu_bot_app_id = v.as_str().map(str::trim).unwrap_or("").to_string();
+        }
+        if let Some(v) = map.get("onebot_bot_enabled") {
+            config.onebot_bot_enabled = v
+                .as_bool()
+                .or_else(|| v.as_str().map(|s| s == "true" || s == "1"))
+                .unwrap_or(config.onebot_bot_enabled);
+        }
+        if let Some(v) = map.get("onebot_bot_ws_url") {
+            config.onebot_bot_ws_url = v.as_str().map(str::trim).unwrap_or("").to_string();
+        }
+        if let Some(v) = map.get("onebot_bot_groups_enabled") {
+            config.onebot_bot_groups_enabled = v
+                .as_bool()
+                .or_else(|| v.as_str().map(|s| s == "true" || s == "1"))
+                .unwrap_or(config.onebot_bot_groups_enabled);
+        }
+        if let Some(v) = map.get("onebot_bot_group_ids") {
+            config.onebot_bot_group_ids = v.as_str().map(str::trim).unwrap_or("").to_string();
         }
 
         // OAuth providers 列表
@@ -653,11 +761,11 @@ impl ConfigService {
         // 网站元数据配置
         if let Some(v) = map.get("site_seo_review_cadence") {
             config.site_seo_review_cadence =
-                crate::api::seo_policy::normalize_seo_review_cadence(v.as_str().unwrap_or(""))
+                crate::services::seo_policy::normalize_seo_review_cadence(v.as_str().unwrap_or(""))
                     .to_string();
         } else {
             config.site_seo_review_cadence =
-                crate::api::seo_policy::normalize_seo_review_cadence("").to_string();
+                crate::services::seo_policy::normalize_seo_review_cadence("").to_string();
         }
         // Keep noindex in sync with policy when policy is set.
         if !config.site_visibility_policy.trim().is_empty() {
@@ -750,6 +858,30 @@ impl ConfigService {
             }
         }
 
+        // fake-IP DNS 例外（高级设置 · 网络）：缺省空；坏数据整体关闭。
+        if let Some(value) = map.get("outbound_fake_ip_ranges") {
+            match crate::services::outbound_security::parse_configured_fake_ip_ranges(value) {
+                Ok(ranges) => config.outbound_fake_ip_ranges = ranges,
+                Err(error) => {
+                    tracing::error!(%error, "Invalid stored fake-IP ranges; DNS exceptions disabled");
+                }
+            }
+        } else if let Some(value) = map.get("allow_rfc2544_benchmark_range") {
+            // Preserve the original PR's enabled switch until the CIDR field is
+            // first saved. An explicit empty new list always wins over it.
+            if value.as_bool() == Some(true)
+                || value.as_str().is_some_and(|v| v == "true" || v == "1")
+            {
+                config.outbound_fake_ip_ranges = vec!["198.18.0.0/15".into()];
+            }
+        }
+
+        // 博客设置：缺行保持默认；库里的 JSON 一律走 blog_settings_from_value。
+        if let Some(value) = map.get("blog_settings") {
+            config.blog_settings =
+                myriad_blog::blog_settings_to_value(&myriad_blog::blog_settings_from_value(value));
+        }
+
         config
     }
 
@@ -777,9 +909,13 @@ impl ConfigService {
         if count == 0 {
             return Ok(());
         }
+        let touches_visibility = updates.keys().any(|key| {
+            key == myriad_module_visibility::MODULE_VISIBILITY_PREFERENCES_KEY
+        });
         let sealed = seal_config_updates(updates)?;
         let mut sql = String::from("INSERT INTO configurations (key, value, updated_at) VALUES ");
-        let mut values = Vec::with_capacity(count * 2);
+        let mut values = Vec::with_capacity(count * 2 + 1);
+        let now_ph = count * 2 + 1;
         for (index, (key, value)) in sealed.into_iter().enumerate() {
             if index > 0 {
                 sql.push_str(", ");
@@ -787,15 +923,19 @@ impl ConfigService {
             use std::fmt::Write;
             write!(
                 sql,
-                "(${}, ${}, CURRENT_TIMESTAMP)",
+                "(${}, ${}, ${}::timestamptz)",
                 index * 2 + 1,
-                index * 2 + 2
+                index * 2 + 2,
+                now_ph
             )
             .expect("writing to a String cannot fail");
             values.push(key.into());
             values.push(value.into());
         }
-        sql.push_str(" ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = CURRENT_TIMESTAMP");
+        values.push(crate::clock::now().into());
+        sql.push_str(&format!(
+            " ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = ${now_ph}::timestamptz"
+        ));
         db.execute_raw(Statement::from_sql_and_values(
             sea_orm::DatabaseBackend::Postgres,
             sql,
@@ -803,6 +943,9 @@ impl ConfigService {
         ))
         .await
         .context("Failed to update configurations")?;
+        if touches_visibility {
+            crate::services::module_visibility::invalidate_module_visibility_cache(None);
+        }
         tracing::info!("✅ Updated {count} configurations");
         Ok(())
     }
@@ -825,24 +968,82 @@ async fn upsert_configuration(
 ) -> Result<()> {
     let sql = r#"
             INSERT INTO configurations (key, value, updated_at)
-            VALUES ($1, $2, CURRENT_TIMESTAMP)
+            VALUES ($1, $2, $3::timestamptz)
             ON CONFLICT (key) DO UPDATE
-            SET value = $2, updated_at = CURRENT_TIMESTAMP
+            SET value = $2, updated_at = $3::timestamptz
         "#;
 
     db.execute_raw(Statement::from_sql_and_values(
         sea_orm::DatabaseBackend::Postgres,
         sql,
-        vec![key.into(), value.into()],
+        vec![key.into(), value.into(), crate::clock::now().into()],
     ))
     .await
     .context("Failed to update configuration")?;
+    crate::services::module_visibility::invalidate_module_visibility_cache(Some(key));
 
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn installing_dynamic_config_updates_and_revokes_process_policies() {
+        use crate::services::{memory_profile, outbound_security};
+
+        let _guard = memory_profile::test_profile_lock();
+        let previous_profile = memory_profile::active_profile();
+        let previous_outbound = outbound_security::fake_ip_ranges();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (enabled, disabled) = runtime.block_on(async {
+            let target = tokio::sync::RwLock::new(crate::config::DynamicConfig::default());
+            let config = crate::config::DynamicConfig {
+                memory_saver_enabled: true,
+                outbound_fake_ip_ranges: vec!["198.18.0.0/15".into(), "fdfe:dcba:9876::/48".into()],
+                ..Default::default()
+            };
+            super::install_dynamic_config(&target, config).await;
+            let enabled = (
+                target.read().await.outbound_fake_ip_ranges.clone(),
+                outbound_security::fake_ip_ranges(),
+                memory_profile::active_profile(),
+            );
+            super::install_dynamic_config(&target, Default::default()).await;
+            let disabled = (
+                target.read().await.outbound_fake_ip_ranges.clone(),
+                outbound_security::fake_ip_ranges(),
+                memory_profile::active_profile(),
+            );
+            (enabled, disabled)
+        });
+        memory_profile::apply(previous_profile);
+        outbound_security::set_fake_ip_ranges(&previous_outbound).unwrap();
+
+        let ranges = vec![
+            "198.18.0.0/15".to_string(),
+            "fdfe:dcba:9876::/48".to_string(),
+        ];
+        assert_eq!(
+            enabled,
+            (
+                ranges.clone(),
+                ranges,
+                memory_profile::resolve_profile(true)
+            )
+        );
+        assert_eq!(
+            disabled,
+            (
+                Vec::new(),
+                Vec::new(),
+                memory_profile::resolve_profile(false)
+            )
+        );
+    }
+
     /// CLAUDE.md: a configuration key the settings form saves must be read
     /// back from the database, or the saved value silently does nothing.
     #[test]
@@ -905,6 +1106,39 @@ mod tests {
         );
         let unread: Vec<_> = written.difference(&read).collect();
         assert!(unread.is_empty(), "saved but never read back: {unread:?}");
+        assert!(
+            read.contains("blog_settings"),
+            "blog_settings must be read back from the database"
+        );
+
+        let missing = super::ConfigService::parse_config(std::collections::HashMap::new());
+        assert_eq!(
+            myriad_blog::blog_settings_from_value(&missing.blog_settings),
+            myriad_blog::BlogSettings::default()
+        );
+        let stored = serde_json::json!({
+            "theme_id": "PaperMod",
+            "site_title": " 标题 ",
+            "description": "说明",
+            "params": {"k": 1},
+        });
+        let round = super::ConfigService::parse_config(std::collections::HashMap::from([(
+            "blog_settings".to_string(),
+            stored,
+        )]));
+        let settings = myriad_blog::blog_settings_from_value(&round.blog_settings);
+        assert_eq!(settings.theme_id, "PaperMod");
+        assert_eq!(settings.site_title, "标题");
+        assert_eq!(settings.description, "说明");
+        assert_eq!(settings.params["k"], 1);
+        let dirty = super::ConfigService::parse_config(std::collections::HashMap::from([(
+            "blog_settings".to_string(),
+            serde_json::json!("nope"),
+        )]));
+        assert_eq!(
+            myriad_blog::blog_settings_from_value(&dirty.blog_settings),
+            myriad_blog::BlogSettings::default()
+        );
     }
 
     /// CLAUDE.md: a new configuration field needs its database read-back
@@ -931,17 +1165,23 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires a disposable MYRIAD_RUNTIME_ISOLATION_TEST_DB"]
     async fn permission_policy_observes_commits_without_worker_cache_refresh() {
         use crate::services::permission_service::{TappPermissionService, UserRole};
         use sea_orm::{ConnectOptions, ConnectionTrait, Database, TransactionTrait};
-        let url = std::env::var("MYRIAD_RUNTIME_ISOLATION_TEST_DB").unwrap();
+        let Some(url) = crate::db::test_url(&["MYRIAD_RUNTIME_ISOLATION_TEST_DB"]) else {
+            return;
+        };
         let admin = Database::connect(&url).await.unwrap();
         let schema = format!("permission_policy_{}", uuid::Uuid::new_v4().simple());
+        let turn = crate::db::SCHEMA_WORK
+            .acquire()
+            .await
+            .expect("never closed");
         admin
             .execute_unprepared(&format!("CREATE SCHEMA {schema}"))
             .await
             .unwrap();
+        drop(turn);
         let mut options = ConnectOptions::new(url);
         options.max_connections(2).map_sqlx_postgres_opts({
             let schema = schema.clone();
@@ -969,7 +1209,7 @@ mod tests {
             .unwrap(),
             permissions
         );
-        assert!(stale.openai_api_key.is_none());
+        assert!(stale.provider_openai_api_key.is_none());
         let change = writer.begin().await.unwrap();
         change
             .execute_unprepared(
@@ -1004,25 +1244,36 @@ mod tests {
                 .await
                 .is_err()
         );
+        let turn = crate::db::SCHEMA_WORK
+            .acquire()
+            .await
+            .expect("never closed");
         admin
             .execute_unprepared(&format!("DROP SCHEMA {schema} CASCADE"))
             .await
             .unwrap();
+        drop(turn);
     }
 
     #[tokio::test]
-    #[ignore = "requires a disposable MYRIAD_RUNTIME_ISOLATION_TEST_DB"]
     async fn update_configs_is_transactional_and_rejects_unsealed_vendor_objects() {
         use sea_orm::{ConnectOptions, ConnectionTrait, Database};
         use serde_json::json;
         use std::collections::HashMap;
-        let url = std::env::var("MYRIAD_RUNTIME_ISOLATION_TEST_DB").unwrap();
+        let Some(url) = crate::db::test_url(&["MYRIAD_RUNTIME_ISOLATION_TEST_DB"]) else {
+            return;
+        };
         let admin = Database::connect(&url).await.unwrap();
         let schema = format!("config_txn_{}", uuid::Uuid::new_v4().simple());
+        let turn = crate::db::SCHEMA_WORK
+            .acquire()
+            .await
+            .expect("never closed");
         admin
             .execute_unprepared(&format!("CREATE SCHEMA {schema}"))
             .await
             .unwrap();
+        drop(turn);
         let mut options = ConnectOptions::new(url);
         options.max_connections(2).map_sqlx_postgres_opts({
             let schema = schema.clone();
@@ -1123,10 +1374,15 @@ mod tests {
             "nested api_key must be sealed at rest"
         );
         assert!(!api_key.contains("sk-nested"));
+        let turn = crate::db::SCHEMA_WORK
+            .acquire()
+            .await
+            .expect("never closed");
         admin
             .execute_unprepared(&format!("DROP SCHEMA {schema} CASCADE"))
             .await
             .unwrap();
+        drop(turn);
     }
     use super::ConfigService;
     use crate::config::DynamicConfig;
@@ -1158,10 +1414,6 @@ mod tests {
             ("stash_hidden_idle_seconds".into(), json!(808)),
             ("resident_quota_per_app".into(), json!(9)),
             ("resident_quota_site_total".into(), json!(10)),
-            ("openweather_api_key".into(), json!("weather-secret")),
-            ("ui_theme".into(), json!("paper")),
-            ("ui_primary_color".into(), json!("#112233")),
-            ("ui_secondary_color".into(), json!("#445566")),
         ]));
 
         assert_eq!(config.user_ai_daily_calls, 101);
@@ -1174,13 +1426,6 @@ mod tests {
         assert_eq!(config.stash_hidden_idle_seconds, 808);
         assert_eq!(config.resident_quota_per_app, 9);
         assert_eq!(config.resident_quota_site_total, 10);
-        assert_eq!(
-            config.openweather_api_key.as_deref(),
-            Some("weather-secret")
-        );
-        assert_eq!(config.ui_theme.as_deref(), Some("paper"));
-        assert_eq!(config.ui_primary_color.as_deref(), Some("#112233"));
-        assert_eq!(config.ui_secondary_color.as_deref(), Some("#445566"));
     }
 
     #[test]
@@ -1244,6 +1489,52 @@ mod tests {
 
         let missing = ConfigService::parse_config(HashMap::new());
         assert!(!missing.precise_location_enabled);
+    }
+
+    #[test]
+    fn parses_fake_ip_cidrs_and_migrates_the_original_switch() {
+        for value in [
+            json!(["198.19.1.2/15", "fdfe:dcba:9876::1/48", "198.18.0.0/15"]),
+            json!("198.19.1.2/15, fdfe:dcba:9876::1/48\n198.18.0.0/15"),
+        ] {
+            let config = ConfigService::parse_config(HashMap::from([(
+                "outbound_fake_ip_ranges".into(),
+                value,
+            )]));
+            assert_eq!(
+                config.outbound_fake_ip_ranges,
+                ["198.18.0.0/15", "fdfe:dcba:9876::/48"]
+            );
+        }
+        for value in [json!(true), json!("true"), json!("1")] {
+            let config = ConfigService::parse_config(HashMap::from([(
+                "allow_rfc2544_benchmark_range".into(),
+                value,
+            )]));
+            assert_eq!(config.outbound_fake_ip_ranges, ["198.18.0.0/15"]);
+        }
+        for value in [
+            json!([]),
+            json!(""),
+            json!(["198.18.0.0/15", "bad"]),
+            json!(null),
+            json!([1]),
+            json!(["::/0"]),
+        ] {
+            let config = ConfigService::parse_config(HashMap::from([
+                ("allow_rfc2544_benchmark_range".into(), json!(true)),
+                ("outbound_fake_ip_ranges".into(), value),
+            ]));
+            assert!(
+                config.outbound_fake_ip_ranges.is_empty(),
+                "new empty/invalid data must not revive the legacy switch"
+            );
+        }
+        assert!(
+            ConfigService::parse_config(HashMap::new())
+                .outbound_fake_ip_ranges
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1333,6 +1624,77 @@ mod tests {
     }
 
     #[test]
+    fn parses_merope_persona_service_from_database_config() {
+        assert!(crate::services::data_key::is_sensitive_config_key(
+            "merope_persona_token"
+        ));
+        assert!(!crate::services::data_key::is_sensitive_config_key(
+            "merope_persona_url"
+        ));
+        let configured = ConfigService::parse_config(HashMap::from([
+            (
+                "merope_persona_url".into(),
+                json!(" http://merope-persona:8080 "),
+            ),
+            ("merope_persona_token".into(), json!("persona-test-token")),
+        ]));
+        assert_eq!(
+            configured.merope_persona_url.as_deref(),
+            Some("http://merope-persona:8080")
+        );
+        assert_eq!(
+            configured.merope_persona_token.as_deref(),
+            Some("persona-test-token")
+        );
+        // A stored URL the policy refuses is read back as it is, so the
+        // style source reports it instead of falling back to builtin.
+        let refused = ConfigService::parse_config(HashMap::from([
+            ("merope_persona_url".into(), json!("http://169.254.169.254")),
+            ("merope_persona_token".into(), json!("persona-test-token")),
+        ]));
+        assert_eq!(
+            refused.merope_persona_url.as_deref(),
+            Some("http://169.254.169.254")
+        );
+        assert_eq!(
+            crate::services::persona_style::configured(&refused).unwrap_err(),
+            crate::services::persona_style::PersonaStyleError::InvalidUrl
+        );
+        for empty in [json!(""), json!("  "), json!(42)] {
+            let parsed = ConfigService::parse_config(HashMap::from([(
+                "merope_persona_url".into(),
+                empty.clone(),
+            )]));
+            assert_eq!(parsed.merope_persona_url, None, "{empty}");
+        }
+        let empty = ConfigService::parse_config(HashMap::from([(
+            "merope_persona_token".into(),
+            json!(" "),
+        )]));
+        assert_eq!(empty.merope_persona_token, None);
+    }
+
+    #[test]
+    fn parses_see_through_space_from_database_config() {
+        assert!(!crate::services::data_key::is_sensitive_config_key(
+            "see_through_space"
+        ));
+        let configured = ConfigService::parse_config(HashMap::from([(
+            "see_through_space".into(),
+            json!("SomekawaHitomi/see-through-demo"),
+        )]));
+        assert_eq!(
+            configured.see_through_space.as_deref(),
+            Some("SomekawaHitomi/see-through-demo")
+        );
+        let empty = ConfigService::parse_config(HashMap::from([(
+            "see_through_space".into(),
+            json!(""),
+        )]));
+        assert_eq!(empty.see_through_space, None);
+    }
+
+    #[test]
     fn parses_speech_provider_fields_from_database_config() {
         let vendors = ConfigService::parse_config(HashMap::from([(
             "ai_vendor_sources".into(),
@@ -1375,26 +1737,12 @@ mod tests {
         );
 
         let config = ConfigService::parse_config(HashMap::from([
-            ("speech_provider".into(), json!("openai")),
-            ("speech_reuse_text_credentials".into(), json!(false)),
+            ("speech_source".into(), json!("openai")),
             ("speech_stt_model".into(), json!("gpt-transcribe")),
             ("speech_tts_model".into(), json!("gpt-4o-mini-tts")),
             ("speech_tts_voice".into(), json!("marin")),
-            ("speech_openai_api_key".into(), json!("sk-speech")),
-            (
-                "speech_openai_base_url".into(),
-                json!("https://api.openai.com/v1"),
-            ),
-            ("speech_openrouter_api_key".into(), json!("sk-or-speech")),
         ]));
-        assert_eq!(config.speech_provider, "openai");
-        assert!(!config.speech_reuse_text_credentials);
-        assert_eq!(config.speech_openai_api_key.as_deref(), Some("sk-speech"));
-        assert_eq!(config.speech_openai_base_url, "https://api.openai.com/v1");
-        assert_eq!(
-            config.speech_openrouter_api_key.as_deref(),
-            Some("sk-or-speech")
-        );
+        assert_eq!(config.speech_source_slug(), "openai");
         assert_eq!(config.speech_stt_model, "gpt-transcribe");
         assert_eq!(config.speech_tts_model, "gpt-4o-mini-tts");
         assert_eq!(config.speech_tts_voice, "marin");
@@ -1406,6 +1754,8 @@ mod tests {
             ("qq_bot_enabled".into(), json!(true)),
             ("qq_bot_app_id".into(), json!("102123456")),
             ("qq_bot_app_secret".into(), json!("qq-secret-value")),
+            ("qq_bot_groups_enabled".into(), json!(true)),
+            ("qq_bot_group_ids".into(), json!(" group-a,group-b ")),
         ]));
         assert!(configured.qq_bot_enabled);
         assert_eq!(configured.qq_bot_app_id, "102123456");
@@ -1413,21 +1763,29 @@ mod tests {
             configured.qq_bot_app_secret.as_deref(),
             Some("qq-secret-value")
         );
+        assert!(configured.qq_bot_groups_enabled);
+        assert_eq!(configured.qq_bot_group_ids, "group-a,group-b");
 
         let from_str = ConfigService::parse_config(HashMap::from([
             ("qq_bot_enabled".into(), json!("true")),
             ("qq_bot_app_id".into(), json!("  ")),
             ("qq_bot_app_secret".into(), json!("  ")),
+            ("qq_bot_groups_enabled".into(), json!("true")),
+            ("qq_bot_group_ids".into(), json!("  ")),
         ]));
         assert!(from_str.qq_bot_enabled);
         assert_eq!(from_str.qq_bot_app_id, "");
         assert_eq!(from_str.qq_bot_app_secret, None);
+        assert!(from_str.qq_bot_groups_enabled);
+        assert_eq!(from_str.qq_bot_group_ids, "");
 
         let off =
             ConfigService::parse_config(HashMap::from([("qq_bot_enabled".into(), json!(false))]));
         assert!(!off.qq_bot_enabled);
         assert!(off.qq_bot_app_id.is_empty());
         assert_eq!(off.qq_bot_app_secret, None);
+        assert!(!off.qq_bot_groups_enabled);
+        assert!(off.qq_bot_group_ids.is_empty());
     }
 
     #[test]
@@ -1462,8 +1820,10 @@ mod tests {
         let configured = ConfigService::parse_config(HashMap::from([
             ("discord_bot_enabled".into(), json!(true)),
             ("discord_bot_token".into(), json!("MTk4.Cl2FMQ.test")),
+            ("discord_bot_hear_other_bots".into(), json!(true)),
         ]));
         assert!(configured.discord_bot_enabled);
+        assert!(configured.discord_bot_hear_other_bots);
         assert_eq!(
             configured.discord_bot_token.as_deref(),
             Some("MTk4.Cl2FMQ.test")
@@ -1472,8 +1832,10 @@ mod tests {
         let from_str = ConfigService::parse_config(HashMap::from([
             ("discord_bot_enabled".into(), json!("true")),
             ("discord_bot_token".into(), json!("  ")),
+            ("discord_bot_hear_other_bots".into(), json!("true")),
         ]));
         assert!(from_str.discord_bot_enabled);
+        assert!(from_str.discord_bot_hear_other_bots);
         assert_eq!(from_str.discord_bot_token, None);
 
         let off = ConfigService::parse_config(HashMap::from([(
@@ -1481,6 +1843,7 @@ mod tests {
             json!(false),
         )]));
         assert!(!off.discord_bot_enabled);
+        assert!(!off.discord_bot_hear_other_bots);
         assert_eq!(off.discord_bot_token, None);
     }
 
@@ -1517,6 +1880,42 @@ mod tests {
     }
 
     #[test]
+    fn parses_onebot_bot_fields_from_database_config() {
+        let configured = ConfigService::parse_config(HashMap::from([
+            ("onebot_bot_enabled".into(), json!(true)),
+            ("onebot_bot_groups_enabled".into(), json!(true)),
+            ("onebot_bot_group_ids".into(), json!(" 555,777 ")),
+            ("onebot_bot_ws_url".into(), json!("ws://127.0.0.1:3001")),
+            ("onebot_bot_access_token".into(), json!("ob-secret-value")),
+        ]));
+        assert!(configured.onebot_bot_enabled);
+        assert!(configured.onebot_bot_groups_enabled);
+        assert_eq!(configured.onebot_bot_group_ids, "555,777");
+        assert_eq!(configured.onebot_bot_ws_url, "ws://127.0.0.1:3001");
+        assert_eq!(
+            configured.onebot_bot_access_token.as_deref(),
+            Some("ob-secret-value")
+        );
+
+        let from_str = ConfigService::parse_config(HashMap::from([
+            ("onebot_bot_enabled".into(), json!("true")),
+            ("onebot_bot_ws_url".into(), json!("  ")),
+            ("onebot_bot_access_token".into(), json!("  ")),
+        ]));
+        assert!(from_str.onebot_bot_enabled);
+        assert_eq!(from_str.onebot_bot_ws_url, "");
+        assert_eq!(from_str.onebot_bot_access_token, None);
+
+        let off = ConfigService::parse_config(HashMap::from([(
+            "onebot_bot_enabled".into(),
+            json!(false),
+        )]));
+        assert!(!off.onebot_bot_enabled);
+        assert!(off.onebot_bot_ws_url.is_empty());
+        assert_eq!(off.onebot_bot_access_token, None);
+    }
+
+    #[test]
     fn parses_tinyfish_api_key_from_database_config() {
         let configured = ConfigService::parse_config(HashMap::from([(
             "provider_tinyfish_api_key".into(),
@@ -1546,7 +1945,6 @@ mod tests {
         // Merope still runs, but Lite jobs must not fall back to Standard.
         let no_lite = DynamicConfig {
             merope_enabled: true,
-            lite_enabled: false,
             pro_enabled: true,
             ..DynamicConfig::default()
         };
@@ -1559,7 +1957,7 @@ mod tests {
 
         let no_pro = DynamicConfig {
             merope_enabled: true,
-            lite_enabled: true,
+            lite_ai_model: "lite-model".into(),
             pro_enabled: false,
             ..DynamicConfig::default()
         };
@@ -1569,7 +1967,7 @@ mod tests {
 
         let with_tiers = DynamicConfig {
             merope_enabled: true,
-            lite_enabled: true,
+            lite_ai_model: "lite-model".into(),
             pro_enabled: true,
             ..DynamicConfig::default()
         };
@@ -1614,6 +2012,94 @@ mod tests {
             ..DynamicConfig::default()
         };
         assert!(!no_pro.merope_speech_enabled_resolved());
+    }
+
+    #[test]
+    fn her_own_voice_is_lite_itself_on_dashscope_or_nothing() {
+        let omni = DynamicConfig {
+            merope_enabled: true,
+            merope_speech_enabled: true,
+            pro_enabled: true,
+            lite_ai_model: "qwen3.8-omni-flash".into(),
+            lite_ai_source: "dashscope".into(),
+            ai_vendor_sources: vec![crate::config::AiVendorSource {
+                slug: "dashscope".into(),
+                kind: "openai_compatible".into(),
+                display_name: "DashScope".into(),
+                enabled: true,
+                preset: "dashscope".into(),
+                credential_mode: "own".into(),
+                api_key: Some("ds-key".into()),
+                base_url: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1".into(),
+                ..Default::default()
+            }],
+            merope_voice_mode: "omni".into(),
+            merope_voice_voice: " Tina ".into(),
+            ..DynamicConfig::default()
+        };
+        let voice = match omni.merope_omni_voice() {
+            Ok(voice) => voice,
+            Err(why) => panic!("her own voice: {why}"),
+        };
+        assert_eq!(voice.model, "qwen3.8-omni-flash");
+        assert_eq!(voice.voice, "Tina");
+        assert!(voice.base_url.contains("dashscope-intl"));
+        let reads_aloud = DynamicConfig {
+            merope_voice_mode: "tts".into(),
+            ..omni.clone()
+        };
+        assert_eq!(reads_aloud.merope_omni_voice().err(), Some("mode_tts"));
+        // Through OpenRouter the model gives text only: read aloud instead.
+        let routed = DynamicConfig {
+            lite_ai_model: "qwen/qwen3.8-omni-flash".into(),
+            ai_vendor_sources: vec![crate::config::AiVendorSource {
+                slug: "dashscope".into(),
+                kind: "openrouter".into(),
+                enabled: true,
+                credential_mode: "own".into(),
+                api_key: Some("or-key".into()),
+                base_url: "https://openrouter.ai/api/v1".into(),
+                ..Default::default()
+            }],
+            ..omni.clone()
+        };
+        assert_eq!(routed.merope_omni_voice().err(), Some("lite_not_dashscope"));
+        let not_omni = DynamicConfig {
+            lite_ai_model: "qwen-plus".into(),
+            ..omni.clone()
+        };
+        assert_eq!(not_omni.merope_omni_voice().err(), Some("lite_not_omni"));
+        let silent = DynamicConfig {
+            merope_speech_enabled: false,
+            ..omni.clone()
+        };
+        assert_eq!(silent.merope_omni_voice().err(), Some("speech_off"));
+        // Read back from the database as saved.
+        let parsed = ConfigService::parse_config(HashMap::from([
+            ("merope_voice_mode".into(), json!("omni")),
+            ("merope_voice_voice".into(), json!("Tina")),
+        ]));
+        assert_eq!(parsed.merope_voice_mode, "omni");
+        assert_eq!(parsed.merope_voice_voice, "Tina");
+        // Never chosen: as before, Agora where it is set up, else TTS.
+        let unchosen = ConfigService::parse_config(HashMap::new());
+        assert_eq!(unchosen.merope_voice_mode, "");
+        assert_eq!(unchosen.merope_voice_mode_resolved(), "tts");
+        assert_eq!(omni.merope_voice_mode_resolved(), "omni");
+        assert_eq!(not_omni.merope_voice_mode_resolved(), "tts", "Omni unmet");
+        let agora_unset = DynamicConfig {
+            merope_voice_mode: "agora".into(),
+            ..omni.clone()
+        };
+        assert_eq!(agora_unset.merope_voice_mode_resolved(), "tts");
+        // What the page is told: in effect, and why not what was chosen.
+        assert_eq!(omni.merope_voice_mode_effective(), "omni");
+        assert_eq!(not_omni.merope_voice_mode_effective(), "tts:lite_not_omni");
+        assert_eq!(
+            agora_unset.merope_voice_mode_effective(),
+            "tts:agora_unconfigured"
+        );
+        assert_eq!(unchosen.merope_voice_mode_effective(), "tts");
     }
 
     #[test]

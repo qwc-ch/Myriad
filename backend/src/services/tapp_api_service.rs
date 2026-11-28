@@ -76,25 +76,83 @@ static API_CACHE: Lazy<RwLock<HashMap<String, CacheEntry>>> =
     Lazy::new(|| RwLock::new(HashMap::new()));
 const MAX_TAPP_HTTP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
+fn trim_response_cache(
+    cache: &mut HashMap<String, CacheEntry>,
+    now: Instant,
+    cap: usize,
+    byte_cap: usize,
+) {
+    let mut bytes = 0usize;
+    cache.retain(|_, entry| {
+        if entry.expires_at <= now {
+            return false;
+        }
+        bytes = bytes.saturating_add(entry.size_bytes);
+        true
+    });
+    if cache.len() <= cap && bytes <= byte_cap {
+        return;
+    }
+    // A normal insertion usually evicts just one entry; avoid sorting that path.
+    if let Some((key, size_bytes)) = cache
+        .iter()
+        .min_by_key(|(_, entry)| entry.cached_at)
+        .map(|(key, entry)| (key.clone(), entry.size_bytes))
+    {
+        cache.remove(&key);
+        bytes = bytes.saturating_sub(size_bytes);
+    }
+    if cache.len() <= cap && bytes <= byte_cap {
+        return;
+    }
+    // A lowered memory budget can evict thousands of entries. Order them once,
+    // accounting for bytes as we go, instead of rescanning for every eviction.
+    let mut candidates: Vec<_> = cache.iter().collect();
+    candidates.sort_by_key(|(_, entry)| entry.cached_at);
+    let mut retained = cache.len();
+    let mut victims = Vec::new();
+    for (key, entry) in &candidates {
+        if retained <= cap && bytes <= byte_cap {
+            break;
+        }
+        victims.push((*key).clone());
+        retained -= 1;
+        bytes = bytes.saturating_sub(entry.size_bytes);
+    }
+    drop(candidates);
+    for key in victims {
+        cache.remove(&key);
+    }
+}
+
+async fn cached_response_bytes(
+    cache: &RwLock<HashMap<String, CacheEntry>>,
+    key: &str,
+) -> Option<Arc<[u8]>> {
+    {
+        let entries = cache.read().await;
+        let entry = entries.get(key)?;
+        if entry.expires_at > Instant::now() {
+            return Some(Arc::clone(&entry.data));
+        }
+    }
+    let mut entries = cache.write().await;
+    // A refresh may have replaced the expired entry while the write lock waited.
+    let entry = entries.get(key)?;
+    if entry.expires_at > Instant::now() {
+        return Some(Arc::clone(&entry.data));
+    }
+    entries.remove(key);
+    None
+}
+
 /// Periodic maintenance also applies a newly lowered memory profile to idle caches.
 pub(crate) async fn cleanup_response_cache() {
     let mut cache = API_CACHE.write().await;
-    let now = Instant::now();
-    cache.retain(|_, entry| entry.expires_at > now);
     let cap = crate::services::memory_profile::max_api_cache_entries();
     let byte_cap = crate::services::memory_profile::max_api_cache_bytes();
-    while cache.len() > cap
-        || cache.values().map(|entry| entry.size_bytes).sum::<usize>() > byte_cap
-    {
-        let Some(oldest) = cache
-            .iter()
-            .min_by_key(|(_, entry)| entry.cached_at)
-            .map(|(key, _)| key.clone())
-        else {
-            break;
-        };
-        cache.remove(&oldest);
-    }
+    trim_response_cache(&mut cache, Instant::now(), cap, byte_cap);
     if cache.capacity() > cache.len().saturating_mul(4).max(64) {
         let retained_capacity = cache.len().max(64);
         cache.shrink_to(retained_capacity);
@@ -179,16 +237,20 @@ fn present_credential_value(
 
 fn credential_redaction_needles(raw: &str, presented: &str, prefix: Option<&str>) -> Vec<String> {
     let mut needles = Vec::new();
-    if !raw.is_empty() {
-        needles.push(raw.to_string());
-    }
-    if !presented.is_empty() && presented != raw {
-        needles.push(presented.to_string());
-    }
-    if let Some(prefix) = prefix {
-        if !prefix.is_empty() {
-            needles.push(format!("{prefix}{presented}"));
+    let mut push = |needle: String| {
+        if !needle.is_empty() && !needles.contains(&needle) {
+            needles.push(needle);
         }
+    };
+    if let Some(prefix) = prefix.filter(|prefix| !prefix.is_empty()) {
+        push(format!("{prefix}{presented}"));
+    }
+    // Query and form placements put the value on the wire URL-encoded; an upstream that
+    // quotes the request line or body back would otherwise slip past the raw-text pass.
+    for value in [raw, presented] {
+        push(value.to_string());
+        push(url::form_urlencoded::byte_serialize(value.as_bytes()).collect());
+        push(urlencoding::encode(value).into_owned());
     }
     needles
 }
@@ -238,7 +300,7 @@ fn apply_body_signature(
     token: &str,
 ) -> Result<(), String> {
     if let Some(timestamp_field) = &sign.timestamp_field {
-        let unix = std::time::SystemTime::now()
+        let unix = crate::clock::now_system()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
@@ -274,6 +336,7 @@ impl TappApiService {
     ///
     /// # 返回
     /// API 执行结果
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub async fn execute(
         tapp_id: &str,
         api_name: &str,
@@ -410,14 +473,14 @@ impl TappApiService {
             inject_context.insert(format!("settings.{key}"), value.clone());
         }
 
-        let now = std::time::SystemTime::now()
+        let now = crate::clock::now_system()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();
         inject_context.insert("time.unix".to_string(), json!(now.as_secs()));
         inject_context.insert("time.unixMs".to_string(), json!(now.as_millis() as u64));
         inject_context.insert(
             "time.iso8601".to_string(),
-            json!(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+            json!(crate::clock::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
         );
         let nonce = rand::random::<[u8; 16]>();
         inject_context.insert("time.nonce".to_string(), json!(hex::encode(nonce)));
@@ -890,7 +953,7 @@ impl TappApiService {
         system_prompt: &str,
         prompt: &str,
     ) -> Result<String, String> {
-        let db = crate::services::tapp_registry::database().map_err(|error| {
+        let db = crate::services::process_db::database().map_err(|error| {
             tracing::error!(%error, "AI task registry unavailable");
             "AI task registry unavailable".to_string()
         })?;
@@ -1295,21 +1358,15 @@ impl TappApiService {
     }
 
     /// 获取缓存
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
     async fn get_cached(key: &str) -> Option<Value> {
-        let bytes = {
-            let mut cache = API_CACHE.write().await;
-            let entry = cache.get(key)?;
-            if entry.expires_at <= Instant::now() {
-                cache.remove(key);
-                return None;
-            }
-            Arc::clone(&entry.data)
-        };
+        let bytes = cached_response_bytes(&API_CACHE, key).await?;
         // Decoding is request-owned; no large Value clone or JSON work under the lock.
         serde_json::from_slice(&bytes).ok()
     }
 
     /// 设置缓存
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
     async fn set_cached(key: &str, data: &Value, ttl: u32) {
         let api_cap = crate::services::memory_profile::max_api_cache_entries();
         let api_bytes_cap = crate::services::memory_profile::max_api_cache_bytes();
@@ -1338,25 +1395,6 @@ impl TappApiService {
         let data: Arc<[u8]> = writer.bytes.into_boxed_slice().into();
         let mut cache = API_CACHE.write().await;
         let now = Instant::now();
-        cache.retain(|_, entry| entry.expires_at > now);
-        cache.remove(key);
-        while cache.len() >= api_cap
-            || cache
-                .values()
-                .map(|e| e.size_bytes)
-                .sum::<usize>()
-                .saturating_add(size_bytes)
-                > api_bytes_cap
-        {
-            let Some(oldest) = cache
-                .iter()
-                .min_by_key(|(_, entry)| entry.cached_at)
-                .map(|(key, _)| key.clone())
-            else {
-                break;
-            };
-            cache.remove(&oldest);
-        }
         cache.insert(
             key.to_string(),
             CacheEntry {
@@ -1366,6 +1404,7 @@ impl TappApiService {
                 cached_at: now,
             },
         );
+        trim_response_cache(&mut cache, now, api_cap, api_bytes_cap);
     }
 }
 
@@ -1969,6 +2008,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn query_credential_echoed_url_encoded_is_redacted_from_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _guard = crate::services::outbound_security::tests_lab_env_lock().await;
+        let previous_environment = std::env::var("ENVIRONMENT").ok();
+        let previous_lab_flag = std::env::var("MYRIAD_FEDERATION_LAB_PRIVATE_OUTBOUND").ok();
+        unsafe { std::env::remove_var("ENVIRONMENT") };
+        unsafe { std::env::set_var("MYRIAD_FEDERATION_LAB_PRIVATE_OUTBOUND", "1") };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        // Upstream refuses and quotes the request line back, as many APIs do.
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            loop {
+                let read = stream.read(&mut chunk).await.unwrap();
+                assert!(read > 0);
+                request.extend_from_slice(&chunk[..read]);
+                if request.windows(4).any(|part| part == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let request = String::from_utf8_lossy(&request).into_owned();
+            let request_line = request.lines().next().unwrap_or_default().to_string();
+            let body = json!({ "error": format!("bad request: {request_line}") }).to_string();
+            let response = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            request
+        });
+
+        let mut api = api_def();
+        api.endpoint = Some(format!("http://{address}/weather?q=tokyo"));
+        api.credential = Some(myriad_tapp_contract::manifest::TappApiCredentialBinding {
+            key: "owm".into(),
+            in_placement: Some(TappCredentialIn::Query),
+            field: Some("appid".into()),
+            header: None,
+            prefix: None,
+            encoding: None,
+            sign: None,
+        });
+        let credential =
+            crate::services::tapp_credentials::ResolvedApiCredential::for_test(LEAKY_CREDENTIAL);
+
+        let error = TappApiService::execute_http_api_with_credential(
+            &api,
+            &HashMap::new(),
+            Some(&credential),
+        )
+        .await
+        .unwrap_err();
+        let request = server.await.unwrap();
+
+        assert!(
+            !request.contains(LEAKY_CREDENTIAL),
+            "the regression requires the wire form to differ from the raw secret"
+        );
+        assert_no_credential_leak(&error);
+
+        match previous_environment {
+            Some(value) => unsafe { std::env::set_var("ENVIRONMENT", value) },
+            None => unsafe { std::env::remove_var("ENVIRONMENT") },
+        }
+        match previous_lab_flag {
+            Some(value) => unsafe {
+                std::env::set_var("MYRIAD_FEDERATION_LAB_PRIVATE_OUTBOUND", value)
+            },
+            None => unsafe { std::env::remove_var("MYRIAD_FEDERATION_LAB_PRIVATE_OUTBOUND") },
+        }
+    }
+
+    #[tokio::test]
     async fn query_credential_connect_failure_redacts_secret_from_error() {
         let _guard = crate::services::outbound_security::tests_lab_env_lock().await;
         let previous_environment = std::env::var("ENVIRONMENT").ok();
@@ -2383,6 +2499,10 @@ mod tests {
         assert!(encoded.bytes.len() > MAX_TAPP_NON_JSON_HTTP_REQUEST_BYTES);
     }
 }
+
+#[cfg(test)]
+#[path = "tapp_api_service/cache_trim_tests.rs"]
+mod cache_trim_tests;
 
 #[cfg(test)]
 mod response_cache_tests {

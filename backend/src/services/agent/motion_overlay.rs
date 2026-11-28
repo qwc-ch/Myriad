@@ -1,4 +1,4 @@
-// Motion overlay for Agent turns: local floor, Lite refinement, attach to result.
+// Motion overlay for Agent turns: local floor, the director's refinement, attach to result.
 
 use super::types::*;
 
@@ -50,21 +50,6 @@ pub(super) fn motion_context(
     }
 }
 
-pub(super) fn utterance_index_in_session(request: &UserRequest) -> u32 {
-    request
-        .context
-        .as_ref()
-        .and_then(|ctx| ctx.conversation_history.as_ref())
-        .map(|history| {
-            history
-                .iter()
-                .filter(|message| message.role == "user")
-                .count()
-                .saturating_sub(1) as u32
-        })
-        .unwrap_or(0)
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
 pub(super) enum MotionPublication {
@@ -85,7 +70,7 @@ impl MotionRefinementGuard {
         mut self,
         live: super::playback_direction::PlaybackDirection,
     ) {
-        tokio::spawn(async move {
+        super::merope::background::spawn("playback refinement", async move {
             let completed = tokio::select! {
                 biased;
                 _ = live.cancelled() => true,
@@ -245,9 +230,9 @@ where
 }
 
 fn spawn_chat_motion_refinement_in<F, Fut>(
-    mut context: crate::services::agent::merope::MotionContext,
+    context: crate::services::agent::merope::MotionContext,
     tx: tokio::sync::mpsc::Sender<AgentProgressEvent>,
-    mut refine: F,
+    refine: F,
     live: Option<super::playback_direction::PlaybackDirection>,
 ) -> (ChatMotionDelivery, MotionRefinementGuard)
 where
@@ -255,6 +240,29 @@ where
     Fut: std::future::Future<Output = Option<crate::services::agent::merope::PerformanceDirective>>
         + Send
         + 'static,
+{
+    spawn_refinement(context, tx, refine, live, async {
+        crate::services::agent::merope::motion::decisions_source()
+            .await
+            .is_some()
+    })
+}
+
+/// `reacts_first`: whether the director answers fast enough (a decisions
+/// model) for her to react to what they said before her reply has words.
+fn spawn_refinement<F, Fut, R>(
+    mut context: crate::services::agent::merope::MotionContext,
+    tx: tokio::sync::mpsc::Sender<AgentProgressEvent>,
+    mut refine: F,
+    live: Option<super::playback_direction::PlaybackDirection>,
+    reacts_first: R,
+) -> (ChatMotionDelivery, MotionRefinementGuard)
+where
+    F: FnMut(crate::services::agent::merope::MotionContext) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Option<crate::services::agent::merope::PerformanceDirective>>
+        + Send
+        + 'static,
+    R: std::future::Future<Output = bool> + Send + 'static,
 {
     context.phase = crate::services::agent::merope::MotionPhase::Delivery;
     context.activity = context.phase.activity().to_owned();
@@ -278,6 +286,8 @@ where
         let mut analyzed = String::new();
         let mut calls = 0;
         let mut playback_observed = false;
+        // The faces she agreed to make this round, already played.
+        let mut played = std::collections::HashSet::new();
         let cancelled = async {
             if let Some(live) = &live {
                 live.cancelled().await;
@@ -286,91 +296,143 @@ where
             }
         };
         tokio::pin!(cancelled);
-        loop {
-            tokio::select! {
+        // A decisions model answers in under a second: she reacts to what
+        // they said before her reply has words, not with the keyword floor.
+        // Her reply's direction replaces it as it arrives.
+        'run: {
+            let should_react = tokio::select! {
                 biased;
-                _ = &mut cancelled => break,
-                update = updates.changed(), if generation_open => {
-                    generation_open = update.is_ok();
-                    generated = updates.borrow_and_update().clone();
-                    if !generation_open && live.is_none() { break; }
-                },
-                _ = async {
-                    if let Some(rx) = &mut observations {
-                        let _ = rx.changed().await;
-                        rx.borrow_and_update();
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                } => {},
-            }
-            context.response_text = generated.clone();
-            if let Some(observation) = live.as_ref().and_then(|slot| slot.observation()) {
-                playback_observed = true;
-                context.rig_state = myriad_merope::sanitize_rig_state(&observation.rig);
-                context.response_text = Some(observation.upcoming_text);
-            } else if playback_observed {
-                // Once playback has been observed, stale telemetry must not
-                // revert the director to already-generated, possibly spoken text.
-                continue;
-            }
-            let text = context.response_text.as_deref().unwrap_or("").trim();
-            // Cursor/pose feedback refreshes evidence, not the model bill.
-            // A suffix of an examined window is already covered. Only new
-            // upcoming content can request another single-flight refinement.
-            if text.is_empty() || analyzed.contains(text) {
-                continue;
-            }
-            if calls >= 12 {
-                break;
-            }
-            calls += 1;
-            analyzed = text.to_owned();
-            // One in flight per round. New evidence replaces the pending value,
-            // but doesn't repeatedly cancel a model that is about to finish.
-            let result = tokio::select! {
-                biased;
-                _ = &mut cancelled => break,
-                result = refine(context.clone()) => result,
+                _ = &mut cancelled => break 'run,
+                ready = reacts_first => ready,
             };
-            if let Some(mut performance) = result {
-                // Spoken beats must use grounded phrase timing. Unanchored cues
-                // from an old window must not replay the immediate local beat.
-                performance.plan.cues.clear();
+            if should_react {
+                let mut reaction = context.clone();
+                reaction.phase = crate::services::agent::merope::MotionPhase::Reaction;
+                reaction.activity = reaction.phase.activity().to_owned();
+                reaction.response_text = None;
+                let result = tokio::select! {
+                    biased;
+                    _ = &mut cancelled => break 'run,
+                    result = refine(reaction) => result,
+                };
+                if let Some(performance) = result
+                    && updates.borrow().is_none()
+                {
+                    let agreed = agreed_faces(&performance);
+                    let sent = if let Some(live) = &live {
+                        live.publish(performance)
+                    } else {
+                        try_publish_motion(&tx, performance)
+                    };
+                    if sent {
+                        played.extend(agreed);
+                        did_publish.store(
+                            MotionPublication::Refined as u8,
+                            std::sync::atomic::Ordering::Release,
+                        );
+                    }
+                }
+            }
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut cancelled => break 'run,
+                    update = updates.changed(), if generation_open => {
+                        generation_open = update.is_ok();
+                        generated = updates.borrow_and_update().clone();
+                        if !generation_open && live.is_none() { break 'run; }
+                    },
+                    _ = async {
+                        if let Some(rx) = &mut observations {
+                            let _ = rx.changed().await;
+                            rx.borrow_and_update();
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {},
+                }
+                context.response_text = generated.clone();
                 if let Some(observation) = live.as_ref().and_then(|slot| slot.observation()) {
-                    performance.phrases = myriad_merope::grounded_speech_phrases(
-                        &serde_json::to_value(&performance.phrases).unwrap_or_default(),
-                        Some(&observation.upcoming_text),
-                    );
-                    if observation.upcoming_text.trim().is_empty() {
+                    playback_observed = true;
+                    context.rig_state = myriad_merope::sanitize_rig_state(&observation.rig);
+                    context.response_text = Some(observation.upcoming_text);
+                } else if playback_observed {
+                    // Once playback has been observed, stale telemetry must not
+                    // revert the director to already-generated, possibly spoken text.
+                    continue;
+                }
+                let text = context.response_text.as_deref().unwrap_or("").trim();
+                // Cursor/pose feedback refreshes evidence, not the model bill.
+                // A suffix of an examined window is already covered. Only new
+                // upcoming content can request another single-flight refinement.
+                if text.is_empty() || analyzed.contains(text) {
+                    continue;
+                }
+                if calls >= 12 {
+                    break 'run;
+                }
+                calls += 1;
+                analyzed = text.to_owned();
+                // One in flight per round. New evidence replaces the pending value,
+                // but doesn't repeatedly cancel a model that is about to finish.
+                let result = tokio::select! {
+                    biased;
+                    _ = &mut cancelled => break 'run,
+                    result = refine(context.clone()) => result,
+                };
+                if let Some(mut performance) = result {
+                    // Spoken beats must use grounded phrase timing. A face she
+                    // agreed to make is the director's only cue; it plays once a
+                    // round, not again with every window that still agrees.
+                    performance
+                        .plan
+                        .cues
+                        .retain(|cue| !played.contains(&cue.intent));
+                    if let Some(observation) = live.as_ref().and_then(|slot| slot.observation()) {
+                        performance.phrases = myriad_merope::grounded_speech_phrases(
+                            &serde_json::to_value(&performance.phrases).unwrap_or_default(),
+                            Some(&observation.upcoming_text),
+                        );
+                        // Beats on words already said are past; beats on time still play.
+                        performance.score = myriad_merope::grounded_score(
+                            &serde_json::to_value(&performance.score).unwrap_or_default(),
+                            Some(&observation.upcoming_text),
+                            None,
+                        );
+                        if observation.upcoming_text.trim().is_empty() {
+                            continue;
+                        }
+                    } else if playback_observed {
                         continue;
                     }
-                } else if playback_observed {
-                    continue;
-                }
-                if myriad_merope::plan_is_empty(&performance.plan) && performance.phrases.is_empty()
-                {
-                    continue;
-                }
-                let issued = performance.phrases.clone();
-                let sent = if let Some(live) = &live {
-                    live.publish(performance)
-                } else {
-                    try_publish_motion(&tx, performance)
-                };
-                if sent {
-                    for phrase in issued {
-                        context
-                            .previous_phrases
-                            .retain(|old| old.text != phrase.text);
-                        context.previous_phrases.push(phrase);
+                    if myriad_merope::plan_is_empty(&performance.plan)
+                        && performance.phrases.is_empty()
+                        && performance.score.is_empty()
+                    {
+                        continue;
                     }
-                    let excess = context.previous_phrases.len().saturating_sub(6);
-                    context.previous_phrases.drain(..excess);
-                    did_publish.store(
-                        MotionPublication::Refined as u8,
-                        std::sync::atomic::Ordering::Release,
-                    );
+                    let issued = performance.phrases.clone();
+                    let agreed = agreed_faces(&performance);
+                    let sent = if let Some(live) = &live {
+                        live.publish(performance)
+                    } else {
+                        try_publish_motion(&tx, performance)
+                    };
+                    if sent {
+                        played.extend(agreed);
+                        for phrase in issued {
+                            context
+                                .previous_phrases
+                                .retain(|old| old.text != phrase.text);
+                            context.previous_phrases.push(phrase);
+                        }
+                        let excess = context.previous_phrases.len().saturating_sub(6);
+                        context.previous_phrases.drain(..excess);
+                        did_publish.store(
+                            MotionPublication::Refined as u8,
+                            std::sync::atomic::Ordering::Release,
+                        );
+                    }
                 }
             }
         }
@@ -381,14 +443,27 @@ where
     (delivery, MotionRefinementGuard { task, published })
 }
 
+fn agreed_faces(performance: &crate::services::agent::merope::PerformanceDirective) -> Vec<String> {
+    performance
+        .plan
+        .cues
+        .iter()
+        .map(|cue| cue.intent.clone())
+        .collect()
+}
+
+/// `live`: the run is streamed to her face, so after the floor the judgment
+/// model directs the answer on the run's playback channel, as a chat reply's.
 pub(super) async fn attach_motion_to_result(
     result: Result<AgentResponse, String>,
     request: &UserRequest,
     mood: Option<crate::services::agent::merope::MoodTransition>,
     motion_style: &str,
+    live: bool,
 ) -> Result<AgentResponse, String> {
     let mut response = result?;
-    let Some(mood) = mood else {
+    // Said in a venue or a channel, the answer is not on her face to act.
+    let Some(mood) = mood.filter(|_| on_her_face(request)) else {
         return Ok(response);
     };
     let task_success = response.task.as_ref().and_then(|task| match task.status {
@@ -413,7 +488,69 @@ pub(super) async fn attach_motion_to_result(
     // The body carries the floor so a non-streaming client still gets acting.
     // Do not await Lite here — that would put its timeout in front of the reply.
     response.performance = crate::services::agent::merope::local_directive(&context);
+    if live && on_her_face(request) {
+        direct_on_playback(request, context).await;
+    }
     Ok(response)
+}
+
+/// Her figure is only on the site: a group or a chat app has no one to
+/// perform to, and directing motion there is paying for nothing.
+pub(super) fn on_her_face(request: &UserRequest) -> bool {
+    request
+        .context
+        .as_ref()
+        .is_none_or(|context| context.venue.is_none() && context.channel_chat.is_none())
+}
+
+/// Directs an answer already sent, on its run's playback channel; the
+/// client plays it while that answer is still being said.
+async fn direct_on_playback(
+    request: &UserRequest,
+    context: crate::services::agent::merope::MotionContext,
+) {
+    let Some(run_id) = request
+        .context
+        .as_ref()
+        .and_then(|context| context.run_id.as_deref())
+    else {
+        return;
+    };
+    let Some(live) = super::run_hub::get_live_run_for_user(run_id, request.user_id)
+        .await
+        .map(|run| run.playback_direction.clone())
+    else {
+        return;
+    };
+    let directed = direct_answer(
+        live.clone(),
+        context,
+        crate::services::agent::merope::refine_motion,
+    );
+    if !super::merope::background::spawn("answer motion", directed) {
+        live.finish();
+    }
+}
+
+async fn direct_answer<F, Fut>(
+    live: super::playback_direction::PlaybackDirection,
+    context: crate::services::agent::merope::MotionContext,
+    refine: F,
+) where
+    F: FnOnce(crate::services::agent::merope::MotionContext) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Option<crate::services::agent::merope::PerformanceDirective>>
+        + Send
+        + 'static,
+{
+    let directed = tokio::select! {
+        biased;
+        _ = live.cancelled() => return,
+        directed = refine(context) => directed,
+    };
+    if let Some(performance) = directed {
+        live.publish(performance);
+    }
+    live.finish();
 }
 
 #[cfg(test)]
@@ -422,6 +559,117 @@ pub(super) mod motion_refinement_tests {
     use crate::services::agent::merope::{MoodTransition, MotionContext, MotionPhase};
     use std::sync::Arc;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn a_work_answer_is_directed_on_its_playback_channel_after_it_is_sent() {
+        let live = super::super::playback_direction::PlaybackDirection::default();
+        let directed = crate::services::agent::merope::local_directive(&context()).unwrap();
+        let sent = directed.clone();
+        direct_answer(live.clone(), context(), move |_| async move { Some(sent) }).await;
+        let snapshot = live.read_after(0).await;
+        assert_eq!(snapshot.version, 1);
+        assert!(snapshot.closed, "finished once directed");
+        assert!(snapshot.performance.is_some(), "the direction stays to be read");
+
+        let cancelled = super::super::playback_direction::PlaybackDirection::default();
+        cancelled.close();
+        direct_answer(cancelled.clone(), context(), move |_| async move {
+            Some(directed)
+        })
+        .await;
+        assert_eq!(
+            cancelled.read_after(0).await.version,
+            0,
+            "a cancelled answer is not directed"
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_refinement_preserves_body_control_and_plays_an_agreed_face_once() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let live = super::super::playback_direction::PlaybackDirection::default();
+        let (mut delivery, guard) = spawn_chat_motion_refinement_in(
+            context(),
+            tx.clone(),
+            |context| async move {
+                let mut performance =
+                    crate::services::agent::merope::local_directive(&context).unwrap();
+                performance.plan.baseline = myriad_merope::parse_performance_plan(r#"{"baseline":{"expression":"warm","posture":"open","pose":{"targets":{"headTurn":-0.8,"torsoTurn":0.7,"leftArmRaise":0.9,"rightArmRaise":0},"transitionMs":250,"holdMs":0}}}"#).unwrap().baseline;
+                Some(performance)
+            },
+            Some(live.clone()),
+        );
+        delivery.observe("我在听你说。", &tx);
+        let result = tokio::time::timeout(Duration::from_secs(1), live.read_after(0))
+            .await
+            .unwrap();
+        let performance = result.performance.unwrap();
+        assert!(
+            !performance.plan.cues.is_empty(),
+            "the face she agreed to plays"
+        );
+        let pose = performance.plan.baseline.unwrap().pose.unwrap();
+        assert_eq!(pose.targets["headTurn"], -0.8);
+        assert_eq!(pose.targets["torsoTurn"], 0.7);
+        assert_eq!(pose.targets["rightArmRaise"], 0.0);
+        delivery.observe("我在听你说。然后呢？", &tx);
+        let again = tokio::time::timeout(Duration::from_secs(1), live.read_after(result.version))
+            .await
+            .unwrap();
+        assert!(
+            again.performance.unwrap().plan.cues.is_empty(),
+            "a later window that still agrees does not play it again"
+        );
+        live.close();
+        drop(delivery);
+        guard.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_quick_director_reacts_to_what_they_said_before_the_reply_has_words() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let live = super::super::playback_direction::PlaybackDirection::default();
+        let (seen, mut phases) = tokio::sync::mpsc::unbounded_channel();
+        let (mut delivery, guard) = spawn_refinement(
+            context(),
+            tx.clone(),
+            move |context| {
+                let seen = seen.clone();
+                async move {
+                    let _ = seen.send((context.phase, context.response_text.clone()));
+                    crate::services::agent::merope::local_directive(&context)
+                }
+            },
+            Some(live.clone()),
+            async { true },
+        );
+        let first = tokio::time::timeout(Duration::from_secs(1), phases.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            first,
+            (MotionPhase::Reaction, None),
+            "asked before any words of the reply"
+        );
+        let reaction = tokio::time::timeout(Duration::from_secs(1), live.read_after(0))
+            .await
+            .unwrap();
+        assert!(reaction.performance.is_some(), "and played at once");
+        delivery.observe("我在听你说。", &tx);
+        let next = tokio::time::timeout(Duration::from_secs(1), phases.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            next.0,
+            MotionPhase::Delivery,
+            "the reply's words are directed as before"
+        );
+        live.close();
+        drop(delivery);
+        guard.stop().await;
+    }
 
     pub(in crate::services::agent) fn context() -> MotionContext {
         MotionContext {
@@ -825,5 +1073,55 @@ pub(super) mod motion_refinement_tests {
             );
             assert!(events.recv().await.is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn reacts_first_cancelled_during_reaction_exits_without_panicking() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let live = super::super::playback_direction::PlaybackDirection::default();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let signal = entered.clone();
+        let (_delivery, mut guard) = spawn_refinement(
+            context(),
+            tx,
+            move |_| {
+                let signal = signal.clone();
+                async move {
+                    signal.notify_one();
+                    std::future::pending().await
+                }
+            },
+            Some(live.clone()),
+            async { true },
+        );
+        tokio::time::timeout(Duration::from_secs(1), entered.notified())
+            .await
+            .unwrap();
+        live.close();
+        let joined = tokio::time::timeout(Duration::from_secs(1), &mut guard.task)
+            .await
+            .expect("task must stop after cancellation");
+        assert!(joined.is_ok(), "cancelled reaction panicked: {joined:?}");
+        assert!(!guard.has_refinement());
+    }
+
+    #[tokio::test]
+    async fn reacts_first_cancelled_while_waiting_for_decision_source_exits_without_panicking() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let live = super::super::playback_direction::PlaybackDirection::default();
+        let (_delivery, mut guard) = spawn_refinement(
+            context(),
+            tx,
+            |_| async move { None },
+            Some(live.clone()),
+            std::future::pending(),
+        );
+        tokio::task::yield_now().await;
+        live.close();
+        let joined = tokio::time::timeout(Duration::from_secs(1), &mut guard.task)
+            .await
+            .expect("task must stop when cancelled while awaiting reacts_first");
+        assert!(joined.is_ok(), "cancelled reacts_first panicked: {joined:?}");
+        assert!(!guard.has_refinement());
     }
 }

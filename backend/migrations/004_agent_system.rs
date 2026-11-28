@@ -464,7 +464,9 @@ CREATE TABLE IF NOT EXISTS agent_persona (
     avatar_asset_id TEXT,
     avatar_generation JSONB,
     updated_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
-    updated_at TIMESTAMPTZ NOT NULL
+    updated_at TIMESTAMPTZ NOT NULL,
+    zone VARCHAR(64) NOT NULL DEFAULT '',
+    field_revs JSONB NOT NULL DEFAULT '{}'::jsonb
 );
 
 CREATE TABLE IF NOT EXISTS agent_addressee_state (
@@ -503,10 +505,27 @@ CREATE TABLE IF NOT EXISTS agent_proactive_messages (
     content TEXT NOT NULL,
     event_key VARCHAR(64),
     notified BOOLEAN NOT NULL DEFAULT false,
-    created_at TIMESTAMPTZ NOT NULL
+    created_at TIMESTAMPTZ NOT NULL,
+    say_id VARCHAR(64),
+    metadata JSONB
 );
 CREATE INDEX IF NOT EXISTS idx_agent_proactive_user_created
     ON agent_proactive_messages (user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS merope_stickers (
+    id VARCHAR(64) PRIMARY KEY,
+    picture TEXT NOT NULL,
+    meaning TEXT NOT NULL,
+    venue VARCHAR(96),
+    asset_id VARCHAR(512) NOT NULL,
+    identity VARCHAR(64) NOT NULL,
+    sent INTEGER NOT NULL DEFAULT 0,
+    last_sent_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    kept_from VARCHAR(96)
+);
+CREATE INDEX IF NOT EXISTS idx_merope_stickers_created
+    ON merope_stickers (created_at);
 
 CREATE TABLE IF NOT EXISTS agent_intentions (
     id VARCHAR(64) PRIMARY KEY,
@@ -559,14 +578,105 @@ CREATE TABLE IF NOT EXISTS agent_memories (
     invalid_at TIMESTAMPTZ,
     invalid_reason VARCHAR(16),
     created_at TIMESTAMPTZ NOT NULL,
-    updated_at TIMESTAMPTZ NOT NULL
+    updated_at TIMESTAMPTZ NOT NULL,
+    superseded_by VARCHAR(64),
+    origin VARCHAR(64) NOT NULL DEFAULT 'site'
 );
 CREATE INDEX IF NOT EXISTS idx_agent_memories_user_created
     ON agent_memories (user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_agent_memories_user_kind
     ON agent_memories (user_id, kind);
+CREATE INDEX IF NOT EXISTS idx_agent_memories_venue_created
+    ON agent_memories (venue, created_at DESC);
+-- What each memory means, as a vector: recall finds a memory by what it
+-- means as well as by its words. Kept apart so recall reads vectors only when
+-- it uses them; `digest` is of the text embedded, so an edited memory is
+-- embedded again rather than found by what it used to say.
+CREATE TABLE IF NOT EXISTS agent_memory_embeddings (
+    memory_id VARCHAR(64) PRIMARY KEY REFERENCES agent_memories(id) ON DELETE CASCADE,
+    model VARCHAR(128) NOT NULL,
+    digest VARCHAR(64) NOT NULL,
+    vector BYTEA NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL
+);
 "#,
             )
+            .await?;
+
+        // 她和谁的私聊变了就在 `myriad_conversations` 上报一声（只有那人的 id），连着的子机
+        // 立刻重读，不再轮询。schema_check::ensure_conversation_changes 跑同一份文件。
+        manager
+            .get_connection()
+            .execute_unprepared(include_str!("conversation_changes.sql"))
+            .await?;
+
+        // 同步她：设备凭据、她在站点上的那一份和搬家、她不在时存着的聊天应用来信、把她搬进空站点的导入会话、心情变化与锚点、人设字段历史。schema_check::ensure_persona_sync_tables 跑同一份文件。
+        manager
+            .get_connection()
+            .execute_unprepared(include_str!("persona_sync.sql"))
+            .await?;
+
+        // 服务端上她的日志（多端同步 S6）：每个账号按受众的日志行、封好的载荷、钥匙环、账、
+        // 伙伴 id、执笔权的签发历史、账号的地区。默认不用（HER_LOG_ENABLED）。
+        // schema_check::ensure_persona_log_tables 跑同一份文件。
+        manager
+            .get_connection()
+            .execute_unprepared(include_str!("persona_log.sql"))
+            .await?;
+
+        // 记忆的「会用到的场合」。schema_check::ensure_memory_cues_table 跑同一份文件。
+        manager
+            .get_connection()
+            .execute_unprepared(include_str!("memory_cues.sql"))
+            .await?;
+
+        // 私聊每句话的向量，跟着那句话删。schema_check::ensure_message_embeddings_table
+        // 跑同一份文件。
+        manager
+            .get_connection()
+            .execute_unprepared(include_str!("message_embeddings.sql"))
+            .await?;
+
+        // 她被要求忘掉的记忆和原话的记号（不存原话），设备合并时不让它们回来。
+        // schema_check::ensure_forgotten_table 跑同一份文件。
+        manager
+            .get_connection()
+            .execute_unprepared(include_str!("forgotten.sql"))
+            .await?;
+
+        // 她在主机上的节点：子机告诉她的事、她怎么看，按节点记下，带只追加的日志。
+        // schema_check::ensure_agent_nodes_tables 跑同一份文件。
+        manager
+            .get_connection()
+            .execute_unprepared(include_str!("agent_nodes.sql"))
+            .await?;
+
+        // 她说过的话（`speech.said`），她的日志没开时记在站点上。
+        // schema_check::ensure_speech_said_table 跑同一份文件。
+        manager
+            .get_connection()
+            .execute_unprepared(include_str!("speech_said.sql"))
+            .await?;
+
+        // 她把记下的事挂在哪个话题下：话题节点和记忆的指向。
+        // schema_check::ensure_topic_nodes_tables 跑同一份文件。
+        manager
+            .get_connection()
+            .execute_unprepared(include_str!("topic_nodes.sql"))
+            .await?;
+
+        // 她的节点照共享核心存：只追加的节点行、折叠出的头、记忆放在哪、拿不准的收件箱。
+        // schema_check::ensure_memory_nodes_tables 跑同一份文件。
+        manager
+            .get_connection()
+            .execute_unprepared(include_str!("memory_nodes.sql"))
+            .await?;
+
+        // 形象的生成任务（拆层、转头关键形）和它们跑过的每一步：进度、出错、结果放在哪、花费记在账上的哪个 id。
+        // schema_check::ensure_rig_jobs_tables 跑同一份文件。
+        manager
+            .get_connection()
+            .execute_unprepared(include_str!("rig_jobs.sql"))
             .await?;
 
         Ok(())
@@ -577,6 +687,51 @@ CREATE INDEX IF NOT EXISTS idx_agent_memories_user_kind
             .get_connection()
             .execute_unprepared(
                 r#"
+DROP TABLE IF EXISTS rig_job_keys;
+DROP TABLE IF EXISTS rig_job_steps;
+DROP TABLE IF EXISTS rig_jobs;
+DROP TABLE IF EXISTS agent_persona_field_history;
+DROP TABLE IF EXISTS agent_message_embeddings;
+DROP TABLE IF EXISTS agent_forgotten;
+DROP TABLE IF EXISTS agent_log_payloads;
+DROP TABLE IF EXISTS agent_log_rows;
+DROP TABLE IF EXISTS agent_log_object_keys;
+DROP TABLE IF EXISTS agent_log_audience_keys;
+DROP TABLE IF EXISTS agent_log_ledgers;
+DROP TABLE IF EXISTS agent_log_elsewhere;
+DROP TABLE IF EXISTS agent_log_counters;
+DROP TABLE IF EXISTS agent_log_clock;
+DROP TABLE IF EXISTS agent_log_full_links;
+DROP TABLE IF EXISTS agent_log_accounts;
+DROP TABLE IF EXISTS agent_log_partners;
+DROP TABLE IF EXISTS agent_lease_grants;
+DROP FUNCTION IF EXISTS agent_lease_grants_guard();
+DROP TABLE IF EXISTS agent_lease_ends;
+DROP TABLE IF EXISTS agent_host_import_staging;
+DROP TABLE IF EXISTS agent_host_import;
+DROP TABLE IF EXISTS agent_channel_held;
+DROP TABLE IF EXISTS agent_her_moves;
+DROP TABLE IF EXISTS agent_her_copy;
+DROP FUNCTION IF EXISTS agent_her_copy_guard(), agent_her_place_changed();
+DROP TABLE IF EXISTS agent_affect_anchor;
+DROP TABLE IF EXISTS agent_affect_events;
+DROP TABLE IF EXISTS agent_sync_devices;
+DROP TABLE IF EXISTS merope_stickers;
+DROP TABLE IF EXISTS agent_node_migrations;
+DROP TABLE IF EXISTS agent_node_instructions;
+DROP TABLE IF EXISTS agent_node_inbox;
+DROP TABLE IF EXISTS agent_node_placements;
+DROP TABLE IF EXISTS agent_takeback_check;
+DROP TABLE IF EXISTS agent_node_kept;
+DROP TABLE IF EXISTS agent_node_heads;
+DROP TABLE IF EXISTS agent_node_rows;
+DROP TABLE IF EXISTS agent_memory_topics;
+DROP TABLE IF EXISTS agent_topic_nodes;
+DROP FUNCTION IF EXISTS agent_memory_topics_forget();
+DROP TABLE IF EXISTS agent_node_events;
+DROP TABLE IF EXISTS agent_nodes;
+DROP TABLE IF EXISTS agent_memory_cues;
+DROP TABLE IF EXISTS agent_memory_embeddings;
 DROP TABLE IF EXISTS agent_memories;
 DROP TABLE IF EXISTS agent_autonomy_grants;
 DROP TABLE IF EXISTS agent_proactive_messages;
@@ -606,6 +761,15 @@ DROP TABLE IF EXISTS heartbeat_claims;
 
         manager
             .drop_table(Table::drop().table(AgentTasks::Table).to_owned())
+            .await?;
+
+        // Their triggers went with the tables.
+        manager
+            .get_connection()
+            .execute_unprepared(
+                "DROP FUNCTION IF EXISTS agent_conversation_session_changed(), \
+                 agent_conversation_message_changed(), agent_conversation_said_changed()",
+            )
             .await?;
 
         Ok(())

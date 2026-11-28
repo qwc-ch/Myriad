@@ -35,6 +35,10 @@ pub struct ConsciousnessEvent {
     pub parent_event_id: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub safe_facts: BTreeMap<String, String>,
+    /// Of a kind said only in person, what she decides to remember of it
+    /// may still become a memory of them (`gates::keeps_memory_of`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keeps_memory: bool,
 }
 
 /// Compact prior intention exposed to the decision model.
@@ -46,6 +50,15 @@ pub struct RecentIntent {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Which kind of end a live observation came from: a page of the site, or a
+/// native child on her link. Observational only, never a grant.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LiveSurface {
+    #[default]
+    Web,
+    Native,
+}
+
 /// Instant live-face / speech facts. Memory-only; never a grant or a tool.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
@@ -53,6 +66,10 @@ pub struct SelfLivePresence {
     /// Page-instance lease key, never a user identity or an authorization fact.
     #[serde(skip)]
     pub instance_id: Option<String>,
+    /// Where it was observed. Everything that reads presence as "on the site"
+    /// reads only the web surface.
+    #[serde(skip)]
+    pub surface: LiveSurface,
     pub speaking: bool,
     pub face_visible: bool,
     /// Document is visible in this browser. Independent of the face widget.
@@ -79,6 +96,11 @@ pub struct SelfLivePresence {
     /// When this observation was written. `None` is treated as expired.
     #[serde(default)]
     pub captured_at: Option<DateTime<Utc>>,
+    /// When they last came to this page or app, or did something there: its
+    /// visibility or panel changed, or they said something. Unchanged
+    /// reports keep it. Which surface they are using is the latest one.
+    #[serde(skip)]
+    pub changed_at: Option<DateTime<Utc>>,
 }
 
 /// Trusted runtime facts describing who the Agent is speaking to and what it
@@ -92,7 +114,9 @@ pub struct SelfSnapshot {
     pub persona_name: String,
     pub addressee_user_id: i32,
     pub interaction_mode: AgentInteractionMode,
-    pub mood: f64,
+    /// How she feels toward them, in the words a talk with them says it
+    /// (never the number it is kept as).
+    pub mood: String,
     pub activity: String,
     pub do_not_disturb: bool,
     pub has_active_work: bool,
@@ -112,6 +136,39 @@ pub struct SelfSnapshot {
     /// feel is the decision model's judgment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub myself: Option<SelfFacts>,
+    /// Who they are to her, as she calls them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub addressee_name: Option<String>,
+    /// Minutes since she last spoke up to them unasked, if she has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minutes_since_you_spoke_unasked: Option<f64>,
+    /// What she said to them lately unasked, newest first: what they have
+    /// already heard from her, and whether they wrote back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub said_unasked_lately: Vec<SaidUnasked>,
+    /// What she weighs about speaking up to them now, from the shared core
+    /// (`speech::facts`): why, what she said lately and whether they
+    /// answered, how long since they talked, her night, what she is doing.
+    /// When given, it carries what she said lately.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub speaking: Vec<String>,
+    /// How she was after her last exchange with them, if a moment ago.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inner: Option<String>,
+    /// The owner's Macs linked now that let the site ask them to act: a
+    /// proposal may name `mac` to run there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub macs_for_work: Vec<String>,
+}
+
+/// A line she said to them unasked.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SaidUnasked {
+    pub minutes_ago: i64,
+    /// Her words, as she said them.
+    pub line: String,
+    /// They have written to her in private since.
+    pub they_wrote_since: bool,
 }
 
 /// The persona's own day, as plain facts.
@@ -127,6 +184,9 @@ pub struct SelfFacts {
     pub hours_since_anyone: Option<f64>,
     #[serde(default)]
     pub hours_since_learned: Option<f64>,
+    /// How what happened today has left her, in words; none when even.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub today_left_you: Option<String>,
 }
 
 /// Side-effect class selected by the consciousness model.
@@ -148,6 +208,42 @@ pub struct WorkProposal {
     pub instruction: String,
     pub expected_outcome: String,
     pub source_event_id: String,
+    /// Where accepting it runs the Work; none is the site. She is offered
+    /// `mac` only while a Mac of the owner's that takes requests is linked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<WorkPlace>,
+    /// The Mac a `mac` proposal is for, chosen by the host when it is made
+    /// (whatever the model wrote here is replaced).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+}
+
+impl WorkProposal {
+    /// A proposal to run on the owner's Mac.
+    pub fn on_mac(&self) -> bool {
+        self.place == Some(WorkPlace::Mac)
+    }
+}
+
+/// Where a proposal's Work runs once accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkPlace {
+    /// On the site, her host.
+    Site,
+    /// On the owner's Mac, a child of her host (contract `act`).
+    Mac,
+}
+
+impl WorkPlace {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Site => "site",
+            Self::Mac => "mac",
+        }
+    }
 }
 
 /// Structured output accepted from the strict Lite decision call.
@@ -166,6 +262,17 @@ pub struct ConsciousnessDecision {
     pub question: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_proposal: Option<WorkProposal>,
+    /// A look at their screen only (`agent.merope.screen`): what she took
+    /// away from it, in her words; none when it only passed by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub took_in: Option<String>,
+    /// With `took_in`: how she was as she took it in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mood: Option<String>,
+    /// With `took_in`: the label (`n1`…) of the note offered her it
+    /// belongs with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -254,13 +361,8 @@ pub struct IntentRecord {
     pub updated_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<DateTime<Utc>>,
-    /// Who accepted this proposal: `user` or `autonomy`. Missing/legacy is user.
-    #[serde(default = "default_accept_source")]
+    /// Who accepted this proposal: `user` or `autonomy`.
     pub accept_source: AcceptSource,
-}
-
-fn default_accept_source() -> AcceptSource {
-    AcceptSource::User
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

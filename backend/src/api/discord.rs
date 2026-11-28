@@ -142,7 +142,7 @@ async fn reload_global_config(
     let svc = ConfigService::new(db.clone());
     match svc.load_config().await {
         Ok(cfg) => {
-            *dynamic_config.write().await = cfg;
+            crate::services::config_service::install_dynamic_config(dynamic_config, cfg).await;
         }
         Err(e) => {
             tracing::warn!("Failed to reload dynamic config after Discord OAuth: {}", e);
@@ -623,7 +623,7 @@ pub async fn oauth_callback(
         .and_then(|v| v.as_i64())
         .unwrap_or(0);
     let expires_at = if expires_in > 0 {
-        Some(chrono::Utc::now().timestamp() + expires_in)
+        Some(crate::clock::now().timestamp() + expires_in)
     } else {
         None
     };

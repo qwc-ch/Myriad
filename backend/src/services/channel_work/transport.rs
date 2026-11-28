@@ -1,6 +1,9 @@
 //! Platform senders and media I/O. No Work or session state lives here.
 use super::*;
 
+mod media;
+pub(super) use media::{ChannelImageBytes, cache_inbound_images, load_channel_image_bytes};
+
 #[derive(Clone)]
 pub enum ChannelTransport {
     Telegram {
@@ -19,6 +22,12 @@ pub enum ChannelTransport {
     Feishu {
         chat_id: String,
     },
+    OneBot {
+        user_id: String,
+        /// Set when they wrote from a group's temp session (临时会话):
+        /// replies go back through it, and there is no typing mark.
+        temp_group: Option<String>,
+    },
 }
 
 impl ChannelTransport {
@@ -28,6 +37,7 @@ impl ChannelTransport {
             Self::Discord { .. } => ChannelPlatform::Discord,
             Self::Qq { .. } => ChannelPlatform::Qq,
             Self::Feishu { .. } => ChannelPlatform::Feishu,
+            Self::OneBot { .. } => ChannelPlatform::OneBot,
         }
     }
 
@@ -37,6 +47,7 @@ impl ChannelTransport {
             Self::Discord { .. } => discord_dm_capabilities(),
             Self::Qq { .. } => qq_c2c_capabilities(),
             Self::Feishu { .. } => feishu_dm_capabilities(),
+            Self::OneBot { .. } => myriad_agent_rules::onebot::rules::onebot_private_capabilities(),
         }
     }
 
@@ -46,6 +57,7 @@ impl ChannelTransport {
             Self::Discord { .. } => DISCORD_TEXT_LIMIT,
             Self::Qq { .. } => QQ_TEXT_LIMIT,
             Self::Feishu { .. } => FEISHU_TEXT_LIMIT,
+            Self::OneBot { .. } => QQ_TEXT_LIMIT,
         }
     }
 
@@ -62,6 +74,14 @@ impl ChannelTransport {
                 passive_window_open: false,
                 remaining_passive_replies: 0,
                 typing: false,
+            },
+            Self::OneBot { temp_group, .. } => DeliveryContext {
+                inbound_msg_id: None,
+                passive_window_open: false,
+                remaining_passive_replies: 0,
+                // SnowLuma's typing mark is for friend chats only.
+                typing: temp_group.is_none()
+                    && myriad_agent_rules::onebot::rules::onebot_worker_supports_typing(),
             },
             Self::Qq { inbound_msg_id, .. } => DeliveryContext {
                 inbound_msg_id: inbound_msg_id.clone(),
@@ -88,6 +108,22 @@ impl ChannelTransport {
                 }
             }
             Self::Qq { .. } | Self::Feishu { .. } => {}
+            Self::OneBot {
+                temp_group: Some(_),
+                ..
+            } => {}
+            Self::OneBot {
+                user_id,
+                temp_group: None,
+            } => {
+                let Some(action) = myriad_agent_rules::onebot::encode::encode_typing(user_id, true)
+                else {
+                    return;
+                };
+                if let Err(error) = crate::services::onebot_send::send_action(action).await {
+                    warn!(%error, "onebot typing failed");
+                }
+            }
         }
     }
 
@@ -101,7 +137,7 @@ impl ChannelTransport {
             )
             .await
             .map_err(|error| SendError::from(error).to_string()),
-            Self::Discord { .. } | Self::Qq { .. } | Self::Feishu { .. } => {
+            Self::Discord { .. } | Self::Qq { .. } | Self::Feishu { .. } | Self::OneBot { .. } => {
                 self.send_text("请直接回复这一问。").await
             }
         }
@@ -145,7 +181,7 @@ impl ChannelTransport {
                     Self::Telegram { .. } => telegram_reply_markup(prompt),
                     Self::Discord { .. } => discord_reply_markup(prompt),
                     Self::Feishu { .. } => feishu_reply_markup(prompt),
-                    Self::Qq { .. } => None,
+                    Self::Qq { .. } | Self::OneBot { .. } => None,
                 });
             self.send_text_chunk(chunk, markup)
                 .await
@@ -159,7 +195,7 @@ impl ChannelTransport {
                         Self::Telegram { .. } => telegram_reply_markup(prompt),
                         Self::Discord { .. } => discord_reply_markup(prompt),
                         Self::Feishu { .. } => feishu_reply_markup(prompt),
-                        Self::Qq { .. } => None,
+                        Self::Qq { .. } | Self::OneBot { .. } => None,
                     });
             self.send_image_chunk(url, markup)
                 .await
@@ -204,6 +240,23 @@ impl ChannelTransport {
                     .await
                     .map_err(SendError::from)
             }
+            Self::OneBot {
+                user_id,
+                temp_group,
+            } => {
+                // SnowLuma sends markdown only as a flash-message card, not as
+                // a message segment. Tables stay readable as plain text.
+                let Some(action) =
+                    myriad_agent_rules::onebot::encode::plan_private_delivery(user_id, chunk, &[])
+                else {
+                    return Ok(());
+                };
+                let action = myriad_agent_rules::onebot::encode::via_temp_session(
+                    action,
+                    temp_group.as_deref(),
+                );
+                map_onebot_send(crate::services::onebot_send::send_action(action).await)
+            }
         }
     }
 
@@ -221,6 +274,38 @@ impl ChannelTransport {
                 return Ok(());
             }
         };
+        self.send_image_bytes(&image, markup).await
+    }
+
+    /// A sticker of hers, from its drawn PNG: a real sticker where the app
+    /// has them, a small picture elsewhere.
+    pub(crate) async fn send_sticker(&self, png: Vec<u8>) -> Result<(), SendError> {
+        let Some(prepared) = crate::services::sticker_send::prepare(png, self.platform()).await
+        else {
+            return Ok(());
+        };
+        if let Self::Telegram { token, chat_id } = self {
+            return crate::services::telegram_bot::send_sticker(
+                token,
+                chat_id,
+                &prepared.bytes,
+                None,
+            )
+            .await
+            .map_err(SendError::from);
+        }
+        let image = ChannelImageBytes {
+            bytes: prepared.bytes,
+            mime: prepared.mime.to_string(),
+        };
+        self.send_image_bytes(&image, None).await
+    }
+
+    async fn send_image_bytes(
+        &self,
+        image: &ChannelImageBytes,
+        markup: Option<Value>,
+    ) -> Result<(), SendError> {
         match self {
             Self::Telegram { token, chat_id } => crate::services::telegram_bot::send_photo(
                 token,
@@ -263,196 +348,42 @@ impl ChannelTransport {
             )
             .await
             .map_err(SendError::from),
-        }
-    }
-}
-
-async fn load_channel_image_bytes(url: &str) -> Result<ChannelImageBytes, String> {
-    let cache = crate::services::image_cache::ImageCacheService::new();
-    if cache.local_path_for_public_url(url).is_some() {
-        let (bytes, mime) = cache.read_local_public_url(url).await?;
-        return Ok(ChannelImageBytes { bytes, mime });
-    }
-    if url.starts_with("/media/assets/") {
-        let (bytes, mime) = crate::services::image_generation::read_public_local_media(url)
-            .await
-            .ok_or("imageUrl is not readable")?;
-        return Ok(ChannelImageBytes { bytes, mime });
-    }
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Err("imageUrl is not a sendable path".to_string());
-    }
-    let cached = cache.cache_image(url).await?;
-    let (bytes, mime) = cache.read_local_public_url(&cached).await?;
-    Ok(ChannelImageBytes { bytes, mime })
-}
-
-struct ChannelImageBytes {
-    bytes: Vec<u8>,
-    mime: String,
-}
-
-pub(super) async fn cache_inbound_images(
-    db: &sea_orm::DatabaseConnection,
-    user_id: i32,
-    sink: &ChannelTransport,
-    images: &[ChannelImageRef],
-) -> Result<Option<Value>, String> {
-    if images.is_empty() || !sink.capabilities().inbound_media {
-        return Ok(None);
-    }
-    let cache = crate::services::image_cache::ImageCacheService::new();
-    let mut attachments = Vec::new();
-    for image in images.iter().take(CHANNEL_IMAGE_LIMIT) {
-        match resolve_inbound_image(db, user_id, sink, image, &cache).await {
-            Ok((url, mime, size, name)) => attachments.push(serde_json::json!({
-                "name": name,
-                "mime": mime,
-                "size": size,
-                "url": url,
-            })),
-            Err(error) => {
-                warn!(%error, "channel inbound image cache failed");
-                return Err("图片暂时无法读取，请重新发送；本次没有开始办事。".into());
+            Self::OneBot {
+                user_id,
+                temp_group,
+            } => {
+                // SnowLuma fetches a `file` URL itself and cannot reach a site-relative
+                // image-cache path. Send the bytes already read, as other platforms do.
+                use base64::Engine as _;
+                let inline = format!(
+                    "base64://{}",
+                    base64::engine::general_purpose::STANDARD.encode(&image.bytes)
+                );
+                let Some(action) = myriad_agent_rules::onebot::encode::plan_private_delivery(
+                    user_id,
+                    "",
+                    &[inline],
+                ) else {
+                    return Ok(());
+                };
+                let action = myriad_agent_rules::onebot::encode::via_temp_session(
+                    action,
+                    temp_group.as_deref(),
+                );
+                map_onebot_send(crate::services::onebot_send::send_action(action).await)
             }
         }
     }
-    Ok((!attachments.is_empty()).then(|| serde_json::json!({ "attachments": attachments })))
 }
 
-async fn resolve_inbound_image(
-    db: &sea_orm::DatabaseConnection,
-    user_id: i32,
-    sink: &ChannelTransport,
-    image: &ChannelImageRef,
-    cache: &crate::services::image_cache::ImageCacheService,
-) -> Result<(String, String, usize, String), String> {
-    if cache.local_path_for_public_url(&image.url).is_some() {
-        return persist_cached(db, user_id, image, &image.url).await;
+fn map_onebot_send(
+    result: Result<Option<myriad_agent_rules::channel::ConnectFailureKind>, String>,
+) -> Result<(), SendError> {
+    match result {
+        Ok(None) => Ok(()),
+        Ok(Some(kind)) => Err(SendError::from(kind)),
+        Err(_) => Err(SendError::Transient),
     }
-    if image.url.starts_with("/media/assets/") {
-        return Ok((image.url.clone(), image.mime.clone(), 0, image.name.clone()));
-    }
-    if let ChannelTransport::Telegram { token, .. } = sink {
-        if let Some(file_id) = image.url.strip_prefix("tg:") {
-            let (bytes, mime) =
-                crate::services::telegram_bot::download_file_bytes(token, file_id).await?;
-            let stored_mime = if image.mime.starts_with("image/") {
-                image.mime.clone()
-            } else {
-                mime
-            };
-            return persist_channel_asset(
-                db,
-                user_id,
-                sink.platform(),
-                file_id,
-                bytes,
-                stored_mime,
-                image,
-            )
-            .await;
-        }
-    }
-    if let ChannelTransport::Feishu { .. } = sink {
-        if let Some(resource) = image.url.strip_prefix("feishu:") {
-            let (message_id, image_key) = resource
-                .split_once('/')
-                .ok_or("missing Feishu message resource id")?;
-            let (bytes, mime) =
-                crate::services::feishu_bot_api::download_image_bytes(message_id, image_key)
-                    .await?;
-            let stored_mime = if image.mime.starts_with("image/") {
-                image.mime.clone()
-            } else {
-                mime
-            };
-            return persist_channel_asset(
-                db,
-                user_id,
-                sink.platform(),
-                resource,
-                bytes,
-                stored_mime,
-                image,
-            )
-            .await;
-        }
-    }
-    let cached = cache.cache_image(&image.url).await?;
-    persist_cached(db, user_id, image, &cached).await
-}
-
-async fn persist_channel_asset(
-    db: &sea_orm::DatabaseConnection,
-    user_id: i32,
-    platform: ChannelPlatform,
-    producer: &str,
-    bytes: Vec<u8>,
-    mime: String,
-    image: &ChannelImageRef,
-) -> Result<(String, String, usize, String), String> {
-    let actor =
-        crate::services::media::MediaActor::user(user_id).map_err(|error| error.to_string())?;
-    let ctx = crate::services::media::MediaContext::user(
-        actor,
-        crate::services::media::MediaSource::Channel,
-    )
-    .map_err(|error| error.to_string())?
-    .with_producer_key(format!("channel:{platform}:{producer}"));
-    let size = bytes.len();
-    let (asset, _) =
-        crate::services::media::MediaService::from_data_paths(crate::services::data_paths::paths())
-            .persist_ready_bytes(
-                db,
-                ctx,
-                crate::services::media::NewMediaBytes {
-                    bytes: bytes.into(),
-                    claimed_mime: mime.clone(),
-                    filename: image.name.clone(),
-                    max_bytes: crate::services::memory_profile::note_image_limit(),
-                    derived_from_id: None,
-                    exposure: crate::services::media::MediaExposure::Private,
-                },
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-    Ok((asset.catalog_url(), mime, size, image.name.clone()))
-}
-
-/// Image-cache paths are not citable media; promote the cached bytes to an
-/// asset owned by the sender.
-async fn persist_cached(
-    db: &sea_orm::DatabaseConnection,
-    user_id: i32,
-    image: &ChannelImageRef,
-    cached: &str,
-) -> Result<(String, String, usize, String), String> {
-    let actor =
-        crate::services::media::MediaActor::user(user_id).map_err(|error| error.to_string())?;
-    let ctx = crate::services::media::MediaContext::user(
-        actor,
-        crate::services::media::MediaSource::Channel,
-    )
-    .map_err(|error| error.to_string())?;
-    let asset =
-        crate::services::media::MediaService::from_data_paths(crate::services::data_paths::paths())
-            .persist_cached(
-                db,
-                ctx,
-                cached,
-                Some(&image.mime),
-                &image.name,
-                crate::services::media::MediaExposure::Private,
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-    Ok((
-        asset.url,
-        asset.mime,
-        asset.size as usize,
-        image.name.clone(),
-    ))
 }
 
 /// Why a platform did not accept an outbound item.
@@ -486,10 +417,24 @@ impl std::fmt::Display for SendError {
 /// Persistable routing information. No token or credential can enter the registry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) enum ChannelAddress {
-    Telegram { chat_id: String },
-    Discord { channel_id: String },
-    Qq { openid: String },
-    Feishu { chat_id: String },
+    Telegram {
+        chat_id: String,
+    },
+    Discord {
+        channel_id: String,
+    },
+    Qq {
+        openid: String,
+    },
+    Feishu {
+        chat_id: String,
+    },
+    OneBot {
+        user_id: String,
+        /// Absent in addresses stored before temp sessions were answered.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        temp_group: Option<String>,
+    },
 }
 
 impl ChannelTransport {
@@ -506,6 +451,13 @@ impl ChannelTransport {
             },
             Self::Feishu { chat_id } => ChannelAddress::Feishu {
                 chat_id: chat_id.clone(),
+            },
+            Self::OneBot {
+                user_id,
+                temp_group,
+            } => ChannelAddress::OneBot {
+                user_id: user_id.clone(),
+                temp_group: temp_group.clone(),
             },
         }
     }
@@ -537,6 +489,13 @@ impl ChannelAddress {
             }),
             Self::Feishu { chat_id } => Some(ChannelTransport::Feishu {
                 chat_id: chat_id.clone(),
+            }),
+            Self::OneBot {
+                user_id,
+                temp_group,
+            } => Some(ChannelTransport::OneBot {
+                user_id: user_id.clone(),
+                temp_group: temp_group.clone(),
             }),
         }
     }
@@ -573,8 +532,7 @@ mod tests {
 
     #[test]
     fn inbound_platform_files_persist_as_user_channel_assets() {
-        let src = include_str!("transport.rs");
-        let prod = src.split("mod tests").next().expect("prod");
+        let prod = include_str!("transport/media.rs");
         assert!(prod.contains("MediaSource::Channel"));
         assert!(prod.contains("persist_channel_asset"));
         assert!(prod.contains("MediaContext::user"));

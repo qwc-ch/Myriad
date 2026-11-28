@@ -4,7 +4,7 @@ use axum::{
     extract::{ConnectInfo, Request},
     http::{StatusCode, header},
 };
-use chrono::{Duration, Local, NaiveDate, Utc};
+use chrono::{Duration, NaiveDate};
 use myriad_error::AppError;
 use sea_orm::{
     ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement, TransactionTrait,
@@ -172,15 +172,6 @@ pub(crate) async fn invalidate_summary_cache() {
 }
 
 // ── Request types ──────────────────────────────────────────────────────────
-
-#[derive(Debug, Deserialize)]
-pub struct PageviewRequest {
-    pub path: String,
-    #[serde(default)]
-    pub vid: Option<String>,
-    #[serde(default)]
-    pub referrer: Option<String>,
-}
 
 #[derive(Debug, Deserialize)]
 pub struct CollectRequest {
@@ -383,7 +374,23 @@ pub(crate) fn salt_unavailable_response() -> (StatusCode, Json<Value>) {
 /// driven by the process `TZ` env if set, otherwise the OS default.
 /// Operators should keep the server clock correct (`timedatectl` / container `TZ`).
 pub(crate) fn analytics_today() -> NaiveDate {
-    Local::now().date_naive()
+    crate::clock::now()
+        .with_timezone(&chrono::Local)
+        .date_naive()
+}
+
+/// The server-local date of a `timestamptz` column, on the same clock as
+/// [`analytics_today`]. A bare `::date` would use the database session's
+/// time zone instead, and the two disagree whenever the database runs in
+/// another zone: between local midnight and the database's, "today" would
+/// miss everything that happened so far. The offset is the current one, as
+/// for [`analytics_today`].
+pub(crate) fn analytics_day_sql(column: &str) -> String {
+    let offset = crate::clock::now()
+        .with_timezone(&chrono::Local)
+        .offset()
+        .local_minus_utc();
+    format!("({column} AT TIME ZONE INTERVAL '{offset} seconds')::date")
 }
 
 /// Display label: `TZ` if set; else `local` at UTC+0, else `UTC±N`.
@@ -393,7 +400,10 @@ pub(crate) fn analytics_tz_label() -> String {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| {
-            let secs = Local::now().offset().local_minus_utc();
+            let secs = crate::clock::now()
+                .with_timezone(&chrono::Local)
+                .offset()
+                .local_minus_utc();
             let hours = secs / 3600;
             if hours == 0 {
                 "local".to_string()
@@ -431,7 +441,6 @@ pub fn normalize_path(raw: &str) -> Option<String> {
     let mapped: Vec<String> = match collapsed[0].to_ascii_lowercase().as_str() {
         "library" => vec!["library".into()],
         "phantasi" => vec!["phantasi".into()],
-        "reports" => vec!["reports".into()],
         "config" => vec!["config".into()],
         "login" => vec!["login".into()],
         "register" => vec!["register".into()],
@@ -1123,7 +1132,10 @@ pub(super) async fn bump_country(
 }
 
 async fn maybe_prune(db: &DatabaseConnection) {
-    if !Utc::now().timestamp_subsec_nanos().is_multiple_of(100) {
+    if !crate::clock::now()
+        .timestamp_subsec_nanos()
+        .is_multiple_of(100)
+    {
         return;
     }
     let today = analytics_today();
@@ -1319,29 +1331,6 @@ impl IntakeBody for CollectRequest {
     }
 }
 
-impl IntakeBody for PageviewRequest {
-    fn vid(&self) -> Option<&str> {
-        self.vid.as_deref()
-    }
-
-    fn into_items(self) -> Result<Vec<CollectItem>, IntakeResponse> {
-        let Some(path) = normalize_path(&self.path) else {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(AppError::fail_json("invalid_path")),
-            ));
-        };
-        Ok(vec![CollectItem {
-            kind: "pageview".into(),
-            path: Some(path),
-            referrer: self.referrer,
-            ms: None,
-            name: None,
-            target: None,
-        }])
-    }
-}
-
 fn intake_skipped(reason: &'static str) -> IntakeResponse {
     (
         StatusCode::OK,
@@ -1426,30 +1415,6 @@ pub async fn collect(
         StatusCode::OK,
         Json(json!({
             "success": true,
-            "accepted": accepted,
-        })),
-    )
-}
-
-/// POST /api/analytics/pageview — single pageview (compat).
-pub async fn record_pageview(
-    axum::extract::State(dynamic_config): axum::extract::State<Arc<RwLock<DynamicConfig>>>,
-    crate::extract::Db(db): crate::extract::Db,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    request: Request,
-) -> IntakeResponse {
-    let (ctx, items) =
-        match admit_intake::<PageviewRequest>(&dynamic_config, &db, peer, request).await {
-            Ok(admitted) => admitted,
-            Err(response) => return response,
-        };
-    let accepted = run_intake(&ctx, &items).await;
-    let path = items.first().and_then(|item| item.path.clone());
-    (
-        StatusCode::OK,
-        Json(json!({
-            "success": true,
-            "path": path,
             "accepted": accepted,
         })),
     )

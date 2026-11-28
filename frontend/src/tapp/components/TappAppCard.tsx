@@ -1,5 +1,5 @@
+import type { TappInstance, TappPermission } from '@myriad/tapp-runtime'
 import type { CSSProperties, DragEvent, KeyboardEvent, MouseEvent } from 'react'
-import type { TappInstance, TappPermission } from '../types'
 import type { IconStyle } from '../utils/tappColors'
 import {
   FaCog,
@@ -16,6 +16,7 @@ import {
   AnimatePresenceShim as AnimatePresence,
   motionShim as motion,
 } from '@lib/motionShim'
+import { PERMISSION_LEVELS } from '@myriad/tapp-runtime'
 import {
 
   forwardRef,
@@ -33,7 +34,6 @@ import {
   useAnimationLevel,
 } from '../../hooks/useAnimationLevel'
 import { PERMISSION_CONFIG } from '../constants/permissions'
-import { PERMISSION_LEVELS } from '../runtime/permissionConfig'
 import { tappHasPage } from '../utils/manifestLayers'
 import { resolveManifestText } from '../utils/manifestLocale'
 import {
@@ -48,7 +48,6 @@ export type TappAppCardSize = '1x1' | '2x1'
 
 const SUBTITLE_ROTATE_MS = 3200
 const CARD_LAYOUT_STORAGE_KEY = 'tapp.listCardLayout.v2'
-const CARD_SIZE_STORAGE_KEY_LEGACY = 'tapp.listCardSizes.v1'
 
 function getTappIconStyle(tapp: TappInstance): IconStyle {
   return getTappIconStyleFromManifest({
@@ -102,9 +101,7 @@ function normalizeLocalLayout(parsed: unknown): TappAppCardLayoutLocal {
 export function loadTappAppCardLayout(): TappAppCardLayoutLocal {
   if (typeof window === 'undefined') return { sizes: {}, order: [] }
   try {
-    const raw =
-      window.localStorage.getItem(CARD_LAYOUT_STORAGE_KEY) ??
-      window.localStorage.getItem(CARD_SIZE_STORAGE_KEY_LEGACY)
+    const raw = window.localStorage.getItem(CARD_LAYOUT_STORAGE_KEY)
     if (!raw) return { sizes: {}, order: [] }
     return normalizeLocalLayout(JSON.parse(raw) as unknown)
   } catch {
@@ -796,7 +793,7 @@ export const TappAppCard = forwardRef<HTMLDivElement, TappAppCardProps>(
               {iconBadge(
                 'rest',
                 isWide ? 'w-7 h-7' : 'w-6 h-6',
-                isWide ? 'text-xl' : 'text-xl',
+                'text-xl',
               )}
             </div>
             <div className="tapp-app-card__meta">

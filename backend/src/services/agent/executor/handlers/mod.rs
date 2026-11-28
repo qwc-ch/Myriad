@@ -3,6 +3,7 @@
 //! 按能力类别分发执行逻辑
 
 mod ai_process;
+mod blog;
 mod data_read;
 mod data_write;
 mod external;
@@ -13,7 +14,7 @@ mod system_op;
 mod ui_control;
 
 use crate::services::agent::types::*;
-use crate::services::analyzer::AiAnalyzer;
+use crate::services::agent::work_call::WorkModel;
 use sea_orm::DatabaseConnection;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -21,7 +22,7 @@ use std::collections::HashMap;
 /// Handler 执行上下文
 pub struct HandlerContext<'a> {
     pub db: &'a DatabaseConnection,
-    pub ai_analyzer: Option<&'a AiAnalyzer>,
+    pub ai_analyzer: Option<&'a WorkModel>,
     pub user_id: i32,
     /// Executor-owned task identity. Capability input is never trusted to
     /// choose which task an asynchronous Tapp result will resume.
@@ -31,6 +32,30 @@ pub struct HandlerContext<'a> {
     /// 执行上下文快照（包含对话历史、角色身份等）
     pub execution_context: Option<ExecutionContext>,
     pub autonomy_permission_cap: Option<Vec<String>>,
+    /// The group chat the run happens in (`RequestContext::venue`): a call
+    /// to a device made there is for that group. Server-set only.
+    pub venue: Option<String>,
+    /// Run with nobody there to answer (`RequestContext::unattended`): with
+    /// an autonomy cap, her own doing, which a call to a device says.
+    pub unattended: bool,
+}
+
+/// What a confirmation card shows: the capability, for a name in the reader's language, and
+/// for writes whose arguments are a whole document, the changes they make rather than the
+/// arguments themselves.
+pub(crate) async fn confirmation_detail(
+    db: &sea_orm::DatabaseConnection,
+    capability_id: &str,
+    params: &HashMap<String, Value>,
+) -> Value {
+    let mut detail = serde_json::json!({ "capabilityId": capability_id });
+    if capability_id == "blog.note.update" {
+        match blog::change_preview(db, params).await {
+            Ok(preview) => detail["blogNote"] = preview,
+            Err(error) => detail["previewError"] = Value::String(error),
+        }
+    }
+    detail
 }
 
 /// 根据能力类别分发执行
@@ -56,6 +81,15 @@ pub(crate) async fn execute_local_capability(
     params: &HashMap<String, Value>,
     ctx: &HandlerContext<'_>,
 ) -> Result<Value, String> {
+    // What she asks of the owner's device goes over her link, whatever it is.
+    if capability_id.starts_with("device.") {
+        let run = crate::services::agent::link::calls::WorkFor {
+            user_id: ctx.user_id,
+            venue: ctx.venue.as_deref(),
+            her_own: ctx.autonomy_permission_cap.is_some() || ctx.unattended,
+        };
+        return crate::services::agent::link::calls::work(ctx.db, capability_id, params, run).await;
+    }
     match category {
         CapabilityCategory::DataRead => data_read::execute(capability_id, params, ctx).await,
         CapabilityCategory::DataWrite => data_write::execute(capability_id, params, ctx).await,
@@ -90,12 +124,15 @@ mod coverage {
         map.insert(
             CapabilityCategory::DataRead,
             HashSet::from([
+                "device.screen.look",
                 "platform.read",
                 "platform.stats",
                 "phantasi.read",
                 "phantasi.sources",
                 "phantasi.items",
                 "phantasi.article",
+                "blog.notes",
+                "blog.note",
                 "phantasi.stats",
                 "phantasi.discover",
                 "phantasi.page",
@@ -140,6 +177,7 @@ mod coverage {
                 "tapp.storage",
                 "phantasi.subscribe",
                 "phantasi.mark",
+                "blog.note.update",
                 "content.write",
                 "seo.apply",
             ]),
@@ -224,6 +262,8 @@ mod coverage {
         map.insert(
             CapabilityCategory::UiControl,
             HashSet::from([
+                "device.notify.post",
+                "device.voice.speak",
                 "tapp.ui",
                 "tapp.understand",
                 "tapp.interact",
@@ -283,7 +323,7 @@ mod coverage {
         );
         assert_eq!(
             registry.get_all().len(),
-            120,
+            126,
             "update handler_ids_by_category when adding a capability"
         );
     }

@@ -1,7 +1,3 @@
-import type { AgentResponse, ProcessContext } from './types'
-
-import { agentService } from './agentApi'
-
 export { agentService } from './agentApi'
 
 export type { FrontendActionHandler } from './frontendActions'
@@ -15,15 +11,31 @@ export {
   unregisterActionHandler,
 } from './frontendActions'
 
+export { memoryNodesApi } from './memoryNodesApi'
+
+export type {
+  MemoryNodeAudience,
+  MemoryNodeEntry,
+  MemoryNodeHeadItem,
+  MemoryNodeIntent,
+  MemoryNodeLine,
+  MemoryNodeList,
+  MemoryNodePage,
+  MemoryNodeSpan,
+} from './memoryNodesApi'
+
 /** Quota rejections use error.code. */
 export { AgentStreamError } from './sseTransport'
 export type {
   AgentResponse,
   AgentResponseType,
   Capability,
+  CardAnswerReply,
+  CardLine,
+  CardNow,
+  CardVersion,
   ClarificationPoint,
   ClarificationType,
-  ClarifyRequest,
   ColumnDef,
   ConversationMessage,
   CreatePresetRequest,
@@ -33,8 +45,20 @@ export type {
   FrontendAction,
   FrontendActionType,
   HeartbeatTask,
-  MemoryEntry,
+  ManagedMemory,
   MeropeStateChangedEvent,
+  MindAlert,
+  MindDoing,
+  MindEntry,
+  MindGroup,
+  MindPace,
+  MindPerson,
+  MindSnapshot,
+  MindSore,
+  MindTaste,
+  MindVitalsDay,
+  MindVoiceWeek,
+  MindWant,
   MusicControlEvent,
   OutfitOverlayEvent,
   PageElementTarget,
@@ -54,6 +78,7 @@ export type {
   ScrollOptions,
   SessionInfo,
   SessionMessage,
+  SessionPage,
   SkillInfo,
   StepCompletedEvent,
   StepDebugEvent,
@@ -74,17 +99,3 @@ export type {
   WaitingForInputEvent,
   WindowTarget,
 } from './types'
-
-export async function ask(
-  input: string,
-  context?: Partial<ProcessContext>,
-): Promise<AgentResponse> {
-  return agentService.process(input, context)
-}
-
-export async function chat(
-  input: string,
-  context?: Partial<ProcessContext>,
-): Promise<AgentResponse> {
-  return agentService.process(input, context)
-}

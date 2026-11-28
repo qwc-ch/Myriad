@@ -1,15 +1,17 @@
-import type { MediaAsset, MediaCursor, MediaFilter } from '../../services/mediaApi'
+import type { MediaAsset, MediaCursor, MediaFilter, MediaOrigin } from '../../services/mediaApi'
 import type { CommentItem } from '../../services/phantasiApi'
 import type { PhantasiNoteDoc, PhantasiSourceApplication } from '../../types/phantasi'
 import type { WorkbenchPane } from './logic/board'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import * as mediaApi from '../../services/mediaApi'
 import * as phantasiApi from '../../services/phantasiApi'
 import { userFacingError } from '../../utils/userFacingError'
+import { splitWorkbenchUploads, uploadInOrder } from './logic/mediaUpload'
 import { RequestTurn } from './logic/requestTurn'
+import { workbenchMediaFormatKey } from './logic/workbench'
 import { loadNoteDocs } from './pageData'
 
-const ALL_MEDIA: MediaFilter = { kind: 'all', format: 'all', query: '' }
+const ALL_MEDIA: MediaFilter = { origin: 'all', format: 'all', query: '' }
 
 export function usePhantasiWorkbench(
   pane: WorkbenchPane,
@@ -20,6 +22,8 @@ export function usePhantasiWorkbench(
     unscheduleFailed: string
     mediaLoadFailed: string
     mediaUploadFailed: string
+    /** 后面接「: 文件名」。 */
+    mediaUploadSkipped: string
     mediaDeleteFailed: string
     commentDeleteFailed: string
     reviewApproveFailed: string
@@ -27,15 +31,10 @@ export function usePhantasiWorkbench(
     reviewDeleteFailed: string
   },
   setError: (message: string) => void,
+  mediaOrigin?: MediaFilter['origin'] | null,
 ) {
-  // Category pickers include names used only by notes; category administration
-  // also needs those notes to preserve classifications on the other page.
-  const needsCategories =
-    pane === 'notes' ||
-    pane === 'noteCategories' ||
-    pane === 'sourceCategories' ||
-    pane === 'sources' ||
-    pane === 'add'
+  // blog 页自己取数。笔记页和分类页都要笔记，分类名和占用从笔记来。
+  const needsCategories = pane === 'notes' || pane === 'noteCategories'
   const needsNotes = pane === 'home' || pane === 'notesIo' || needsCategories
   // Overview owns real counts, the review queue, and recent media too.
   const needsMedia = pane === 'home' || pane === 'media'
@@ -47,11 +46,21 @@ export function usePhantasiWorkbench(
   const [docs, setDocs] = useState<PhantasiNoteDoc[]>([])
   const [media, setMedia] = useState<MediaAsset[]>([])
   const [mediaTotal, setMediaTotal] = useState(0)
+  const [mediaOrigins, setMediaOrigins] = useState<MediaOrigin[] | undefined>(
+    undefined,
+  )
+  const [mediaFormats, setMediaFormats] = useState<string[] | undefined>(
+    undefined,
+  )
   const [mediaFilter, setMediaFilter] = useState<MediaFilter>(ALL_MEDIA)
   const [mediaCursor, setMediaCursor] = useState<MediaCursor | null>(null)
   const [mediaEpoch, setMediaEpoch] = useState(0)
   const mediaFetching = useRef(false)
-  const activeMediaFilter = pane === 'media' ? mediaFilter : ALL_MEDIA
+  const effectiveMediaFilter = useMemo<MediaFilter>(
+    () => (mediaOrigin ? { ...mediaFilter, origin: mediaOrigin } : mediaFilter),
+    [mediaFilter, mediaOrigin],
+  )
+  const activeMediaFilter = pane === 'media' ? effectiveMediaFilter : ALL_MEDIA
   const [comments, setComments] = useState<CommentItem[]>([])
   const [applications, setApplications] = useState<PhantasiSourceApplication[]>(
     [],
@@ -61,6 +70,7 @@ export function usePhantasiWorkbench(
   const [commentsLoading, setCommentsLoading] = useState(false)
   const [applicationsLoading, setApplicationsLoading] = useState(false)
   const [busy, setBusy] = useState(false)
+  const [uploadProgress, setUploadProgress] = useState<{ current: number; total: number } | null>(null)
   const notesTurn = useRef(new RequestTurn())
   const mediaTurn = useRef(new RequestTurn())
   const commentsTurn = useRef(new RequestTurn())
@@ -102,6 +112,27 @@ export function usePhantasiWorkbench(
         setMedia(next.items)
         setMediaTotal(next.total ?? 0)
         setMediaCursor(next.next_cursor)
+        if (next.origins) {
+          setMediaOrigins(next.origins)
+        } else if (
+          activeMediaFilter.origin === 'all' &&
+          activeMediaFilter.format === 'all' &&
+          !activeMediaFilter.query.trim()
+        ) {
+          setMediaOrigins(
+            Array.from(new Set(next.items.map(mediaApi.mediaAssetOrigin))),
+          )
+        }
+        if (next.formats) {
+          setMediaFormats(next.formats)
+        } else if (
+          activeMediaFilter.format === 'all' &&
+          !activeMediaFilter.query.trim()
+        ) {
+          setMediaFormats(
+            Array.from(new Set(next.items.map(workbenchMediaFormatKey))),
+          )
+        }
       }
     } catch (err) {
       if (signal.aborted) return
@@ -255,15 +286,32 @@ export function usePhantasiWorkbench(
     [setError],
   )
 
+  // 多个文件一个接一个传，全部传完只刷新一次列表。不能传的类型直接跳过并提示。
   const upload = useCallback(
-    async (file: File) => {
+    async (files: readonly File[]) => {
+      const { accepted, rejected } = splitWorkbenchUploads(files)
+      const skipped = rejected.length > 0
+        ? `${labelsRef.current.mediaUploadSkipped}: ${rejected.map(file => file.name).join('、')}`
+        : ''
+      if (skipped) setError(skipped)
+      if (accepted.length === 0) return
       setBusy(true)
+      setUploadProgress({ current: 1, total: accepted.length })
       try {
-        await mediaApi.uploadMedia(file)
-        setMediaEpoch(value => value + 1)
-      } catch (err) {
-        setError(userFacingError(err, labelsRef.current.mediaUploadFailed))
+        const { done, failed } = await uploadInOrder(
+          accepted,
+          file => mediaApi.uploadMedia(file),
+          index => setUploadProgress({ current: index + 1, total: accepted.length }),
+        )
+        if (done > 0) setMediaEpoch(value => value + 1)
+        if (failed.length > 0) {
+          const detail = userFacingError(failed[0]?.error, labelsRef.current.mediaUploadFailed)
+          const names = failed.map(row => row.item.name).join('、')
+          // 同一个提示位会顶掉前面的，跳过的文件一并带上。
+          setError([`${detail}: ${names}`, skipped].filter(Boolean).join(' '))
+        }
       } finally {
+        setUploadProgress(null)
         setBusy(false)
       }
     },
@@ -396,7 +444,9 @@ export function usePhantasiWorkbench(
     docs,
     media,
     mediaTotal,
-    mediaFilter,
+    mediaOrigins,
+    mediaFormats,
+    mediaFilter: effectiveMediaFilter,
     setMediaFilter,
     mediaHasMore: mediaCursor !== null,
     loadMoreMedia,
@@ -407,6 +457,7 @@ export function usePhantasiWorkbench(
     commentsLoading,
     applicationsLoading,
     busy,
+    uploadProgress,
     removeNote,
     removeNotes,
     removeComments,

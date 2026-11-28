@@ -12,6 +12,7 @@ mod recipes;
 mod recovery_tests;
 mod state;
 mod store;
+mod stuck;
 #[cfg(test)]
 mod tests;
 mod tool_schema;
@@ -19,11 +20,15 @@ mod tools;
 
 use super::{Agent, capability, executor, types::*};
 use crate::services::agent::capability::CapabilityRef;
-use crate::services::analyzer::tool_calling::{ToolCall, ToolDefinition, ToolMessage};
+use crate::services::analyzer::tool_calling::{ToolCall, ToolDefinition, ToolMessage, ToolTurnFailure};
 use serde_json::{Value, json};
-use std::collections::HashMap;
-pub(crate) use state::is_work_recipe;
+pub(crate) use state::{MAX_ACTIVE_MS, is_work_recipe};
 use state::*;
+
+/// Told to the model after a reply was cut at the output limit; seen twice in a row, the
+/// run stops for the user instead.
+const CUT_OFF_NOTE: &str = "[Your last reply was cut off at the output limit before it finished, so nothing ran. Do less per reply: for blog.note.update send edits in batches of about thirty, never the whole body of a long note.]";
+use std::collections::HashMap;
 pub(crate) use store::{expire_question, recover};
 use tokio::sync::mpsc::Sender;
 
@@ -100,7 +105,7 @@ impl Agent {
             steps,
             expected_output: OutputFormat::Json,
             estimated_duration_ms,
-            created_at: chrono::Utc::now(),
+            created_at: crate::clock::now(),
             metadata,
             page_context,
             conversation_context,
@@ -128,14 +133,6 @@ impl Agent {
         preset_id: i32,
         tx: Option<Sender<AgentProgressEvent>>,
     ) -> Result<AgentResponse, String> {
-        // A saved preset is an execution shortcut, not a way around her mood.
-        let refusal = super::merope::maybe_refuse_new_task(&self.db, request.user_id).await;
-        if let Some(response) = self
-            .mood_refuse_response(request.user_id, refusal, tx.as_ref())
-            .await
-        {
-            return Ok(response);
-        }
         let mut state = self.new_work_checkpoint(&request).await;
         let call = ToolCall {
             id: format!("preset_{}", uuid::Uuid::new_v4().simple()),
@@ -178,24 +175,40 @@ impl Agent {
             .insert("_task_id".into(), json!(task.task_id));
         // Memory is recalled for the person this turn serves, in front of that
         // person only. The loop passes it on as untrusted reference data.
-        match super::memory::unified::recall(
+        let mut recall = stuck::Recall::default();
+        match super::memory::work_memory::recall_for_run(
             &self.db,
             request.user_id,
-            &super::memory::unified::Audience::private(request.user_id),
-            Some(&request.raw_input),
-            &super::memory::unified::MemoryKind::FOR_WORK,
+            &request.raw_input,
             4,
         )
         .await
         {
             Ok(memories) if !memories.is_empty() => {
+                // While she lives on another end, Work is the plain
+                // assistant: nothing of her comes to mind, only Work's own
+                // lessons (H3e-9).
+                let away = !crate::services::persona_sync::lease::place().here();
+                let persona_sources =
+                    crate::services::agent::merope::api::store::PERSONA_MEMORY_SOURCES;
+                let given: Vec<_> = memories
+                    .iter()
+                    .filter(|memory| !away || !persona_sources.contains(&memory.source.as_str()))
+                    .collect();
                 context.memory_context = Some(
-                    memories
+                    given
                         .iter()
                         .map(|m| m.content.chars().take(1000).collect::<String>())
                         .collect::<Vec<_>>()
                         .join("\n"),
                 );
+                recall.shown = given
+                    .iter()
+                    .map(|memory| super::memory::work_memory::Shown {
+                        id: memory.id.clone(),
+                        ..Default::default()
+                    })
+                    .collect();
             }
             Ok(_) => {}
             Err(error) => tracing::warn!(%error, "[Work] memory recall failed"),
@@ -231,6 +244,7 @@ impl Agent {
             active_ms: 0,
             plan: json!([]),
             final_text: String::new(),
+            recall,
         }
     }
 
@@ -287,15 +301,30 @@ impl Agent {
             state.task.step_results.keys().cloned().collect();
         super::merope::mark_activity(&self.db, state.user_id, "working").await;
         let result =
-            match crate::services::ai::create_ai_analyzer_for_tier(crate::config::ModelTier::Pro)
-                .await
-            {
+            match super::work_call::WorkModel::configured(crate::config::ModelTier::Pro).await {
                 Some(analyzer) => {
                     self.drive_work_loop(&mut state, tx.clone(), &emitter, &analyzer)
                         .await
                 }
                 None => Err("No Work model is configured".into()),
             };
+        // Unattended, nobody can answer: a task that stops to ask ends here,
+        // saying what it stopped on, instead of waiting out its expiry.
+        let result = match result {
+            Ok(()) if unattended_and_waiting(&state) => {
+                let asked = state
+                    .task
+                    .pending_question
+                    .take()
+                    .map(|question| question.question)
+                    .unwrap_or_default();
+                state.wait = None;
+                Err(format!(
+                    "Stopped: running unattended, it needed an answer nobody could give ({asked})"
+                ))
+            }
+            other => other,
+        };
         if let Err(error) = result {
             if executor::is_cancelled(&state.task.task_id).await {
                 state.task.status = TaskStatus::Cancelled;
@@ -304,9 +333,13 @@ impl Agent {
             }
             state.task.error = Some(error.clone());
             state.final_text = error;
-            state.task.completed_at = Some(chrono::Utc::now());
-            // A stale worker must not overwrite a newer continuation.
-            store::save(&self.db, &mut state).await?;
+            state.task.completed_at = Some(crate::clock::now());
+            // A stale worker must not overwrite a newer continuation. She is
+            // not working on it any more either way.
+            if let Err(error) = store::save(&self.db, &mut state).await {
+                super::merope::mark_activity(&self.db, state.user_id, "idle").await;
+                return Err(error);
+            }
         }
         super::merope::mark_activity(&self.db, state.user_id, "idle").await;
         if state.task.status == TaskStatus::WaitingForInput {
@@ -341,7 +374,15 @@ impl Agent {
                         user_input: &state.request.raw_input,
                         recipe,
                         success: state.task.status == TaskStatus::Completed,
+                        reply: &state.final_text,
                         step_results: Some(&state.task.step_results),
+                        session_id: state
+                            .request
+                            .context
+                            .as_ref()
+                            .and_then(|context| context.session_id.as_deref()),
+                        task_id: Some(&state.task.task_id),
+                        shown: &state.recall.shown,
                     },
                 )
                 .await;
@@ -366,25 +407,9 @@ impl Agent {
         state: &mut Checkpoint,
         tx: Option<Sender<AgentProgressEvent>>,
         emitter: &executor::events::StepEventEmitter,
-        analyzer: &crate::services::analyzer::AiAnalyzer,
+        analyzer: &super::work_call::WorkModel,
     ) -> Result<(), String> {
-        // Legacy checkpoints keep their already-consumed context estimate.
-        let budget = state.budget.get_or_insert_with(|| budget::Budget {
-            spent_tokens: (state.input_chars.div_ceil(4) as u64).saturating_add(
-                state
-                    .history
-                    .iter()
-                    .filter_map(|message| {
-                        if let ToolMessage::Assistant { turn } = message {
-                            Some(turn.native.to_string().len().div_ceil(4) as u64)
-                        } else {
-                            None
-                        }
-                    })
-                    .sum::<u64>(),
-            ),
-            ..Default::default()
-        });
+        let budget = state.budget.get_or_insert_with(budget::Budget::default);
         // A reservation left by a killed request is charged once, never reset.
         budget.settle(None);
         store::save(&self.db, state).await?;
@@ -400,7 +425,7 @@ impl Agent {
         state: &mut Checkpoint,
         tx: Option<Sender<AgentProgressEvent>>,
         emitter: &executor::events::StepEventEmitter,
-        analyzer: &crate::services::analyzer::AiAnalyzer,
+        analyzer: &super::work_call::WorkModel,
     ) -> Result<(), String> {
         loop {
             if executor::is_cancelled(&state.task.task_id).await {
@@ -455,25 +480,45 @@ impl Agent {
                 }
                 continue;
             }
+            if let Some(at) = state.recall.pending.take() {
+                self.give_when_stuck(state, at).await;
+                store::save(&self.db, state).await?;
+            }
             let granted = tools::granted_for(state, &self.db).await;
             state.prune_results();
             let definitions = tools::definitions(state, &granted).await;
             let system = tools::system_prompt(state, &granted).await;
+            // What the provider is sent, not the stored struct: each assistant turn keeps
+            // both a parsed copy and its native message, and only the native one goes out.
             let input_chars = system.chars().count()
-                + serde_json::to_string(&state.history)
-                    .unwrap()
-                    .chars()
-                    .count()
+                + crate::services::analyzer::tool_calling::history_wire_chars(&state.history)
                 + serde_json::to_string(&definitions).unwrap().chars().count();
             if state.input_chars.saturating_add(input_chars) > MAX_INPUT_CHARS {
                 return Err("The task reached its context budget".into());
             }
-            // UTF-8 bytes provide a conservative preflight estimate; provider usage
-            // settles the reservation. No tokenizer or dollar price is invented.
-            let input_estimate = (system.len()
-                + serde_json::to_vec(&state.history).unwrap().len()
-                + serde_json::to_vec(&definitions).unwrap().len())
-                as u64;
+            // Anchored on the provider's own count of the last turn, so a long prompt or a
+            // long reasoning trace is counted once and exactly; only what is new since is
+            // estimated (tool results, this round's tool list and system prompt). Provider
+            // usage still settles the reservation. Raw characters counted every English
+            // character as a token and refused turns with most of the budget left.
+            let input_estimate = {
+                use crate::services::analyzer::tool_calling::{
+                    approx_tokens, history_input_estimate,
+                };
+                let anchored = state.history.iter().any(|message| {
+                    matches!(message, ToolMessage::Assistant { turn } if turn.usage.is_some())
+                });
+                let history = history_input_estimate(&state.history);
+                if anchored {
+                    // The anchor already holds last round's system prompt and tools; add this
+                    // round's tool list again in case discovery grew it.
+                    history + approx_tokens(&serde_json::to_string(&definitions).unwrap())
+                } else {
+                    history
+                        + approx_tokens(&system)
+                        + approx_tokens(&serde_json::to_string(&definitions).unwrap())
+                }
+            };
             let max_output = state
                 .budget
                 .as_mut()
@@ -531,13 +576,34 @@ impl Agent {
                 .saturating_add(started.elapsed().as_millis() as u64);
             let charged =
                 crate::services::ai_cost_ledger::work_tokens().saturating_sub(before_tokens);
+            let reported_usage = match &turn {
+                Ok(turn) => turn.usage.is_some(),
+                Err(error) => error
+                    .downcast_ref::<ToolTurnFailure>()
+                    .is_some_and(|failure| failure.usage.is_some()),
+            };
             state
                 .budget
                 .as_mut()
                 .unwrap()
-                .settle((turn.is_ok() && charged > 0).then_some(charged));
+                // An interrupted stream's length estimate cannot release unobserved output.
+                // A provider usage report can settle it even when the response failed.
+                .settle((charged > 0 && (turn.is_ok() || reported_usage)).then_some(charged));
             let turn = match turn {
                 Ok(turn) => turn,
+                // A reply cut at the output limit ran nothing; asking the user to retry
+                // would send the same request into the same limit. Tell the model once.
+                Err(error)
+                    if error.to_string()
+                        == crate::services::analyzer::tool_calling::OUTPUT_LIMIT_CUT
+                        && !state.history.last().is_some_and(|message| {
+                            matches!(message, ToolMessage::User { content } | ToolMessage::Tool { content, .. } if content.ends_with(CUT_OFF_NOTE))
+                        }) =>
+                {
+                    state.note_for_model(CUT_OFF_NOTE);
+                    store::save(&self.db, state).await?;
+                    continue;
+                }
                 Err(error) => {
                     // A model transport failure did not execute a tool. Keep
                     // completed actions and the exact provider continuation.
@@ -555,7 +621,7 @@ impl Agent {
                 state.history.push(ToolMessage::Assistant { turn });
                 state.task.status = TaskStatus::Completed;
                 state.task.progress = 100;
-                state.task.completed_at = Some(chrono::Utc::now());
+                state.task.completed_at = Some(crate::clock::now());
                 store::save(&self.db, state).await?;
                 return Ok(());
             }
@@ -591,6 +657,35 @@ impl Agent {
         }
     }
 
+    /// Where the run is stuck, once: the one lesson or pattern its failure
+    /// names, given as untrusted reference data before the model goes on.
+    async fn give_when_stuck(&self, state: &mut Checkpoint, at: stuck::At) {
+        let found = super::memory::work_memory::recall_when_stuck(
+            &self.db,
+            state.user_id,
+            &at.query,
+            &state.recall.shown_ids(),
+        )
+        .await;
+        let memory = match found {
+            Ok(Some(memory)) => memory,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(%error, "[Work] memory recall where stuck failed");
+                return;
+            }
+        };
+        let content: String = memory.content.chars().take(1000).collect();
+        state.history.push(ToolMessage::User {
+            content: stuck::note(&content),
+        });
+        state.recall.shown.push(super::memory::work_memory::Shown {
+            id: memory.id,
+            stuck: Some(at.tool),
+            failed_again: false,
+        });
+    }
+
     async fn work_tool(
         &self,
         state: &mut Checkpoint,
@@ -601,10 +696,10 @@ impl Agent {
         let params: Value = match serde_json::from_str(&call.arguments) {
             Ok(Value::Object(params)) => Value::Object(params),
             _ => {
-                finish_call(
+                finish_tool_call(
                     state,
                     &pending,
-                    Err("Tool arguments must be a JSON object".into()),
+                    Err("Tool arguments were not a complete JSON object; a long reply is usually cut off at the output limit. Nothing ran. Split the work into smaller calls (for blog.note.update, edits in batches of about thirty).".into()),
                     0,
                 );
                 return Ok(false);
@@ -668,8 +763,12 @@ impl Agent {
             super::tool_permissions::capability_allowed_for_grants(id, &params_map, &granted).await;
         let validation = tool_schema::prepare(&capability.input_schema)
             .and_then(|schema| schema.validate(&params));
-        if let Err(error) = permission.and(validation) {
+        if let Err(error) = permission {
             finish_call(state, &pending, Err(error), 0);
+            return Ok(false);
+        }
+        if let Err(error) = validation {
+            finish_tool_call(state, &pending, Err(error), 0);
             return Ok(false);
         }
         let mcp_output_schema =
@@ -719,15 +818,17 @@ impl Agent {
         {
             if reject_unattended_confirmation(state, &pending, id, risk) {
                 return Ok(false);
-            } else if state.user_id != super::SYSTEM_USER_ID
+            } else if !runs_unattended(state)
                 && pending.approval.as_deref() != Some(&fingerprint)
             {
                 let mut question = UserQuestion::confirmation(
                     &message,
                     &format!("{}\n{}", capability.name, preview(&json!(params_map), 6000)),
                 );
+                question.detail =
+                    Some(executor::handlers::confirmation_detail(&self.db, id, &params_map).await);
                 question.expires_at = Some(
-                    chrono::Utc::now()
+                    crate::clock::now()
                         + chrono::Duration::minutes(
                             if matches!(risk, RiskLevel::High | RiskLevel::Critical) {
                                 5
@@ -773,7 +874,9 @@ impl Agent {
         budget.reserved_tokens = allowance;
         let request_budget =
             crate::services::analyzer::request_budget::RequestBudget::new(allowance);
-        let effectful = capability.category != CapabilityCategory::DataRead;
+        let effectful = has_effects(&capability);
+        let effect_key_for_retry = effect_key.clone();
+        let mut not_applied = false;
         if effectful {
             state.attempted_effects.insert(effect_key);
         }
@@ -788,13 +891,14 @@ impl Agent {
                 &call.id,
                 state.calls as u32,
                 (state.calls + state.pending.len()) as u32,
+                id,
                 &capability.name,
                 capability.description.clone(),
             )
             .await;
         let started = std::time::Instant::now();
         let tier = super::tier_router::resolve_tier_with_breaker(id, step.model_tier);
-        let analyzer = crate::services::ai::create_ai_analyzer_for_tier(tier).await;
+        let analyzer = super::work_call::WorkModel::configured(tier).await;
         let handler = executor::handlers::HandlerContext {
             db: &self.db,
             ai_analyzer: analyzer.as_ref(),
@@ -803,6 +907,16 @@ impl Agent {
             step_id: Some(call.id.clone()),
             execution_context: Some(context.clone()),
             autonomy_permission_cap: context.autonomy_permission_cap.clone(),
+            venue: state
+                .request
+                .context
+                .as_ref()
+                .and_then(|context| context.venue.clone()),
+            unattended: state
+                .request
+                .context
+                .as_ref()
+                .is_some_and(|context| context.unattended),
         };
         let timeout = super::executor_utils_pure::step_timeout_secs(
             step.timeout_ms,
@@ -845,9 +959,15 @@ impl Agent {
                 )
                 .await
             }
-            // Any failed effectful call goes to recovery below, whatever its
-            // outcome, so the Work loop needs only the message.
-            Err(error) => Err(error.message),
+            // Refused or failed before taking effect: nothing to reconcile,
+            // and the same call may be tried again.
+            Err(error) => {
+                if !error.outcome.may_have_applied() {
+                    state.attempted_effects.remove(&effect_key_for_retry);
+                    not_applied = true;
+                }
+                Err(error.message)
+            }
         };
         state.task.execution_context = Some(context);
         super::tier_router::record_step_to_breaker(tier, output.is_ok());
@@ -886,14 +1006,18 @@ impl Agent {
                 .step_failed(&call.id, state.calls as u32, duration, error)
                 .await;
         }
-        if effectful && output.is_err() && !executor::is_cancelled(&state.task.task_id).await {
+        if effectful
+            && !not_applied
+            && output.is_err()
+            && !executor::is_cancelled(&state.task.task_id).await
+        {
             // Preserve the pending call and its in-flight identity for reconciliation.
             state.wait = Some(Wait::Recovery);
             state.task.set_pending_question(UserQuestion::free_text("The operation did not return a verified result. Reply to continue and check its outcome before taking further action.",&capability.name,true));
             return Ok(true);
         }
         state.inflight = None;
-        finish_call(state, &pending, output, duration);
+        finish_tool_call(state, &pending, output, duration);
         Ok(false)
     }
 }
@@ -908,18 +1032,58 @@ fn request_evidence(request: &UserRequest, recipe: &Recipe, task: &TaskState) ->
         "music":recipe.metadata.get("music_status"),"windows":recipe.metadata.get("window_state")})
 }
 
-/// Heartbeat cannot authorize High and above, nor capabilities that create or
+/// Unattended Work (the heartbeat, or a run marked unattended) cannot
+/// authorize High and above, nor capabilities that create or
 /// trigger further automatic runs (`unattended_may_auto_run`). The call is
 /// recorded as a tool error and the handler is not entered, so there is no
 /// effect. Other Low / Medium calls return false and auto-run. Interactive
 /// users are unchanged.
+/// Run unattended (the heartbeat) and stopped to wait for someone.
+fn unattended_and_waiting(state: &Checkpoint) -> bool {
+    runs_unattended(state) && state.task.status == TaskStatus::WaitingForInput
+}
+
+/// Nobody is there to answer: the heartbeat, or a run for a person that
+/// is marked so (their instruction come due, `RequestContext::unattended`).
+fn runs_unattended(state: &Checkpoint) -> bool {
+    state.user_id == super::SYSTEM_USER_ID
+        || state
+            .request
+            .context
+            .as_ref()
+            .is_some_and(|context| context.unattended)
+}
+
+/// Whether a call may change something outside the task: anything but a
+/// data read, unless it only looks (queries, summaries) and needs no
+/// confirmation. A look at the page or the player can be taken twice.
+fn has_effects(capability: &Capability) -> bool {
+    use crate::services::agent::IntentAction;
+    if capability.category == CapabilityCategory::DataRead {
+        return false;
+    }
+    let only_looks = !capability.supported_actions.is_empty()
+        && capability.supported_actions.iter().all(|action| {
+            matches!(
+                action,
+                IntentAction::Query
+                    | IntentAction::Summarize
+                    | IntentAction::Analyze
+                    | IntentAction::Monitor
+                    | IntentAction::Compare
+                    | IntentAction::Recommend
+            )
+        });
+    !(only_looks && !capability.requires_confirmation)
+}
+
 pub(super) fn reject_unattended_confirmation(
     state: &mut Checkpoint,
     pending: &PendingCall,
     capability_id: &str,
     risk: RiskLevel,
 ) -> bool {
-    if state.user_id != super::SYSTEM_USER_ID {
+    if !runs_unattended(state) {
         return false;
     }
     if super::executor_resolve_pure::unattended_may_auto_run(capability_id, risk) {
@@ -934,18 +1098,65 @@ pub(super) fn reject_unattended_confirmation(
     true
 }
 
+/// A call that ended without its tool having its say: refused, declined,
+/// or a bookkeeping tool of the loop's own. Only a third same call of it is
+/// where the run is stuck.
 fn finish_call(
     state: &mut Checkpoint,
     pending: &PendingCall,
     result: Result<Value, String>,
     duration_ms: u64,
 ) {
-    if let Ok(params) = serde_json::from_str::<Value>(&pending.call.arguments) {
-        *state
-            .call_counts
-            .entry(operation_key(&pending.call.name, &params))
-            .or_default() += 1;
-    }
+    finish(state, pending, result, duration_ms, false)
+}
+
+/// A call the tool answered, or whose arguments failed: an error or an
+/// empty result is where the run is stuck too (see `stuck`).
+fn finish_tool_call(
+    state: &mut Checkpoint,
+    pending: &PendingCall,
+    result: Result<Value, String>,
+    duration_ms: u64,
+) {
+    finish(state, pending, result, duration_ms, true)
+}
+
+fn finish(
+    state: &mut Checkpoint,
+    pending: &PendingCall,
+    result: Result<Value, String>,
+    duration_ms: u64,
+    answered: bool,
+) {
+    let arguments = serde_json::from_str::<Value>(&pending.call.arguments).ok();
+    let count = match &arguments {
+        Some(params) => {
+            let count = state
+                .call_counts
+                .entry(operation_key(&pending.call.name, params))
+                .or_default();
+            *count += 1;
+            *count
+        }
+        None => 1,
+    };
+    let ended = match (&result, answered) {
+        (Ok(output), true) => stuck::Ended::Returned(output),
+        (Err(error), true) => stuck::Ended::Failed(error),
+        _ => stuck::Ended::Other,
+    };
+    let failed = match &ended {
+        stuck::Ended::Failed(_) => true,
+        stuck::Ended::Returned(output) => stuck::returned_failure(output).is_some(),
+        stuck::Ended::Other => false,
+    };
+    let at = stuck::stuck_on(
+        &pending.call.name,
+        arguments.as_ref().unwrap_or(&Value::Null),
+        ended,
+        count,
+    );
+    state.recall.after_call(&pending.call.name, failed, at);
     let (output, error) = match result {
         Ok(output) => (Some(output), None),
         Err(error) => (None, Some(error)),

@@ -1,5 +1,6 @@
 import type { WidgetComponentProps } from '../widgetGridTypes'
 import { MyriadStoreIcon } from '@lib/brandIcons'
+import { LuPause, LuPlay } from '@lib/icons'
 import { MotionEntrance } from '@lib/motionEntrance'
 import {
   AnimatePresenceShim as AnimatePresence,
@@ -9,14 +10,13 @@ import {
 import { memo, useCallback, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useI18n } from '../../contexts/I18nContext'
-import {
-  useLoopAnimation,
-  useVisibilityInterval,
-} from '../../hooks/animation'
+import { useLoopAnimation } from '../../hooks/animation'
 import { isExlight, useAnimationLevel } from '../../hooks/useAnimationLevel'
 import { useWidgetSize } from '../../hooks/useWidgetSize'
+import { isFullPageSitePath } from '../../services/agent/navigateTarget'
 import { ClampText, FitText } from './shared/FitText'
 import { GlowBackground } from './shared/GlowBackground'
+import { useWidgetRotation } from './shared/useWidgetRotation'
 import { WidgetShell } from './shared/WidgetShell'
 import { useWelcomeTime, welcomeGreetingKey } from './useWelcomeTime'
 
@@ -30,6 +30,13 @@ interface NavigationGuide {
 
 const WELCOME_ICON_ASSET = '/icons/widgets/welcome.webp'
 
+/** 往后翻从右边进、往前翻从左边进。 */
+const GUIDE_SLIDE = {
+  enter: (direction: number) => ({ opacity: 0, x: 20 * direction }),
+  center: { opacity: 1, x: 0 },
+  exit: (direction: number) => ({ opacity: 0, x: -20 * direction }),
+}
+
 const WelcomeWidgetContent = memo(
   ({ config, isEditMode, isPreview }: WidgetComponentProps) => {
     const { containerRef, scale, fontScale, height } = useWidgetSize(
@@ -37,7 +44,7 @@ const WelcomeWidgetContent = memo(
       isPreview ? 1 : undefined,
     )
     const anim = useAnimationLevel()
-    const { t, locale } = useI18n()
+    const { t, format, locale } = useI18n()
 
     const { isAnimating } = useLoopAnimation({
       duration: 1500,
@@ -50,6 +57,7 @@ const WelcomeWidgetContent = memo(
 
     const navigate = useNavigate()
     const [currentGuideIndex, setCurrentGuideIndex] = useState(0)
+    const [guideDirection, setGuideDirection] = useState<1 | -1>(1)
     const now = useWelcomeTime()
     const greeting = isPreview ? t.greeting.welcome : t.greeting[welcomeGreetingKey(now.getHours())]
 
@@ -63,17 +71,10 @@ const WelcomeWidgetContent = memo(
           color: '#8b5cf6',
         },
         {
-          title: t.widgets.dataReport,
-          description: t.widgets.dualLayerAnalysis,
-          features: [t.widgets.platformProfile],
-          path: '/reports',
-          color: '#06b6d4',
-        },
-        {
           title: t.widgets.phantasiReading,
           description: t.widgets.phantasiDesc,
           features: [t.widgets.phantasiFeature],
-          path: '/journal',
+          path: '/blog/',
           color: '#f97316',
         },
         {
@@ -87,10 +88,32 @@ const WelcomeWidgetContent = memo(
       [t],
     )
 
-    useVisibilityInterval(
-      () =>
-        setCurrentGuideIndex((prev) => (prev + 1) % navigationGuides.length),
-      { delay: 5000, enabled: !isEditMode && !isPreview && anim.widgetUiRotation },
+    const is2x2 = config.size === '2x2'
+    const guideCount = is2x2 ? 0 : navigationGuides.length
+    const rotation = useWidgetRotation({
+      count: guideCount,
+      interactive: !isEditMode && !isPreview,
+      delay: 5000,
+      autoplay: !isEditMode && !isPreview && anim.widgetUiRotation,
+      onStep: (delta) => {
+        setGuideDirection(delta)
+        setCurrentGuideIndex((prev) => (prev + delta + guideCount) % guideCount)
+      },
+    })
+    const selectGuide = useCallback(
+      (index: number) => {
+        setGuideDirection(index > currentGuideIndex ? 1 : -1)
+        setCurrentGuideIndex(index)
+        rotation.hold()
+      },
+      [currentGuideIndex, rotation.hold],
+    )
+    const shellRef = useCallback(
+      (node: HTMLDivElement | null) => {
+        containerRef(node)
+        rotation.rootRef(node)
+      },
+      [containerRef, rotation.rootRef],
     )
 
     const currentGuide = useMemo(
@@ -100,6 +123,10 @@ const WelcomeWidgetContent = memo(
 
     const handleGuideClick = useCallback(() => {
       if (!isEditMode && currentGuide) {
+        if (isFullPageSitePath(currentGuide.path)) {
+          window.location.assign(currentGuide.path)
+          return
+        }
         navigate(currentGuide.path)
       }
     }, [isEditMode, currentGuide, navigate])
@@ -129,8 +156,6 @@ const WelcomeWidgetContent = memo(
       })
     }, [locale, now])
 
-    const is2x2 = config.size === '2x2'
-
     // 4x2 英语两行问候不能撑满列高，要给日期/轮播点留空。
     const greetingBoxHeight = Math.round((height || 140) * (is2x2 ? 0.44 : 0.3))
 
@@ -153,24 +178,7 @@ const WelcomeWidgetContent = memo(
           </svg>
         )
       }
-      if (guide.path === '/reports') {
-        return (
-          <svg
-            className={iconClass}
-            fill="none"
-            stroke="currentColor"
-            viewBox="0 0 24 24"
-            strokeWidth={2}
-          >
-            <path
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              d="M7 12l3-3 3 3 4-4M8 21l4-4 4 4M3 4h18M4 4h16v12a1 1 0 01-1 1H5a1 1 0 01-1-1V4z"
-            />
-          </svg>
-        )
-      }
-      if (guide.path === '/journal') {
+      if (guide.path === '/blog/') {
         return (
           <svg
             className={iconClass}
@@ -251,7 +259,9 @@ const WelcomeWidgetContent = memo(
 
     return (
       <WidgetShell
-        containerRef={containerRef}
+        containerRef={shellRef}
+        className={rotation.rootClassName}
+        rootProps={rotation.rootProps}
         scale={scale}
         padding={16}
         contentClassName="flex flex-row"
@@ -308,34 +318,74 @@ const WelcomeWidgetContent = memo(
             animate={{ opacity: 1 }}
             transition={{ duration: 0.5, delay: 0.2 }}
           >
-            {navigationGuides.map((_, index) => (
-              <motion.div
+            {navigationGuides.map((guide, index) => (
+              <button
                 key={index}
-                className="h-1 rounded-full"
-                style={{
-                  backgroundColor:
-                    index === currentGuideIndex
-                      ? 'var(--color-primary)'
-                      : '#d1d5db',
-                  height: `${4 * scale}px`,
+                type="button"
+                aria-label={format(t.widgetGrid.goToPage, {
+                  page: index + 1,
+                  total: navigationGuides.length,
+                })}
+                aria-current={index === currentGuideIndex ? 'true' : undefined}
+                title={guide.title}
+                // 不用原生 disabled：全局 button:disabled 会把编辑态和预览里的进度条洗成半透明。
+                aria-disabled={isEditMode || isPreview || undefined}
+                tabIndex={isEditMode || isPreview ? -1 : undefined}
+                className="group/dot -my-2 flex items-center rounded-full py-2 outline-none aria-disabled:cursor-default"
+                onClick={(event) => {
+                  event.stopPropagation()
+                  if (isEditMode || isPreview) return
+                  if (index !== currentGuideIndex) selectGuide(index)
                 }}
-                animate={{
-                  width: index === currentGuideIndex ? 28 * scale : 8 * scale,
-                  opacity: index === currentGuideIndex ? 1 : 0.4,
-                }}
-                transition={{ duration: 0.3 }}
-              />
+              >
+                <motion.span
+                  className="block rounded-full group-focus-visible/dot:ring-2 group-focus-visible/dot:ring-[var(--cfg-accent)]"
+                  style={{
+                    backgroundColor:
+                      index === currentGuideIndex
+                        ? 'var(--color-primary)'
+                        : '#d1d5db',
+                    height: `${4 * scale}px`,
+                  }}
+                  animate={{
+                    width: index === currentGuideIndex ? 28 * scale : 8 * scale,
+                    opacity: index === currentGuideIndex ? 1 : 0.4,
+                  }}
+                  transition={{ duration: 0.3 }}
+                />
+              </button>
             ))}
+            {/* 自动轮换要能一直停住（WCAG 2.2.2），不只是悬停时暂停。 */}
+            {!isEditMode && !isPreview && anim.widgetUiRotation ? (
+              <button
+                type="button"
+                aria-label={rotation.stopped ? t.widgetGrid.resumeRotation : t.widgetGrid.pauseRotation}
+                aria-pressed={rotation.stopped}
+                className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-gray-400 outline-none transition-colors hover:text-gray-700 focus-visible:ring-2 focus-visible:ring-[var(--cfg-accent)] dark:text-white/40 dark:hover:text-white/80 self-center"
+                onClick={(event) => {
+                  event.stopPropagation()
+                  rotation.toggleStopped()
+                }}
+              >
+                {rotation.stopped ? (
+                  <LuPlay className="h-2.5 w-2.5" aria-hidden />
+                ) : (
+                  <LuPause className="h-2.5 w-2.5" aria-hidden />
+                )}
+              </button>
+            ) : null}
           </motion.div>
         </div>
 
         <div className="flex-1 relative">
-          <AnimatePresence mode="wait">
+          <AnimatePresence mode="wait" custom={guideDirection}>
             <motion.div
               key={currentGuideIndex}
-              initial={{ opacity: 0, x: 20 }}
-              animate={{ opacity: 1, x: 0 }}
-              exit={{ opacity: 0, x: -20 }}
+              custom={guideDirection}
+              variants={GUIDE_SLIDE}
+              initial="enter"
+              animate="center"
+              exit="exit"
               transition={{ duration: 0.5, ease: [0.34, 1.56, 0.64, 1] }}
               onClick={handleGuideClick}
               className="absolute inset-0 cursor-pointer"

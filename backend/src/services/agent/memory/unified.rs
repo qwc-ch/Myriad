@@ -13,40 +13,46 @@
 //!   never left to the caller.
 //! - Recalled text is data. Callers inject it through an untrusted block.
 
-use chrono::Utc;
+use myriad_agent_rules::memory::audience as rules;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DbErr, EntityTrait,
-    ExprTrait, QueryFilter, QueryOrder, QuerySelect,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseBackend, DbErr,
+    EntityTrait, ExprTrait, QueryFilter, QueryOrder, QuerySelect, Statement,
 };
-use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::models::entities::agent_memories;
 
+mod asked;
+mod cues;
+mod evidence;
+mod lookup;
+mod own;
+mod recall;
+mod said_of_herself;
+mod upkeep;
+mod venue;
+
+pub use asked::*;
+pub use cues::{cues_of, keep_cues, without_cues};
+pub use evidence::*;
+pub use lookup::*;
+pub use own::*;
+pub use recall::*;
+pub use said_of_herself::*;
+pub use upkeep::*;
+pub use venue::*;
+
 /// Active rows kept per person. Past this, the least important and least
 /// recently used rows fade: excluded from recall, free to be learned again.
 pub const MAX_ACTIVE_PER_USER: u64 = 1000;
+/// The side a row comes from when this site writes it (`origin`).
+pub const ORIGIN_SITE: &str = "site";
 /// Stored text is a single fact, not a transcript.
 pub const MAX_CONTENT_CHARS: usize = 400;
-const MAX_EVIDENCE_CHARS: usize = 400;
 /// A memory is about a few things, not a topic list.
 pub const MAX_CONCEPTS: usize = 5;
 pub const MAX_ALIASES: usize = 5;
 const MAX_CONCEPT_CHARS: usize = 24;
-/// Share of a recalled memory's rank that comes from being named directly;
-/// the rest is its activation after spreading.
-const DIRECT_WEIGHT: f64 = 0.6;
-/// Activation an unnamed memory needs before it comes to mind at all.
-const ASSOCIATED_MIN: f64 = 0.15;
-/// Share of a memory's activation still there one turn later.
-const PRIMING_FADE: f64 = 0.5;
-/// How many memories stay on the mind between turns.
-const PRIMING_KEPT: usize = 16;
-/// How far one bout of mind-wandering drifts.
-const WANDER_STEPS: usize = 3;
-/// A concept she knows this few things about is one she knows only a little
-/// about: curiosity peaks between knowing nothing and knowing plenty.
-const THINLY_KNOWN: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryKind {
@@ -64,6 +70,10 @@ pub enum MemoryKind {
     /// Something she found out on her own, in her own words. Kept with the
     /// audience of the conversation that made her curious.
     Knowledge,
+    /// Something Work did for the person: what was asked and how it ended,
+    /// with the run's record as evidence. One per finished run; recalled
+    /// only when what is asked now names it (see [`named_done`]).
+    Done,
 }
 
 impl MemoryKind {
@@ -75,6 +85,7 @@ impl MemoryKind {
             Self::Pattern => "pattern",
             Self::Narrative => "narrative",
             Self::Knowledge => "knowledge",
+            Self::Done => "done",
         }
     }
 
@@ -88,8 +99,6 @@ impl MemoryKind {
 pub enum Speaker {
     User,
     Agent,
-    /// Carried over from the pre-unified stores; who said it is unknown.
-    Import,
 }
 
 impl Speaker {
@@ -97,20 +106,19 @@ impl Speaker {
         match self {
             Self::User => "user",
             Self::Agent => "agent",
-            Self::Import => "import",
         }
     }
 }
 
 /// Who was present when something was said, and where.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Audience {
     members: Vec<i32>,
     venue: Venue,
 }
 
 /// Where a conversation happens.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Venue {
     /// One person and her.
     Private,
@@ -148,6 +156,24 @@ impl Audience {
         matches!(self.venue, Venue::Group(_))
     }
 
+    /// The group chat's id (`telegram:-100123`), in a group.
+    pub fn group_id(&self) -> Option<&str> {
+        match &self.venue {
+            Venue::Private => None,
+            Venue::Group(id) => Some(id),
+        }
+    }
+
+    fn rules(&self) -> rules::Audience<i32> {
+        rules::Audience {
+            members: self.members.clone(),
+            venue: match &self.venue {
+                Venue::Private => rules::Venue::Private,
+                Venue::Group(id) => rules::Venue::Group(id.clone()),
+            },
+        }
+    }
+
     /// The stored form: `private`, or `group:<id>`.
     pub fn venue(&self) -> String {
         match &self.venue {
@@ -157,40 +183,34 @@ impl Audience {
     }
 }
 
-/// Whether a stored memory may be said in front of `present`. In a group:
-/// only what was learned in that same group. In private: never what was
-/// learned in a group, and only if everyone present was there.
+/// Whether a stored memory may be said in front of `present`, by
+/// `myriad_agent_rules::memory::audience`. Her own (`own`) may be said
+/// anywhere, as on every other side; any other venue but `group:<id>` is read
+/// as private with the row's [`audience_of`].
 fn admits(row: &agent_memories::Model, present: &Audience) -> bool {
-    if present.is_group() {
-        return row.venue == present.venue();
-    }
-    !row.venue.starts_with("group:") && audience_admits(&audience_of(row), present)
+    let venue = if row.venue == OWN_VENUE {
+        rules::Venue::Own
+    } else {
+        match row.venue.strip_prefix("group:") {
+            Some(id) => rules::Venue::Group(id.into()),
+            None => rules::Venue::Private,
+        }
+    };
+    let learned = rules::Audience {
+        members: audience_of(row),
+        venue,
+    };
+    rules::admits(&learned, &present.rules())
 }
 
 /// Whether a memory learned before `original` may be said in front of
 /// `present`: everyone present must have been there.
+#[cfg(test)]
 pub fn audience_admits(original: &[i32], present: &Audience) -> bool {
-    !present.members.is_empty() && present.members.iter().all(|id| original.contains(id))
+    rules::members_admit(original, present.members())
 }
 
-/// Something a memory is about, with the other names people use for it, so
-/// "喵" finds the memory about the cat. Written by the same model call that
-/// wrote the memory; the aliases are that model's knowledge, not the person's
-/// words, and are used only to match, never shown as something they said.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Concept {
-    pub name: String,
-    #[serde(default)]
-    pub aliases: Vec<String>,
-}
-
-impl Concept {
-    /// Every name this concept answers to, the canonical one first.
-    pub fn surface_forms(&self) -> impl Iterator<Item = &str> {
-        std::iter::once(self.name.as_str()).chain(self.aliases.iter().map(String::as_str))
-    }
-}
+pub use myriad_agent_rules::Concept;
 
 fn clean_name(text: &str) -> Option<String> {
     let text: String = text
@@ -264,27 +284,39 @@ pub struct MemoryRecord {
     pub content: String,
     pub evidence: Option<String>,
     pub source: String,
+    /// Who said it: `user` for what they told her, `agent` for what she
+    /// gathered, `import` for rows carried over from before.
+    pub speaker: String,
     pub importance: f64,
     pub access_count: i32,
     pub created_at: chrono::DateTime<chrono::FixedOffset>,
     /// Recalled because what they said brought it to mind by association,
     /// not because they named it.
     pub brought_to_mind: bool,
+    /// Shown only to fill the budget as recent context: nothing asked
+    /// named it.
+    pub recent: bool,
+    /// What it is about, as written with it.
+    pub concepts: Vec<Concept>,
 }
 
 impl From<agent_memories::Model> for MemoryRecord {
     fn from(model: agent_memories::Model) -> Self {
+        let concepts = concepts_of(&model);
         Self {
+            concepts,
             id: model.id,
             user_id: model.user_id,
             kind: model.kind,
             content: model.content,
             evidence: model.evidence,
             source: model.source,
+            speaker: model.speaker,
             importance: model.importance,
             access_count: model.access_count,
             created_at: model.created_at,
             brought_to_mind: false,
+            recent: false,
         }
     }
 }
@@ -319,6 +351,54 @@ fn audience_of(model: &agent_memories::Model) -> Vec<i32> {
     }
 }
 
+/// Where a short note about someone is kept: what they said lately, true for
+/// now, taken line by line as they talk. It fades within days unless it
+/// keeps coming up (see `myriad_agent_rules::memory::strength::short_readiness`);
+/// once the stretch of talk is over, what lasts of it is kept for good under
+/// `chat` (see `merope::chat_remember`).
+pub const SHORT_NOTE_SOURCE: &str = "chat_note";
+
+/// Where a memory another end of hers kept for good is kept, when the site
+/// has no source of its own by the name that end gave it (see
+/// `her_log::memories`). An ordinary memory: not a short note, not kept
+/// apart ([`KEPT_APART`]), not a bit; in a private talk it is sorted onto
+/// her nodes and given when it would come to mind, as what she kept from a
+/// talk here is. Going over a stretch of talk leaves it be, and the site
+/// never fades it: that end decides, as it wrote it.
+pub const SYNC_SOURCE: &str = "sync";
+
+/// What someone asked her not to keep from now on ("don't keep anything
+/// about my ex"): a fact of theirs like any other, except that it never
+/// fades, and that she is always shown it when she keeps something of them
+/// ([`asked_not_to_keep`]).
+pub const ASKED_SOURCE: &str = "asked";
+
+/// Until when someone asked to be left alone (`merope::left_alone`): never
+/// recalled, and never fades by itself.
+pub const LEFT_ALONE_SOURCE: &str = "left_alone";
+
+/// What someone asked of her, read only where it holds her back, never to
+/// say anything from.
+pub(crate) const HOLDS_BACK: [&str; 2] = [ASKED_SOURCE, LEFT_ALONE_SOURCE];
+
+/// Where a Work lesson or pattern the extraction drew from one run is kept
+/// until it holds: recalled by Work alone, until a run it was shown in is
+/// done or the admin confirms it, and then kept under `work` (see
+/// `work_memory`).
+pub const WORK_TRIED_SOURCE: &str = "work_tried";
+
+/// Who hears what only holds back (`ASKED_SOURCE`): no account, so a build
+/// that does not know its source says nothing from it either.
+pub(crate) const NO_ONE: i32 = 0;
+
+/// Whether a row is a short note that has faded: it no longer comes to mind.
+pub(crate) fn faded_note(
+    row: &agent_memories::Model,
+    now: chrono::DateTime<chrono::FixedOffset>,
+) -> bool {
+    row.source == SHORT_NOTE_SOURCE && recall::readiness(row, now) < super::strength::SHORT_FADED
+}
+
 /// The rows a conversation could draw on before the audience check: in a
 /// group, everything learned in that group, whoever it was about; in
 /// private, the person's own memories.
@@ -327,6 +407,18 @@ async fn rows_for<C: ConnectionTrait>(
     user_id: i32,
     present: &Audience,
     kinds: &[MemoryKind],
+) -> Result<Vec<agent_memories::Model>, DbErr> {
+    rows_with(db, user_id, present, kinds, false).await
+}
+
+/// [`rows_for`], with what Work is still trying (`WORK_TRIED_SOURCE`) when
+/// `tried`: Work reads those, nothing else does.
+pub(crate) async fn rows_with<C: ConnectionTrait>(
+    db: &C,
+    user_id: i32,
+    present: &Audience,
+    kinds: &[MemoryKind],
+    tried: bool,
 ) -> Result<Vec<agent_memories::Model>, DbErr> {
     let rows = if present.is_group() {
         let mut query = agent_memories::Entity::find()
@@ -345,11 +437,45 @@ async fn rows_for<C: ConnectionTrait>(
     } else {
         active_rows(db, user_id, kinds).await?
     };
+    let now = crate::clock::now().fixed_offset();
     Ok(rows
         .into_iter()
         .filter(|row| admits(row, present))
+        .filter(|row| !faded_note(row, now))
+        // Drawn from one run only: not how to go about things yet, except
+        // for Work trying it.
+        .filter(|row| tried || row.source != WORK_TRIED_SOURCE)
+        // What only the two of them share, and her notes on people from
+        // outside, have their own place in her mind.
+        .filter(|row| !KEPT_APART.contains(&row.source.as_str()))
         .collect())
 }
+
+/// Sources of rows recalled on their own, not with ordinary memories: bits
+/// (see `merope::bits`), notes on people outside the community (see
+/// `merope::strangers`), what she meant to come back to with someone (see
+/// `merope::threads`), what a group told her about herself (see
+/// `merope::making_sense`), what someone is to her, what days in a group
+/// were like (see `merope::bits`), what still stings with someone (see
+/// `merope::sore`), whom she takes someone in a group for (see
+/// `merope::recognizing`), her speaking up unasked in a group (see
+/// `merope::others`), how she comes across (see `merope::bits`), the line
+/// for each day with someone (see `merope::chat_days`), and a group's own
+/// words (see `merope::jargon`).
+pub(crate) const KEPT_APART: [&str; 12] = [
+    "bit",
+    "stranger",
+    "thread",
+    "about_me",
+    "us",
+    "group_day",
+    "sore",
+    "maybe_is",
+    "spoke_up",
+    "lands",
+    "day_with",
+    "jargon",
+];
 
 async fn active_rows<C: ConnectionTrait>(
     db: &C,
@@ -358,7 +484,8 @@ async fn active_rows<C: ConnectionTrait>(
 ) -> Result<Vec<agent_memories::Model>, DbErr> {
     let mut query = agent_memories::Entity::find()
         .filter(agent_memories::Column::UserId.eq(user_id))
-        .filter(agent_memories::Column::InvalidAt.is_null());
+        .filter(agent_memories::Column::InvalidAt.is_null())
+        .filter(agent_memories::Column::Source.is_not_in(HOLDS_BACK));
     if !kinds.is_empty() {
         query = query
             .filter(agent_memories::Column::Kind.is_in(kinds.iter().map(|kind| kind.as_str())));
@@ -377,33 +504,138 @@ pub async fn remember<C: ConnectionTrait>(
     db: &C,
     memory: NewMemory,
 ) -> Result<Option<String>, DbErr> {
+    remember_from(db, memory, ORIGIN_SITE).await
+}
+
+/// [`remember`], kept as coming from `origin`: the side it was learned on,
+/// `site` or the id of a device that told her host (`dev_…`).
+pub async fn remember_from<C: ConnectionTrait>(
+    db: &C,
+    memory: NewMemory,
+    origin: &str,
+) -> Result<Option<String>, DbErr> {
     let content = normalize_content(&memory.content);
     if memory.user_id <= 0 || content.is_empty() {
         return Ok(None);
     }
-    // The same thing said privately and again in a group is two memories:
-    // one for the person, one the group shares.
-    let venue = memory.audience.venue();
-    let duplicate = active_rows(db, memory.user_id, &[])
+    if held_already(db, &memory, &content, |_| false)
         .await?
-        .iter()
-        .any(|row| row.venue == venue && normalize_content(&row.content) == content);
-    if duplicate {
+        .is_some()
+    {
         return Ok(None);
     }
-    let now = Utc::now().fixed_offset();
+    let user_id = memory.user_id;
+    let id = insert_new(db, memory, content, origin).await?;
+    fade_excess(db, user_id).await?;
+    Ok(Some(id))
+}
+
+/// The rows a new memory takes the place of: `ids`, kept under `user_id`,
+/// retired as `reason`.
+#[derive(Debug, Clone, Copy)]
+pub struct InPlaceOf<'a> {
+    pub user_id: i32,
+    pub ids: &'a [String],
+    pub reason: &'a str,
+}
+
+/// What [`remember_in_place_of`] did: the new row's id (none when it was
+/// empty or already held), and how many old rows it retired.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Replaced {
+    pub id: Option<String>,
+    pub retired: u64,
+}
+
+/// Store `memory` in place of the rows `old`: each old row is retired in the
+/// same update that names the row holding now what it held
+/// (`superseded_by`): the new row, or the row that already said these words
+/// (they are not written twice), or none when there is nothing to write.
+///
+/// The outcome is that of retiring the old rows first and then
+/// [`remember`]ing: the rows being replaced are not duplicates of the new one
+/// and do not count toward the limit. A caller whose write depends on an old
+/// row still being there runs this in a transaction and rolls back when
+/// `retired` is 0.
+pub async fn remember_in_place_of<C: ConnectionTrait>(
+    db: &C,
+    memory: NewMemory,
+    old: InPlaceOf<'_>,
+) -> Result<Replaced, DbErr> {
+    remember_in_place_of_each(db, memory, &[old]).await
+}
+
+/// [`remember_in_place_of`] for rows that go for more than one reason: each
+/// group is retired as its own `reason`, all of them pointing at the same
+/// row, and none of them is taken for one that already says `memory`.
+pub async fn remember_in_place_of_each<C: ConnectionTrait>(
+    db: &C,
+    memory: NewMemory,
+    olds: &[InPlaceOf<'_>],
+) -> Result<Replaced, DbErr> {
+    let content = normalize_content(&memory.content);
+    let mut retired = 0;
+    if memory.user_id <= 0 || content.is_empty() {
+        for old in olds {
+            retired += retire_in_favor_of(db, old.user_id, old.ids, old.reason, None).await?;
+        }
+        return Ok(Replaced { id: None, retired });
+    }
+    // Rows this retires are gone by the time a duplicate would be looked for.
+    let going = |row: &agent_memories::Model| {
+        olds.iter()
+            .any(|old| old.user_id == memory.user_id && old.ids.contains(&row.id))
+    };
+    let held = held_already(db, &memory, &content, going).await?;
+    let user_id = memory.user_id;
+    let id = match &held {
+        Some(_) => None,
+        None => Some(insert_new(db, memory, content, ORIGIN_SITE).await?),
+    };
+    let by = held.as_deref().or(id.as_deref());
+    for old in olds {
+        retired += retire_in_favor_of(db, old.user_id, old.ids, old.reason, by).await?;
+    }
+    if id.is_some() {
+        fade_excess(db, user_id).await?;
+    }
+    Ok(Replaced { id, retired })
+}
+
+/// The active row of the same person, in the same place, that already says
+/// `content`, leaving out the rows `going`. The same thing said privately and
+/// again in a group is two memories: one for the person, one the group shares.
+async fn held_already<C: ConnectionTrait>(
+    db: &C,
+    memory: &NewMemory,
+    content: &str,
+    going: impl Fn(&agent_memories::Model) -> bool,
+) -> Result<Option<String>, DbErr> {
+    let venue = memory.audience.venue();
+    Ok(active_rows(db, memory.user_id, &[])
+        .await?
+        .into_iter()
+        .find(|row| !going(row) && row.venue == venue && normalize_content(&row.content) == content)
+        .map(|row| row.id))
+}
+
+async fn insert_new<C: ConnectionTrait>(
+    db: &C,
+    memory: NewMemory,
+    content: String,
+    origin: &str,
+) -> Result<String, DbErr> {
+    let now = crate::clock::now().fixed_offset();
     let id = format!("mem_{}", uuid::Uuid::new_v4().simple());
     agent_memories::ActiveModel {
         id: Set(id.clone()),
         user_id: Set(Some(memory.user_id)),
         kind: Set(memory.kind.as_str().into()),
         content: Set(content),
-        evidence: Set(memory
-            .evidence
-            .map(|text| text.chars().take(MAX_EVIDENCE_CHARS).collect())),
+        evidence: Set(memory.evidence.as_deref().map(bounded_evidence)),
         speaker: Set(memory.speaker.as_str().into()),
         source: Set(memory.source.into()),
-        venue: Set(venue),
+        venue: Set(memory.audience.venue()),
         audience: Set(json!(memory.audience.members())),
         concepts: Set(json!(clean_concepts(memory.concepts))),
         importance: Set(memory.importance.clamp(0.0, 1.0)),
@@ -414,11 +646,28 @@ pub async fn remember<C: ConnectionTrait>(
         invalid_reason: Set(None),
         created_at: Set(now),
         updated_at: Set(now),
+        superseded_by: Set(None),
+        origin: Set(origin.into()),
     }
     .insert(db)
     .await?;
-    fade_excess(db, memory.user_id).await?;
-    Ok(Some(id))
+    Ok(id)
+}
+
+/// The memory `id`, written now, quotes lines the first of which was said at
+/// `at`: its words are looked for from then (`origins`).
+pub async fn said_first_at<C: ConnectionTrait>(
+    db: &C,
+    id: &str,
+    at: chrono::DateTime<chrono::FixedOffset>,
+) -> Result<(), DbErr> {
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "UPDATE agent_memories SET valid_from = LEAST(valid_from, $2) WHERE id = $1",
+        [id.into(), at.into()],
+    ))
+    .await?;
+    Ok(())
 }
 
 /// A person's active memories of `kinds` (all when empty), newest first,
@@ -476,14 +725,27 @@ pub async fn retire<C: ConnectionTrait>(
     ids: &[String],
     reason: &str,
 ) -> Result<u64, DbErr> {
+    retire_in_favor_of(db, user_id, ids, reason, None).await
+}
+
+/// Retire rows by id, naming on each the row that took its place (`by`), in
+/// the same update: retirement and edge cross to other sides together.
+pub async fn retire_in_favor_of<C: ConnectionTrait>(
+    db: &C,
+    user_id: i32,
+    ids: &[String],
+    reason: &str,
+    by: Option<&str>,
+) -> Result<u64, DbErr> {
     if ids.is_empty() {
         return Ok(0);
     }
-    let now = Utc::now().fixed_offset();
+    let now = crate::clock::now().fixed_offset();
     let result = agent_memories::Entity::update_many()
         .set(agent_memories::ActiveModel {
             invalid_at: Set(Some(now)),
             invalid_reason: Set(Some(reason.chars().take(16).collect())),
+            superseded_by: Set(by.map(str::to_string)),
             updated_at: Set(now),
             ..Default::default()
         })
@@ -495,9 +757,14 @@ pub async fn retire<C: ConnectionTrait>(
     Ok(result.rows_affected)
 }
 
+/// Fades the least of what the site kept of `user_id` beyond
+/// [`MAX_ACTIVE_PER_USER`]. Only what the site wrote counts and fades: a
+/// memory another end wrote is that end's to let go.
 async fn fade_excess<C: ConnectionTrait>(db: &C, user_id: i32) -> Result<(), DbErr> {
     let mut rows = agent_memories::Entity::find()
         .filter(agent_memories::Column::UserId.eq(user_id))
+        .filter(agent_memories::Column::Origin.eq(ORIGIN_SITE))
+        .filter(agent_memories::Column::Source.is_not_in(HOLDS_BACK))
         .filter(agent_memories::Column::InvalidAt.is_null())
         .all(db)
         .await?;
@@ -511,1225 +778,17 @@ async fn fade_excess<C: ConnectionTrait>(db: &C, user_id: i32) -> Result<(), DbE
     Ok(())
 }
 
-/// First to fade: least important, then least recently used.
+/// First to fade: least important, then least ready to come to mind (see
+/// `strength`): seldom recalled, and not lately.
 fn fade_order(left: &agent_memories::Model, right: &agent_memories::Model) -> std::cmp::Ordering {
-    let used = |row: &agent_memories::Model| row.last_accessed_at.unwrap_or(row.created_at);
+    let now = crate::clock::now().fixed_offset();
     left.importance
         .partial_cmp(&right.importance)
         .unwrap_or(std::cmp::Ordering::Equal)
-        .then_with(|| used(left).cmp(&used(right)))
-}
-
-/// Activation left over from recent turns, by memory id: what was on the
-/// person's mind a moment ago. It seeds the next recall, so a topic carries
-/// over a turn that does not name it ("它又吐了" after talking about the cat),
-/// and fades within a few turns unless the talk keeps it alive.
-///
-/// Only ids are kept, never text. A memory retired or no longer admitted for
-/// the present audience in the meantime is simply not among the rows it can
-/// seed.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Priming {
-    by_id: std::collections::HashMap<String, f64>,
-}
-
-impl Priming {
-    pub fn is_empty(&self) -> bool {
-        self.by_id.is_empty()
-    }
-
-    fn of(&self, id: &str) -> f64 {
-        self.by_id.get(id).copied().unwrap_or(0.0)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with(id: &str, activation: f64) -> Self {
-        Self {
-            by_id: [(id.to_string(), activation)].into(),
-        }
-    }
-}
-
-/// Relevant active memories of `user_id` that may be said in front of
-/// `present`. With a query, rows it truly names (BM25, see `lexical`) come to
-/// mind first, then what they bring along by association (see
-/// `association`). When nothing is named, recency. Recalled rows count as
-/// used.
-pub async fn recall<C: ConnectionTrait>(
-    db: &C,
-    user_id: i32,
-    present: &Audience,
-    query: Option<&str>,
-    kinds: &[MemoryKind],
-    limit: usize,
-) -> Result<Vec<MemoryRecord>, DbErr> {
-    let priming = Priming::default();
-    let (recalled, _) =
-        recall_primed(db, user_id, present, query, kinds, limit, &priming, 1.0).await?;
-    Ok(recalled)
-}
-
-/// [`recall`] that also starts from what was active a moment ago, and returns
-/// what is active now for the next turn. `breadth` (`0..=1`) is how far
-/// thought may wander: the share of the budget association may fill, from
-/// none (only what was named) to half.
-#[allow(clippy::too_many_arguments)]
-pub async fn recall_primed<C: ConnectionTrait>(
-    db: &C,
-    user_id: i32,
-    present: &Audience,
-    query: Option<&str>,
-    kinds: &[MemoryKind],
-    limit: usize,
-    priming: &Priming,
-    breadth: f64,
-) -> Result<(Vec<MemoryRecord>, Priming), DbErr> {
-    if user_id <= 0 || limit == 0 {
-        return Ok((Vec::new(), Priming::default()));
-    }
-    let rows = rows_for(db, user_id, present, kinds).await?;
-    let (chosen, next) = rank_marked(rows, query, limit, priming, breadth);
-    if !chosen.is_empty() {
-        let now = Utc::now().fixed_offset();
-        agent_memories::Entity::update_many()
-            .col_expr(
-                agent_memories::Column::AccessCount,
-                sea_orm::sea_query::Expr::col(agent_memories::Column::AccessCount).add(1),
-            )
-            .col_expr(
-                agent_memories::Column::LastAccessedAt,
-                sea_orm::sea_query::Expr::value(now),
-            )
-            .filter(agent_memories::Column::Id.is_in(chosen.iter().map(|(row, _)| row.id.clone())))
-            .exec(db)
-            .await?;
-    }
-    Ok((
-        chosen
-            .into_iter()
-            .map(|(row, brought_to_mind)| MemoryRecord {
-                brought_to_mind,
-                ..MemoryRecord::from(row)
-            })
-            .collect(),
-        next,
-    ))
+        .then_with(|| readiness(left, now).total_cmp(&readiness(right, now)))
 }
 
 #[cfg(test)]
-fn rank(
-    rows: Vec<agent_memories::Model>,
-    query: Option<&str>,
-    limit: usize,
-) -> Vec<agent_memories::Model> {
-    rank_primed(rows, query, limit, &Priming::default(), 1.0).0
-}
-
+mod db_tests;
 #[cfg(test)]
-fn rank_primed(
-    rows: Vec<agent_memories::Model>,
-    query: Option<&str>,
-    limit: usize,
-    priming: &Priming,
-    breadth: f64,
-) -> (Vec<agent_memories::Model>, Priming) {
-    let (chosen, next) = rank_marked(rows, query, limit, priming, breadth);
-    (chosen.into_iter().map(|(row, _)| row).collect(), next)
-}
-
-/// [`rank_primed`], marking each row that came to mind by association with
-/// what was named rather than being named itself.
-fn rank_marked(
-    rows: Vec<agent_memories::Model>,
-    query: Option<&str>,
-    limit: usize,
-    priming: &Priming,
-    breadth: f64,
-) -> (Vec<(agent_memories::Model, bool)>, Priming) {
-    // Blank and repeated legacy rows must not spend the recall budget.
-    let mut seen = std::collections::HashSet::new();
-    let rows: Vec<agent_memories::Model> = rows
-        .into_iter()
-        .filter(|row| {
-            let content = normalize_content(&row.content);
-            !content.is_empty() && seen.insert(content)
-        })
-        .collect();
-    let concepts: Vec<Vec<Concept>> = rows.iter().map(concepts_of).collect();
-    let documents: Vec<super::lexical::Document> = rows
-        .iter()
-        .zip(&concepts)
-        .map(|(row, concepts)| super::lexical::Document {
-            text: &row.content,
-            concepts,
-        })
-        .collect();
-    let scores = super::lexical::score_all(query.unwrap_or(""), &documents);
-    let strongest = scores
-        .iter()
-        .filter(|score| score.strong)
-        .map(|score| score.value)
-        .fold(0.0, f64::max);
-    let named: Vec<f64> = scores
-        .iter()
-        .map(|score| {
-            if score.strong {
-                score.value / strongest
-            } else {
-                0.0
-            }
-        })
-        .collect();
-    let residual: Vec<f64> = rows.iter().map(|row| priming.of(&row.id)).collect();
-    // By weak evidence, then recency (stable: newest-first from the query).
-    let mut by_recency: Vec<(f64, usize)> = scores
-        .iter()
-        .enumerate()
-        .map(|(index, score)| (score.value, index))
-        .collect();
-    by_recency.sort_by(|left, right| right.0.total_cmp(&left.0));
-    if named.iter().chain(&residual).all(|seed| *seed <= 0.0) {
-        // Nothing named and nothing on the mind: no association starts from
-        // a guess.
-        let mut rows: Vec<Option<agent_memories::Model>> = rows.into_iter().map(Some).collect();
-        let chosen = by_recency
-            .into_iter()
-            .take(limit)
-            .filter_map(|(_, index)| rows[index].take())
-            .map(|row| (row, false))
-            .collect();
-        return (chosen, Priming::default());
-    }
-    let seeds: Vec<f64> = named
-        .iter()
-        .zip(&residual)
-        .map(|(named, residual)| f64::max(*named, *residual))
-        .collect();
-    let nodes: Vec<super::association::Node> = rows
-        .iter()
-        .zip(&concepts)
-        .map(|(row, concepts)| super::association::Node {
-            concepts,
-            at: row.created_at,
-        })
-        .collect();
-    let activation = super::association::spread(&seeds, &nodes);
-    let next = next_priming(&rows, &activation);
-    let mut scored: Vec<(f64, bool, usize)> = named
-        .iter()
-        .zip(&activation)
-        .enumerate()
-        .filter(|(_, (named, activation))| **named > 0.0 || **activation >= ASSOCIATED_MIN)
-        .map(|(index, (named, activation))| {
-            (
-                DIRECT_WEIGHT * named + (1.0 - DIRECT_WEIGHT) * activation,
-                *named > 0.0,
-                index,
-            )
-        })
-        .collect();
-    scored.sort_by(|left, right| right.0.total_cmp(&left.0));
-    // What the query named comes first in number; association fills in, up
-    // to half the budget when thought is free to wander.
-    let wander = breadth.clamp(0.0, 1.0);
-    let mut associated_left = if wander > 0.0 {
-        ((limit as f64 * 0.5 * wander).floor() as usize).max(1)
-    } else {
-        0
-    };
-    let picked: Vec<(bool, usize)> = scored
-        .into_iter()
-        .filter(|(_, direct, _)| {
-            *direct
-                || (associated_left > 0 && {
-                    associated_left -= 1;
-                    true
-                })
-        })
-        .map(|(_, direct, index)| (direct, index))
-        .take(limit)
-        .collect();
-    // Brought to mind only when something was actually named; a topic merely
-    // lingering from before is not a new association.
-    let brought: std::collections::HashSet<usize> = picked
-        .iter()
-        .filter(|(direct, _)| !direct && strongest > 0.0)
-        .map(|(_, index)| *index)
-        .collect();
-    let mut order: Vec<usize> = picked.into_iter().map(|(_, index)| index).collect();
-    if strongest <= 0.0 {
-        // Only the lingering topic came to mind: the rest of the budget is
-        // the ordinary recent context, as when nothing is on the mind.
-        for (_, index) in by_recency {
-            if order.len() == limit {
-                break;
-            }
-            if !order.contains(&index) {
-                order.push(index);
-            }
-        }
-    }
-    let mut rows: Vec<Option<agent_memories::Model>> = rows.into_iter().map(Some).collect();
-    let chosen = order
-        .into_iter()
-        .filter_map(|index| {
-            rows[index]
-                .take()
-                .map(|row| (row, brought.contains(&index)))
-        })
-        .collect();
-    (chosen, next)
-}
-
-/// Let the mind wander over a person's memories that `present` may hear:
-/// start from what is still on the mind (else somewhere recent), drift a few
-/// steps along association, and return where it settled. `avoid` holds ids
-/// thought of lately, which are never landed on. Nothing is counted as used:
-/// a passing thought is not a recall until it is said.
-pub async fn wander<C: ConnectionTrait>(
-    db: &C,
-    user_id: i32,
-    present: &Audience,
-    priming: &Priming,
-    avoid: &std::collections::HashSet<String>,
-    roll: &mut impl FnMut() -> f64,
-) -> Result<Option<Wandered>, DbErr> {
-    if user_id <= 0 {
-        return Ok(None);
-    }
-    let mut seen = std::collections::HashSet::new();
-    let rows: Vec<agent_memories::Model> =
-        rows_for(db, user_id, present, &MemoryKind::ABOUT_PERSON)
-            .await?
-            .into_iter()
-            .filter(|row| {
-                let content = normalize_content(&row.content);
-                !content.is_empty() && seen.insert(content)
-            })
-            .collect();
-    if rows.len() < 2 {
-        return Ok(None);
-    }
-    let concepts: Vec<Vec<Concept>> = rows.iter().map(concepts_of).collect();
-    let nodes: Vec<super::association::Node> = rows
-        .iter()
-        .zip(&concepts)
-        .map(|(row, concepts)| super::association::Node {
-            concepts,
-            at: row.created_at,
-        })
-        .collect();
-    let primed = rows
-        .iter()
-        .enumerate()
-        .map(|(index, row)| (priming.of(&row.id), index))
-        .filter(|(activation, _)| *activation > 0.0)
-        .max_by(|left, right| left.0.total_cmp(&right.0))
-        .map(|(_, index)| index);
-    // Rows are newest first; squaring leans a random start toward recent.
-    let start = primed.unwrap_or_else(|| {
-        let at = roll().clamp(0.0, 1.0);
-        ((at * at) * rows.len() as f64) as usize % rows.len()
-    });
-    let avoid: Vec<usize> = rows
-        .iter()
-        .enumerate()
-        .filter(|(_, row)| avoid.contains(&row.id))
-        .map(|(index, _)| index)
-        .collect();
-    let landed = super::association::wander(&nodes, start, WANDER_STEPS, &avoid, roll);
-    let counts = concept_counts(&concepts);
-    Ok(landed.map(|index| Wandered {
-        memory: MemoryRecord::from(rows[index].clone()),
-        gap: thinly_known(&concepts[index], &counts),
-    }))
-}
-
-/// Where a bout of mind-wandering settled.
-#[derive(Debug, Clone)]
-pub struct Wandered {
-    pub memory: MemoryRecord,
-    /// Something in it she knows only a little about, and how many memories
-    /// she has of it, if anything.
-    pub gap: Option<(String, usize)>,
-}
-
-/// How many memories each concept (by lowercased name) appears in.
-fn concept_counts(concepts: &[Vec<Concept>]) -> std::collections::HashMap<String, usize> {
-    let mut counts = std::collections::HashMap::new();
-    for concept in concepts.iter().flatten() {
-        *counts.entry(concept.name.to_lowercase()).or_insert(0) += 1;
-    }
-    counts
-}
-
-/// The concept of a memory she knows least about, if she knows only a little,
-/// with how many memories she has of it.
-fn thinly_known(
-    concepts: &[Concept],
-    counts: &std::collections::HashMap<String, usize>,
-) -> Option<(String, usize)> {
-    concepts
-        .iter()
-        .filter_map(|concept| {
-            let known = counts.get(&concept.name.to_lowercase()).copied()?;
-            (known <= THINLY_KNOWN).then_some((known, concept.name.clone()))
-        })
-        .min_by_key(|(known, _)| *known)
-        .map(|(known, name)| (name, known))
-}
-
-/// Something this person just brought up that she knows only a little about
-/// — a real gap worth one question — among memories `present` may hear.
-pub async fn curiosity_gap<C: ConnectionTrait>(
-    db: &C,
-    user_id: i32,
-    present: &Audience,
-    query: &str,
-) -> Result<Option<(String, usize)>, DbErr> {
-    if user_id <= 0 || query.trim().is_empty() {
-        return Ok(None);
-    }
-    let rows = rows_for(db, user_id, present, &MemoryKind::ABOUT_PERSON).await?;
-    Ok(gap_in(&rows, query))
-}
-
-fn gap_in(rows: &[agent_memories::Model], query: &str) -> Option<(String, usize)> {
-    let concepts: Vec<Vec<Concept>> = rows.iter().map(concepts_of).collect();
-    let documents: Vec<super::lexical::Document> = rows
-        .iter()
-        .zip(&concepts)
-        .map(|(row, concepts)| super::lexical::Document {
-            text: &row.content,
-            concepts,
-        })
-        .collect();
-    let scores = super::lexical::score_all(query, &documents);
-    let counts = concept_counts(&concepts);
-    let mut named: Vec<(f64, usize)> = scores
-        .iter()
-        .enumerate()
-        .filter(|(_, score)| score.strong)
-        .map(|(index, score)| (score.value, index))
-        .collect();
-    named.sort_by(|left, right| right.0.total_cmp(&left.0));
-    named
-        .into_iter()
-        .find_map(|(_, index)| thinly_known(&concepts[index], &counts))
-}
-
-/// What stays on the mind for the next turn: the most active memories, each
-/// fading by half per turn and dropped once it no longer clears the bar.
-fn next_priming(rows: &[agent_memories::Model], activation: &[f64]) -> Priming {
-    let mut active: Vec<(f64, &str)> = activation
-        .iter()
-        .zip(rows)
-        .map(|(activation, row)| (activation * PRIMING_FADE, row.id.as_str()))
-        .filter(|(activation, _)| *activation >= ASSOCIATED_MIN)
-        .collect();
-    active.sort_by(|left, right| right.0.total_cmp(&left.0));
-    Priming {
-        by_id: active
-            .into_iter()
-            .take(PRIMING_KEPT)
-            .map(|(activation, id)| (id.to_string(), activation))
-            .collect(),
-    }
-}
-
-/// A person's active memories, newest first, for the memory panel.
-pub async fn list<C: ConnectionTrait>(
-    db: &C,
-    user_id: i32,
-    limit: u64,
-) -> Result<Vec<MemoryRecord>, DbErr> {
-    Ok(agent_memories::Entity::find()
-        .filter(agent_memories::Column::UserId.eq(user_id))
-        .filter(agent_memories::Column::InvalidAt.is_null())
-        .order_by_desc(agent_memories::Column::CreatedAt)
-        .limit(limit)
-        .all(db)
-        .await?
-        .into_iter()
-        .map(MemoryRecord::from)
-        .collect())
-}
-
-/// Edit one active memory of the person. Returns whether a row changed.
-pub async fn update_content<C: ConnectionTrait>(
-    db: &C,
-    user_id: i32,
-    id: &str,
-    content: &str,
-) -> Result<bool, DbErr> {
-    let content = normalize_content(content);
-    if content.is_empty() {
-        return Ok(false);
-    }
-    let result = agent_memories::Entity::update_many()
-        .set(agent_memories::ActiveModel {
-            content: Set(content),
-            updated_at: Set(Utc::now().fixed_offset()),
-            ..Default::default()
-        })
-        .filter(agent_memories::Column::UserId.eq(user_id))
-        .filter(agent_memories::Column::InvalidAt.is_null())
-        .filter(agent_memories::Column::Id.eq(id))
-        .exec(db)
-        .await?;
-    Ok(result.rows_affected == 1)
-}
-
-/// Keep one day of her own life. One entry per day: writing the same day
-/// again changes nothing. The text must be built from material that names no
-/// one, because every audience may hear it.
-pub async fn write_own_day<C: ConnectionTrait>(
-    db: &C,
-    day: chrono::NaiveDate,
-    content: &str,
-) -> Result<bool, DbErr> {
-    let content = normalize_content(content);
-    if content.is_empty() {
-        return Ok(false);
-    }
-    let Some(at) = day
-        .and_hms_opt(12, 0, 0)
-        .map(|noon| noon.and_utc().fixed_offset())
-    else {
-        return Ok(false);
-    };
-    let row = agent_memories::ActiveModel {
-        id: Set(format!("day_{day}")),
-        user_id: Set(None),
-        kind: Set(MemoryKind::Narrative.as_str().into()),
-        content: Set(content),
-        evidence: Set(None),
-        speaker: Set(Speaker::Agent.as_str().into()),
-        source: Set("narrative".into()),
-        venue: Set("own".into()),
-        audience: Set(json!([])),
-        concepts: Set(json!([])),
-        importance: Set(0.5),
-        access_count: Set(0),
-        last_accessed_at: Set(None),
-        valid_from: Set(at),
-        invalid_at: Set(None),
-        invalid_reason: Set(None),
-        created_at: Set(at),
-        updated_at: Set(Utc::now().fixed_offset()),
-    };
-    let inserted = agent_memories::Entity::insert(row)
-        .on_conflict(
-            sea_orm::sea_query::OnConflict::column(agent_memories::Column::Id)
-                .do_nothing()
-                .to_owned(),
-        )
-        .exec_without_returning(db)
-        .await?;
-    Ok(inserted > 0)
-}
-
-/// When she last learned anything about anyone, if ever.
-pub async fn last_learned_at<C: ConnectionTrait>(
-    db: &C,
-) -> Result<Option<chrono::DateTime<chrono::FixedOffset>>, DbErr> {
-    Ok(agent_memories::Entity::find()
-        .filter(agent_memories::Column::UserId.is_not_null())
-        .order_by_desc(agent_memories::Column::CreatedAt)
-        .one(db)
-        .await?
-        .map(|row| row.created_at))
-}
-
-/// Her latest days, most recent first.
-pub async fn own_days<C: ConnectionTrait>(db: &C, limit: u64) -> Result<Vec<MemoryRecord>, DbErr> {
-    Ok(agent_memories::Entity::find()
-        .filter(agent_memories::Column::UserId.is_null())
-        .filter(agent_memories::Column::Kind.eq(MemoryKind::Narrative.as_str()))
-        .filter(agent_memories::Column::InvalidAt.is_null())
-        .order_by_desc(agent_memories::Column::CreatedAt)
-        .limit(limit)
-        .all(db)
-        .await?
-        .into_iter()
-        .map(MemoryRecord::from)
-        .collect())
-}
-
-/// A person's active memories that no concept was ever written for (kept
-/// before concepts existed), oldest first, so association can reach them.
-pub async fn without_concepts<C: ConnectionTrait>(
-    db: &C,
-    user_id: i32,
-    limit: u64,
-) -> Result<Vec<MemoryRecord>, DbErr> {
-    Ok(agent_memories::Entity::find()
-        .filter(agent_memories::Column::UserId.eq(user_id))
-        .filter(agent_memories::Column::InvalidAt.is_null())
-        .filter(sea_orm::sea_query::Expr::cust("concepts = '[]'::jsonb"))
-        .order_by_asc(agent_memories::Column::CreatedAt)
-        .limit(limit)
-        .all(db)
-        .await?
-        .into_iter()
-        .map(MemoryRecord::from)
-        .collect())
-}
-
-/// People who have memories still lacking concepts.
-pub async fn people_without_concepts<C: ConnectionTrait>(
-    db: &C,
-    limit: u64,
-) -> Result<Vec<i32>, DbErr> {
-    let people: Vec<Option<i32>> = agent_memories::Entity::find()
-        .select_only()
-        .column(agent_memories::Column::UserId)
-        .distinct()
-        .filter(agent_memories::Column::UserId.is_not_null())
-        .filter(agent_memories::Column::InvalidAt.is_null())
-        .filter(sea_orm::sea_query::Expr::cust("concepts = '[]'::jsonb"))
-        .limit(limit)
-        .into_tuple()
-        .all(db)
-        .await?;
-    Ok(people.into_iter().flatten().collect())
-}
-
-/// Give a memory the concepts it was never written with. Only fills an empty
-/// list, so a concurrent writer's concepts are never overwritten.
-pub async fn fill_concepts<C: ConnectionTrait>(
-    db: &C,
-    user_id: i32,
-    id: &str,
-    concepts: Vec<Concept>,
-) -> Result<bool, DbErr> {
-    let concepts = clean_concepts(concepts);
-    if concepts.is_empty() {
-        return Ok(false);
-    }
-    let result = agent_memories::Entity::update_many()
-        .col_expr(
-            agent_memories::Column::Concepts,
-            sea_orm::sea_query::Expr::value(json!(concepts)),
-        )
-        .filter(agent_memories::Column::UserId.eq(user_id))
-        .filter(agent_memories::Column::Id.eq(id))
-        .filter(sea_orm::sea_query::Expr::cust("concepts = '[]'::jsonb"))
-        .exec(db)
-        .await?;
-    Ok(result.rows_affected == 1)
-}
-
-/// One row carried over from a pre-unified store, keeping its identity and
-/// history. An id seen before is skipped, so importing twice is harmless.
-pub struct ImportedMemory {
-    pub id: String,
-    pub user_id: i32,
-    pub kind: MemoryKind,
-    pub content: String,
-    pub importance: f64,
-    pub access_count: i32,
-    pub created_at: chrono::DateTime<chrono::FixedOffset>,
-    pub last_accessed_at: Option<chrono::DateTime<chrono::FixedOffset>>,
-}
-
-/// Returns whether the row was new.
-pub async fn import<C: ConnectionTrait>(db: &C, memory: ImportedMemory) -> Result<bool, DbErr> {
-    let content = normalize_content(&memory.content);
-    if memory.user_id <= 0 || content.is_empty() {
-        return Ok(false);
-    }
-    let row = agent_memories::ActiveModel {
-        id: Set(memory.id),
-        user_id: Set(Some(memory.user_id)),
-        kind: Set(memory.kind.as_str().into()),
-        content: Set(content),
-        evidence: Set(None),
-        speaker: Set(Speaker::Import.as_str().into()),
-        source: Set("import".into()),
-        venue: Set("private".into()),
-        audience: Set(json!([memory.user_id])),
-        concepts: Set(json!([])),
-        importance: Set(memory.importance.clamp(0.0, 1.0)),
-        access_count: Set(std::cmp::Ord::max(memory.access_count, 0)),
-        last_accessed_at: Set(memory.last_accessed_at),
-        valid_from: Set(memory.created_at),
-        invalid_at: Set(None),
-        invalid_reason: Set(None),
-        created_at: Set(memory.created_at),
-        updated_at: Set(memory.created_at),
-    };
-    let inserted = agent_memories::Entity::insert(row)
-        .on_conflict(
-            sea_orm::sea_query::OnConflict::column(agent_memories::Column::Id)
-                .do_nothing()
-                .to_owned(),
-        )
-        .exec_without_returning(db)
-        .await?;
-    Ok(inserted > 0)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn row(id: &str, content: &str, importance: f64, age_secs: i64) -> agent_memories::Model {
-        let at = (Utc::now() - chrono::Duration::seconds(age_secs)).fixed_offset();
-        agent_memories::Model {
-            id: id.into(),
-            user_id: Some(7),
-            kind: "fact".into(),
-            content: content.into(),
-            evidence: None,
-            speaker: "user".into(),
-            source: "chat".into(),
-            venue: "private".into(),
-            audience: json!([]),
-            concepts: json!([]),
-            importance,
-            access_count: 0,
-            last_accessed_at: None,
-            valid_from: at,
-            invalid_at: None,
-            invalid_reason: None,
-            created_at: at,
-            updated_at: at,
-        }
-    }
-
-    #[test]
-    fn a_memory_is_said_only_where_everyone_present_was_there() {
-        assert!(audience_admits(&[7], &Audience::private(7)));
-        assert!(!audience_admits(&[7], &Audience::private(8)));
-        let both = Audience {
-            members: vec![7, 8],
-            venue: Venue::Private,
-        };
-        assert!(audience_admits(&[7, 8, 9], &both));
-        assert!(!audience_admits(&[7], &both));
-        assert!(!audience_admits(
-            &[7],
-            &Audience {
-                members: vec![],
-                venue: Venue::Private,
-            }
-        ));
-    }
-
-    #[test]
-    fn a_group_hears_only_what_was_said_in_that_group() {
-        let here = Audience::group("telegram:-100123", 7);
-        assert_eq!(here.venue(), "group:telegram:-100123");
-        let private = row("p", "养了一只猫", 0.5, 0);
-        assert!(
-            !admits(&private, &here),
-            "a private fact stays out of a group"
-        );
-        let mut learned_here = row("g", "群里说过周五聚餐", 0.5, 0);
-        learned_here.venue = here.venue();
-        learned_here.audience = json!([8]);
-        assert!(
-            admits(&learned_here, &here),
-            "whoever said it, the group heard it"
-        );
-        let mut elsewhere = learned_here.clone();
-        elsewhere.venue = "group:telegram:-100999".into();
-        assert!(!admits(&elsewhere, &here), "another group is other people");
-        assert!(
-            !admits(&learned_here, &Audience::private(8)),
-            "what a group heard stays in the group"
-        );
-        assert!(admits(&private, &Audience::private(7)));
-        let long = Audience::group("x".repeat(200), 7);
-        assert!(long.venue().chars().count() <= MAX_VENUE_CHARS);
-    }
-
-    #[test]
-    fn rows_without_a_recorded_audience_stay_with_their_person() {
-        assert_eq!(audience_of(&row("a", "x", 0.5, 0)), vec![7]);
-        let mut shared = row("b", "x", 0.5, 0);
-        shared.audience = json!([7, 8]);
-        assert_eq!(audience_of(&shared), vec![7, 8]);
-    }
-
-    const DAY: i64 = 86_400;
-
-    #[test]
-    fn matching_rows_rank_first_and_ties_keep_recency() {
-        let rows = vec![
-            row("new", "likes jasmine tea", 0.5, 0),
-            row("mid", "works night shifts", 0.5, 10 * DAY),
-            row("old", "prefers saffron tea", 0.5, 20 * DAY),
-        ];
-        let ranked: Vec<String> = rank(rows.clone(), Some("tea"), 8)
-            .into_iter()
-            .map(|row| row.id)
-            .collect();
-        assert_eq!(ranked, vec!["new", "old"]);
-        let recent: Vec<String> = rank(rows, None, 2).into_iter().map(|row| row.id).collect();
-        assert_eq!(recent, vec!["new", "mid"]);
-        let noisy = vec![
-            row("blank", "  ", 0.5, 0),
-            row("dup1", "likes tea", 0.5, 1),
-            row("dup2", " likes  tea", 0.5, 2),
-            row("other", "has a cat", 0.5, 3),
-        ];
-        let kept: Vec<String> = rank(noisy, None, 2).into_iter().map(|row| row.id).collect();
-        assert_eq!(kept, vec!["dup1", "other"]);
-    }
-
-    fn ranked(facts: &[&str], query: Option<&str>, limit: usize) -> Vec<String> {
-        // A day apart each, so nothing is linked by having been learned together.
-        let rows = facts
-            .iter()
-            .enumerate()
-            .map(|(age, text)| row(&age.to_string(), text, 0.5, age as i64 * DAY))
-            .collect();
-        rank(rows, query, limit)
-            .into_iter()
-            .map(|row| row.content)
-            .collect()
-    }
-
-    /// Chinese matches by bigram; repeating a word is not extra evidence;
-    /// punctuation is not evidence; nothing overlapping keeps recency.
-    #[test]
-    fn overlap_is_counted_by_distinct_words_and_bigrams() {
-        let facts = ["晚上想打独立游戏", "早上喝美式", "讨厌早会"];
-        assert_eq!(
-            ranked(&facts, Some("今晚打游戏吗"), 2),
-            vec!["晚上想打独立游戏"]
-        );
-        assert_eq!(
-            ranked(&facts, Some("完全无关的天气"), 2),
-            vec!["晚上想打独立游戏", "早上喝美式"]
-        );
-        assert_eq!(
-            ranked(
-                &["tea", "saffron milk"],
-                Some("tea tea tea saffron milk"),
-                1
-            ),
-            vec!["saffron milk"]
-        );
-        assert_eq!(
-            ranked(&["喝水", "咖啡"], Some("喝喝喝咖啡"), 1),
-            vec!["咖啡"]
-        );
-        assert_eq!(
-            ranked(&["likes coffee", "prefers tea。"], Some("天气。"), 1),
-            vec!["likes coffee"]
-        );
-        assert!(ranked(&facts, Some("tea"), 0).is_empty());
-        assert_eq!(
-            ranked(&["天气好就去跑步", "今天要加班"], Some("今天几点下班"), 2),
-            vec!["今天要加班"],
-            "sharing 天 alone is not a match"
-        );
-    }
-
-    fn about(mut row: agent_memories::Model, concepts: &[&str]) -> agent_memories::Model {
-        row.concepts = json!(
-            concepts
-                .iter()
-                .map(|name| Concept {
-                    name: name.to_string(),
-                    aliases: Vec::new(),
-                })
-                .collect::<Vec<_>>()
-        );
-        row
-    }
-
-    #[test]
-    fn what_is_named_brings_its_associations_along() {
-        let rows = vec![
-            about(row("cat", "养了一只猫叫年糕", 0.5, 0), &["猫", "年糕"]),
-            about(row("vet", "年糕上周打了疫苗", 0.5, 30 * DAY), &["年糕"]),
-            row("same-chat", "那天刚搬完家", 0.5, 60 + 40 * DAY),
-            about(row("tea", "喜欢茉莉花茶", 0.5, 40 * DAY), &["茶"]),
-            row("shift", "上夜班", 0.5, 50 * DAY),
-        ];
-        let ids = |query: &str, limit: usize| -> Vec<String> {
-            rank(rows.clone(), Some(query), limit)
-                .into_iter()
-                .map(|row| row.id)
-                .collect()
-        };
-        assert_eq!(
-            ids("猫最近怎么样", 8),
-            vec!["cat", "vet"],
-            "年糕 links the vaccine to the cat"
-        );
-        assert_eq!(
-            ids("茉莉花茶", 8),
-            vec!["tea", "same-chat"],
-            "learned a minute apart"
-        );
-        assert_eq!(ids("猫最近怎么样", 1), vec!["cat"]);
-        assert_eq!(
-            ids("明日预报", 2),
-            vec!["cat", "vet"],
-            "nothing named: recency, no association"
-        );
-    }
-
-    #[test]
-    fn what_was_named_and_what_it_brought_to_mind_are_told_apart() {
-        let rows = vec![
-            about(row("cat", "养了一只猫叫年糕", 0.5, 0), &["猫", "年糕"]),
-            about(row("vet", "年糕上周打了疫苗", 0.5, 30 * DAY), &["年糕"]),
-        ];
-        let (chosen, _) = rank_marked(rows.clone(), Some("猫怎么样"), 8, &Priming::default(), 1.0);
-        let marks: Vec<(String, bool)> = chosen
-            .into_iter()
-            .map(|(row, brought)| (row.id, brought))
-            .collect();
-        assert_eq!(marks, vec![("cat".into(), false), ("vet".into(), true)]);
-        // A topic only lingering from before is not a new association.
-        let (lingering, _) =
-            rank_marked(rows, Some("明日预报"), 8, &Priming::with("cat", 0.8), 1.0);
-        assert!(lingering.iter().all(|(_, brought)| !brought));
-    }
-
-    #[test]
-    fn a_topic_carries_over_a_turn_that_does_not_name_it_then_fades() {
-        let rows = vec![
-            row("news", "最近在学吉他", 0.5, 0),
-            about(
-                row("cat", "养了一只猫叫年糕", 0.5, 10 * DAY),
-                &["猫", "年糕"],
-            ),
-            about(row("vet", "年糕上周打了疫苗", 0.5, 20 * DAY), &["年糕"]),
-            row("tea", "喜欢茉莉花茶", 0.5, 30 * DAY),
-        ];
-        let ids = |chosen: Vec<agent_memories::Model>| -> Vec<String> {
-            chosen.into_iter().map(|row| row.id).collect()
-        };
-        let (first, primed) =
-            rank_primed(rows.clone(), Some("猫怎么样"), 3, &Priming::default(), 1.0);
-        assert_eq!(ids(first), vec!["cat", "vet"]);
-        assert!(primed.of("cat") > 0.0);
-
-        // "它又吐了" names nothing, yet the cat is still on the mind; the
-        // rest of the budget is ordinary recent context.
-        let (second, primed) = rank_primed(rows.clone(), Some("它又吐了"), 3, &primed, 1.0);
-        let second = ids(second);
-        assert_eq!(second[0], "cat");
-        assert!(second.contains(&"news".to_string()));
-        assert_eq!(second.len(), 3);
-
-        // Without the talk renewing it, it is gone within a few turns.
-        let mut primed = primed;
-        for _ in 0..3 {
-            primed = rank_primed(rows.clone(), Some("它又吐了"), 3, &primed, 1.0).1;
-        }
-        assert!(primed.is_empty(), "{primed:?}");
-        let (cold, _) = rank_primed(rows, Some("明日预报"), 2, &primed, 1.0);
-        assert_eq!(ids(cold), vec!["news", "cat"], "back to recency");
-    }
-
-    #[test]
-    fn a_primed_memory_no_longer_admitted_cannot_seed() {
-        let rows = vec![row("left", "喜欢茉莉花茶", 0.5, 0)];
-        let (chosen, next) =
-            rank_primed(rows, Some("它又吐了"), 3, &Priming::with("gone", 1.0), 1.0);
-        assert_eq!(chosen.len(), 1, "recency");
-        assert!(next.is_empty());
-    }
-
-    #[test]
-    fn she_is_curious_where_she_knows_a_little_not_nothing_or_plenty() {
-        let rows = vec![
-            about(row("guitar", "最近在学吉他", 0.5, 0), &["吉他"]),
-            about(row("cat1", "养了一只猫叫年糕", 0.5, DAY), &["猫", "年糕"]),
-            about(
-                row("cat2", "年糕上周打了疫苗", 0.5, 2 * DAY),
-                &["猫", "年糕"],
-            ),
-            about(row("cat3", "年糕怕吸尘器", 0.5, 3 * DAY), &["猫", "年糕"]),
-            about(row("cat4", "年糕喜欢晒太阳", 0.5, 4 * DAY), &["猫", "年糕"]),
-        ];
-        assert_eq!(
-            gap_in(&rows, "今天吉他弹了一小时"),
-            Some(("吉他".into(), 1))
-        );
-        assert_eq!(
-            gap_in(&rows, "猫今天好乖"),
-            None,
-            "she knows plenty about the cat"
-        );
-        assert_eq!(gap_in(&rows, "明日预报"), None, "nothing named");
-    }
-
-    #[test]
-    fn the_least_important_and_least_used_fade_first() {
-        let mut rows = [
-            row("keep", "a", 0.9, 100),
-            row("fade", "b", 0.2, 50),
-            row("next", "c", 0.2, 10),
-        ];
-        rows.sort_by(fade_order);
-        assert_eq!(rows[0].id, "fade");
-        assert_eq!(rows[1].id, "next");
-        assert_eq!(rows[2].id, "keep");
-    }
-
-    #[test]
-    fn content_is_collapsed_and_capped() {
-        assert_eq!(normalize_content("  likes \n  tea "), "likes tea");
-        assert_eq!(
-            normalize_content(&"x".repeat(MAX_CONTENT_CHARS + 10))
-                .chars()
-                .count(),
-            MAX_CONTENT_CHARS
-        );
-    }
-}
-
-#[cfg(test)]
-mod db_tests {
-    use super::*;
-    use sea_orm::{ConnectionTrait, DatabaseConnection};
-
-    async fn temp_db() -> Option<DatabaseConnection> {
-        let url = std::env::var("MYRIAD_MEDIA_TEST_DATABASE_URL").ok()?;
-        let mut options = sea_orm::ConnectOptions::new(url);
-        options.max_connections(1).sqlx_logging(false);
-        let db = sea_orm::Database::connect(options).await.unwrap();
-        let ddl = crate::db::schema_check::AGENT_MEMORIES_DDL
-            .replace("CREATE TABLE IF NOT EXISTS", "CREATE TEMP TABLE")
-            .replace("REFERENCES users(id) ON DELETE CASCADE", "");
-        db.execute_unprepared(&ddl).await.unwrap();
-        Some(db)
-    }
-
-    fn fact(user_id: i32, content: &str) -> NewMemory {
-        NewMemory {
-            user_id,
-            kind: MemoryKind::Fact,
-            content: content.into(),
-            evidence: Some(content.into()),
-            speaker: Speaker::User,
-            source: "chat",
-            audience: Audience::private(user_id),
-            importance: 0.5,
-            concepts: Vec::new(),
-        }
-    }
-
-    #[tokio::test]
-    async fn remember_recall_and_supersede_stay_within_the_person() {
-        let Some(db) = temp_db().await else {
-            return;
-        };
-        let first = remember(&db, fact(7, "prefers saffron tea")).await.unwrap();
-        assert!(first.is_some());
-        assert!(
-            remember(&db, fact(7, "  prefers   saffron tea "))
-                .await
-                .unwrap()
-                .is_none(),
-            "the same fact is stored once"
-        );
-        remember(&db, fact(7, "works night shifts")).await.unwrap();
-        remember(&db, fact(8, "prefers saffron tea")).await.unwrap();
-
-        let tea = recall(
-            &db,
-            7,
-            &Audience::private(7),
-            Some("tea"),
-            &MemoryKind::ABOUT_PERSON,
-            8,
-        )
-        .await
-        .unwrap();
-        // Learned moments apart, the night shifts come along by association;
-        // user 8's identical fact is never in the graph at all.
-        assert_eq!(
-            tea.iter()
-                .map(|memory| memory.content.as_str())
-                .collect::<Vec<_>>(),
-            vec!["prefers saffron tea", "works night shifts"]
-        );
-        assert!(tea.iter().all(|memory| memory.user_id == Some(7)));
-
-        assert!(
-            recall(&db, 7, &Audience::private(8), None, &[], 8)
-                .await
-                .unwrap()
-                .is_empty(),
-            "user 8 is not in the audience of user 7's memories"
-        );
-
-        let saffron: Vec<String> = active(&db, 7, &[])
-            .await
-            .unwrap()
-            .into_iter()
-            .filter(|row| row.content == "prefers saffron tea")
-            .map(|row| row.id)
-            .collect();
-        assert_eq!(retire(&db, 7, &saffron, "superseded").await.unwrap(), 1);
-        let left = recall(&db, 7, &Audience::private(7), None, &[], 8)
-            .await
-            .unwrap();
-        assert_eq!(left.len(), 1);
-        assert_eq!(left[0].content, "works night shifts");
-        assert!(
-            remember(&db, fact(7, "prefers saffron tea"))
-                .await
-                .unwrap()
-                .is_some(),
-            "a retired fact may be learned again"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_group_and_a_private_chat_never_share_what_they_heard() {
-        let Some(db) = temp_db().await else {
-            return;
-        };
-        let group = Audience::group("telegram:-100123", 7);
-        remember(&db, fact(7, "私下说过在准备跳槽")).await.unwrap();
-        let mut said_in_group = fact(7, "周五想去吃火锅");
-        said_in_group.audience = group.clone();
-        assert!(remember(&db, said_in_group).await.unwrap().is_some());
-        let mut someone_else = fact(8, "周五要加班");
-        someone_else.audience = Audience::group("telegram:-100123", 8);
-        remember(&db, someone_else).await.unwrap();
-        let mut same_words = fact(7, "私下说过在准备跳槽");
-        same_words.audience = group.clone();
-        assert!(
-            remember(&db, same_words).await.unwrap().is_some(),
-            "said again in front of the group, the group now shares it"
-        );
-
-        let in_group: Vec<String> = recall(&db, 7, &group, None, &[], 8)
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|memory| memory.content)
-            .collect();
-        assert!(in_group.contains(&"周五想去吃火锅".to_string()));
-        assert!(
-            in_group.contains(&"周五要加班".to_string()),
-            "whoever said it in the group"
-        );
-        assert_eq!(
-            in_group
-                .iter()
-                .filter(|content| content.contains("跳槽"))
-                .count(),
-            1,
-            "only the copy the group heard"
-        );
-        let in_private: Vec<String> = recall(&db, 7, &Audience::private(7), None, &[], 8)
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|memory| memory.content)
-            .collect();
-        assert_eq!(
-            in_private,
-            vec!["私下说过在准备跳槽"],
-            "the group's memories stay there"
-        );
-        let other_group = Audience::group("telegram:-100999", 7);
-        assert!(
-            recall(&db, 7, &other_group, None, &[], 8)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-    }
-
-    #[tokio::test]
-    async fn her_own_days_belong_to_no_one_and_are_kept_once() {
-        let Some(db) = temp_db().await else {
-            return;
-        };
-        let day = chrono::NaiveDate::from_ymd_opt(2026, 9, 24).unwrap();
-        assert!(
-            write_own_day(&db, day, "今天陪了好几个人聊天，有点累。")
-                .await
-                .unwrap()
-        );
-        assert!(
-            !write_own_day(&db, day, "另一个版本").await.unwrap(),
-            "one entry per day"
-        );
-        let days = own_days(&db, 3).await.unwrap();
-        assert_eq!(days.len(), 1);
-        assert_eq!(days[0].content, "今天陪了好几个人聊天，有点累。");
-        assert_eq!(days[0].user_id, None);
-        remember(&db, fact(7, "养了一只猫")).await.unwrap();
-        assert!(
-            recall(&db, 7, &Audience::private(7), None, &[], 8)
-                .await
-                .unwrap()
-                .iter()
-                .all(|memory| memory.user_id == Some(7)),
-            "her days never come back as a memory about someone"
-        );
-    }
-
-    #[tokio::test]
-    async fn old_memories_get_concepts_only_once_and_only_for_their_person() {
-        let Some(db) = temp_db().await else {
-            return;
-        };
-        let id = remember(&db, fact(7, "养了一只猫叫年糕"))
-            .await
-            .unwrap()
-            .unwrap();
-        remember(&db, fact(8, "喜欢茶")).await.unwrap();
-        let mut people = people_without_concepts(&db, 10).await.unwrap();
-        people.sort();
-        assert_eq!(people, vec![7, 8]);
-        let cat = || {
-            vec![Concept {
-                name: "猫".into(),
-                aliases: vec!["喵".into()],
-            }]
-        };
-        assert!(
-            !fill_concepts(&db, 8, &id, cat()).await.unwrap(),
-            "not 8's memory"
-        );
-        assert!(fill_concepts(&db, 7, &id, cat()).await.unwrap());
-        assert!(
-            !fill_concepts(&db, 7, &id, cat()).await.unwrap(),
-            "already filled"
-        );
-        assert!(without_concepts(&db, 7, 10).await.unwrap().is_empty());
-        let found = recall(&db, 7, &Audience::private(7), Some("喵呢"), &[], 8)
-            .await
-            .unwrap();
-        assert_eq!(found[0].id, id);
-    }
-
-    #[tokio::test]
-    async fn importing_the_same_legacy_row_twice_writes_it_once() {
-        let Some(db) = temp_db().await else {
-            return;
-        };
-        let legacy = || ImportedMemory {
-            id: "json_abc".into(),
-            user_id: 7,
-            kind: MemoryKind::Lesson,
-            content: "动漫角色图 category=anime 效果好".into(),
-            importance: 0.7,
-            access_count: 2,
-            created_at: (Utc::now() - chrono::Duration::days(30)).fixed_offset(),
-            last_accessed_at: None,
-        };
-        assert!(import(&db, legacy()).await.unwrap());
-        assert!(!import(&db, legacy()).await.unwrap());
-        let rows = active(&db, 7, &[MemoryKind::Lesson]).await.unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].access_count, 2);
-        assert_eq!(rows[0].source, "import");
-    }
-}
+mod tests;

@@ -22,44 +22,130 @@ pub struct LibraryItem {
     pub metadata: Value,
 }
 
-pub type CachedLibraryItems = Arc<Vec<LibraryItem>>;
+/// Items and their preference-independent source counts share one cache lifetime.
+#[derive(Debug)]
+pub struct LibrarySnapshot {
+    items: Vec<LibraryItem>,
+    available_sources: HashMap<String, Vec<LibrarySourceOption>>,
+}
 
-struct LibraryAssemblyCache {
+impl LibrarySnapshot {
+    fn new(items: Vec<LibraryItem>) -> Self {
+        let available_sources = collect_library_source_options(&items);
+        Self {
+            items,
+            available_sources,
+        }
+    }
+
+    pub fn items(&self) -> &[LibraryItem] {
+        &self.items
+    }
+
+    pub fn available_sources(&self) -> &HashMap<String, Vec<LibrarySourceOption>> {
+        &self.available_sources
+    }
+}
+
+pub type CachedLibraryItems = Arc<LibrarySnapshot>;
+
+struct LibraryAssemblyEntry {
     user_id: i32,
     cached_at: Instant,
     items: CachedLibraryItems,
 }
 
-static LIBRARY_ASSEMBLY_CACHE: Lazy<RwLock<Option<LibraryAssemblyCache>>> =
-    Lazy::new(|| RwLock::new(None));
-const LIBRARY_ASSEMBLY_CACHE_TTL: Duration = Duration::from_secs(30);
-
-pub fn cached_library_items(user_id: i32) -> Option<CachedLibraryItems> {
-    let cache = LIBRARY_ASSEMBLY_CACHE
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    cache.as_ref().and_then(|entry| {
-        (entry.user_id == user_id && entry.cached_at.elapsed() < LIBRARY_ASSEMBLY_CACHE_TTL)
-            .then(|| Arc::clone(&entry.items))
-    })
+#[derive(Default)]
+struct LibraryCacheState {
+    entry: Option<LibraryAssemblyEntry>,
+    generation: u64,
 }
 
-pub fn store_library_items(user_id: i32, items: Vec<LibraryItem>) -> CachedLibraryItems {
-    // One pass: prefer_card_cover_url + slim_library_metadata.
-    let items = Arc::new(
+#[derive(Default)]
+struct LibraryAssemblyCache {
+    state: RwLock<LibraryCacheState>,
+    load_lock: tokio::sync::Mutex<()>,
+}
+
+static LIBRARY_ASSEMBLY_CACHE: Lazy<LibraryAssemblyCache> = Lazy::new(LibraryAssemblyCache::default);
+const LIBRARY_ASSEMBLY_CACHE_TTL: Duration = Duration::from_secs(30);
+
+impl LibraryAssemblyCache {
+    fn get(&self, user_id: i32) -> Option<CachedLibraryItems> {
+        let state = self.state.read().unwrap_or_else(|p| p.into_inner());
+        state.entry.as_ref().and_then(|entry| {
+            (entry.user_id == user_id && entry.cached_at.elapsed() < LIBRARY_ASSEMBLY_CACHE_TTL)
+                .then(|| Arc::clone(&entry.items))
+        })
+    }
+
+    async fn get_or_load<F, Fut>(&self, user_id: i32, load: F) -> CachedLibraryItems
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Vec<LibraryItem>>,
+    {
+        if let Some(items) = self.get(user_id) {
+            return items;
+        }
+        // Only one library is retained (the site owner's); coalesce cold reads.
+        let _guard = self.load_lock.lock().await;
+        if let Some(items) = self.get(user_id) {
+            return items;
+        }
+        let generation = self
+            .state
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .generation;
+        let items = Arc::new(LibrarySnapshot::new(
+            load()
+                .await
+                .into_iter()
+                .map(normalize_library_item_for_client)
+                .collect(),
+        ));
+        let mut state = self.state.write().unwrap_or_else(|p| p.into_inner());
+        // A refresh/delete during loading must not repopulate the stale cache.
+        if state.generation == generation {
+            state.entry = Some(LibraryAssemblyEntry {
+                user_id,
+                cached_at: Instant::now(),
+                items: Arc::clone(&items),
+            });
+        }
         items
-            .into_iter()
-            .map(normalize_library_item_for_client)
-            .collect::<Vec<_>>(),
-    );
-    *LIBRARY_ASSEMBLY_CACHE
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(LibraryAssemblyCache {
-        user_id,
-        cached_at: Instant::now(),
-        items: Arc::clone(&items),
-    });
-    items
+    }
+
+    fn invalidate(&self) {
+        let mut state = self.state.write().unwrap_or_else(|p| p.into_inner());
+        state.generation = state.generation.wrapping_add(1);
+        state.entry = None;
+    }
+
+    fn cleanup_at(&self, now: Instant) {
+        let mut state = self.state.write().unwrap_or_else(|p| p.into_inner());
+        if state.entry.as_ref().is_some_and(|entry| {
+            now.saturating_duration_since(entry.cached_at) >= LIBRARY_ASSEMBLY_CACHE_TTL
+        }) {
+            state.entry = None;
+        }
+    }
+}
+
+pub fn cached_library_items(user_id: i32) -> Option<CachedLibraryItems> {
+    LIBRARY_ASSEMBLY_CACHE.get(user_id)
+}
+
+pub async fn get_or_load_library_items<F, Fut>(user_id: i32, load: F) -> CachedLibraryItems
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Vec<LibraryItem>>,
+{
+    LIBRARY_ASSEMBLY_CACHE.get_or_load(user_id, load).await
+}
+
+pub(crate) fn cleanup_library_assembly_cache() {
+    LIBRARY_ASSEMBLY_CACHE.cleanup_at(Instant::now());
 }
 
 /// Prefer card-sized covers and drop bulk platform JSON before shipping to clients.
@@ -422,9 +508,7 @@ pub fn slim_library_metadata(metadata: &Value) -> Value {
 }
 
 pub fn invalidate_library_assembly_cache() {
-    *LIBRARY_ASSEMBLY_CACHE
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    LIBRARY_ASSEMBLY_CACHE.invalidate();
 }
 
 pub const LIBRARY_SOURCE_PREFERENCES_KEY: &str = "library_source_preferences";
@@ -479,6 +563,9 @@ pub struct LibrarySourceOption {
     pub source: String,
     pub count: usize,
 }
+
+static DEFAULT_LIBRARY_SOURCE_CATEGORIES: Lazy<HashMap<String, Vec<String>>> =
+    Lazy::new(default_library_source_categories);
 
 pub fn default_library_source_categories() -> HashMap<String, Vec<String>> {
     HashMap::from([
@@ -539,22 +626,34 @@ impl LibrarySourcePreferences {
         self
     }
 
-    pub fn enabled_sources_for(&self, item_type: &str) -> Vec<String> {
-        self.categories.get(item_type).cloned().unwrap_or_else(|| {
-            default_library_source_categories()
-                .get(item_type)
-                .cloned()
-                .unwrap_or_default()
-        })
+    fn enabled_sources(&self, item_type: &str) -> &[String] {
+        self.categories
+            .get(item_type)
+            .or_else(|| DEFAULT_LIBRARY_SOURCE_CATEGORIES.get(item_type))
+            .map(Vec::as_slice)
+            .unwrap_or_default()
     }
 
     pub fn source_enabled(&self, item_type: &str, platform: &str) -> bool {
-        let platform = canonical_library_platform(platform);
-        self.enabled_sources_for(item_type).contains(&platform)
+        let platform = canonical_library_platform_ref(platform);
+        self.enabled_sources(item_type)
+            .iter()
+            .any(|source| source == platform)
     }
 }
 
 pub fn canonical_library_platform(platform: &str) -> String {
+    canonical_library_platform_ref(platform).to_string()
+}
+
+fn canonical_library_platform_ref(platform: &str) -> &str {
+    // Builders already use these canonical names; hot filtering need not allocate.
+    if matches!(
+        platform,
+        "Steam" | "Bilibili" | "Bangumi" | "X" | "Netease" | "MyAnimeList" | "Xbox" | "PlayStation"
+    ) {
+        return platform;
+    }
     let trimmed = platform.trim();
     let key = platform
         .chars()
@@ -563,15 +662,15 @@ pub fn canonical_library_platform(platform: &str) -> String {
         .collect::<String>();
 
     match key.as_str() {
-        "steam" => "Steam".to_string(),
-        "bilibili" | "bili" => "Bilibili".to_string(),
-        "bangumi" | "bgm" => "Bangumi".to_string(),
-        "x" | "twitter" | "xtwitter" => "X".to_string(),
-        "netease" | "neteasemusic" | "neteasecloudmusic" => "Netease".to_string(),
-        "mal" | "myanimelist" => "MyAnimeList".to_string(),
-        "xbox" => "Xbox".to_string(),
-        "psn" | "playstation" => "PlayStation".to_string(),
-        _ => trimmed.to_string(),
+        "steam" => "Steam",
+        "bilibili" | "bili" => "Bilibili",
+        "bangumi" | "bgm" => "Bangumi",
+        "x" | "twitter" | "xtwitter" => "X",
+        "netease" | "neteasemusic" | "neteasecloudmusic" => "Netease",
+        "mal" | "myanimelist" => "MyAnimeList",
+        "xbox" => "Xbox",
+        "psn" | "playstation" => "PlayStation",
+        _ => trimmed,
     }
 }
 
@@ -589,6 +688,7 @@ pub fn normalize_platform_list(sources: Vec<String>) -> Vec<String> {
     normalized
 }
 
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub fn collect_library_source_options(
     items: &[LibraryItem],
 ) -> HashMap<String, Vec<LibrarySourceOption>> {
@@ -636,10 +736,133 @@ pub struct LibraryPage {
     pub next_offset: Option<usize>,
 }
 
+/// One title to find in the library; `by` (the artist) tells same-named songs apart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LibraryLookup {
+    pub title: String,
+    pub by: Option<String>,
+}
+
+/// A report carries at most 16 covers; one lookup never needs more.
+pub const LIBRARY_LOOKUP_LIMIT: usize = 16;
+const LIBRARY_LOOKUP_TEXT_MAX: usize = 200;
+
+/// `platform=netease&title=A&by=X&title=B`: every `title` starts an entry, a `by`
+/// right after it is that entry's artist. Extra titles and overlong text are dropped.
+pub fn parse_library_lookup(query: &str) -> (String, Vec<LibraryLookup>) {
+    let mut platform = String::new();
+    let mut lookups: Vec<LibraryLookup> = Vec::new();
+    let clip = |text: &str| {
+        text.trim()
+            .chars()
+            .take(LIBRARY_LOOKUP_TEXT_MAX)
+            .collect::<String>()
+    };
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        match key.as_ref() {
+            "platform" => platform = clip(&value),
+            "title" if lookups.len() < LIBRARY_LOOKUP_LIMIT => lookups.push(LibraryLookup {
+                title: clip(&value),
+                by: None,
+            }),
+            // An empty `by` still belongs to its title: the next `by` is not its artist.
+            "by" => {
+                if let Some(last) = lookups.last_mut().filter(|last| last.by.is_none()) {
+                    last.by = Some(clip(&value));
+                }
+            }
+            _ => {}
+        }
+    }
+    for lookup in &mut lookups {
+        lookup.by = lookup.by.take().filter(|by| !by.is_empty());
+    }
+    (platform, lookups)
+}
+
+/// Joint credits ("A/B", "A、B") list each artist on their own.
+fn credits(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split(['/', '／', '、', ',', '，', '&', '＆', ';', '；'])
+        .map(lookup_key)
+        .filter(|name| !name.is_empty())
+}
+
+/// Compare names without case, spaces or punctuation.
+fn lookup_key(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn artist_names(metadata: &Value) -> Vec<&str> {
+    let mut names: Vec<&str> = ["ar", "artists"]
+        .iter()
+        .filter_map(|key| metadata.get(*key).and_then(Value::as_array))
+        .flatten()
+        .filter_map(|artist| {
+            artist
+                .get("name")
+                .and_then(Value::as_str)
+                .or_else(|| artist.as_str())
+        })
+        .collect();
+    if let Some(artist) = metadata.get("artist").and_then(Value::as_str) {
+        names.push(artist);
+    }
+    names
+}
+
+/// The library item each lookup names, in the same order; `None` when there is none.
+/// Only the sources the owner shows in the library are searched.
+pub fn lookup_library_items(
+    items: &[LibraryItem],
+    preferences: Option<&LibrarySourcePreferences>,
+    platform: &str,
+    lookups: &[LibraryLookup],
+) -> Vec<Option<LibraryItem>> {
+    let platform = canonical_library_platform_ref(platform);
+    let mut by_title: HashMap<String, Vec<&LibraryItem>> = HashMap::new();
+    for item in items {
+        if canonical_library_platform_ref(&item.platform) != platform
+            || !preferences.is_none_or(|preferences| {
+                preferences.source_enabled(&item.item_type, &item.platform)
+            })
+        {
+            continue;
+        }
+        let key = lookup_key(&item.title);
+        if !key.is_empty() {
+            by_title.entry(key).or_default().push(item);
+        }
+    }
+    lookups
+        .iter()
+        .map(|lookup| {
+            let candidates = by_title.get(&lookup_key(&lookup.title))?;
+            let by: Vec<String> = lookup
+                .by
+                .as_deref()
+                .map(credits)
+                .into_iter()
+                .flatten()
+                .collect();
+            let credited = candidates.iter().find(|item| {
+                artist_names(&item.metadata)
+                    .iter()
+                    .flat_map(|name| credits(name))
+                    .any(|name| by.contains(&name))
+            });
+            credited.or(candidates.first()).map(|item| (*item).clone())
+        })
+        .collect()
+}
+
 /// Same as the frontend `LIBRARY_PAGE_SIZE`. Missing `limit` used to dump the whole library.
 pub const LIBRARY_DEFAULT_PAGE_LIMIT: usize = 120;
 
 /// Filter by item type before slicing, so a typed page can never become a false empty state.
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub fn paginate_library_items(
     items: &[LibraryItem],
     preferences: Option<&LibrarySourcePreferences>,
@@ -653,28 +876,25 @@ pub fn paginate_library_items(
         }
     }
 
-    let filtered = items
-        .iter()
-        .filter(|item| {
-            preferences
-                .map(|preferences| preferences.source_enabled(&item.item_type, &item.platform))
-                .unwrap_or(true)
-        })
-        .filter(|item| {
-            item_type
-                .map(|item_type| item.item_type == item_type)
-                .unwrap_or(true)
-        })
-        .collect::<Vec<_>>();
-    let total = filtered.len();
-    let offset = offset.unwrap_or(0).min(total);
+    let requested_offset = offset.unwrap_or(0);
     let limit = limit.unwrap_or(LIBRARY_DEFAULT_PAGE_LIMIT).clamp(1, 200);
-    let items: Vec<LibraryItem> = filtered
-        .into_iter()
-        .skip(offset)
-        .take(limit)
-        .cloned()
-        .collect();
+    let mut page_items = Vec::new();
+    let mut total = 0;
+    for item in items {
+        if !preferences
+            .map(|preferences| preferences.source_enabled(&item.item_type, &item.platform))
+            .unwrap_or(true)
+            || item_type.is_some_and(|item_type| item.item_type != item_type)
+        {
+            continue;
+        }
+        if total >= requested_offset && page_items.len() < limit {
+            page_items.push(item.clone());
+        }
+        total += 1;
+    }
+    let offset = requested_offset.min(total);
+    let items = page_items;
     let returned = items.len();
     let next = offset + returned;
     let has_more = next < total;
@@ -780,10 +1000,7 @@ fn append_steam_library_items(library_items: &mut Vec<LibraryItem>, mut steam: V
             id: format!("steam_game_{}", appid),
             item_type: "game".to_string(),
             title: name,
-            cover: Some(format!(
-                "https://cdn.cloudflare.steamstatic.com/steam/apps/{}/header.jpg",
-                appid
-            )),
+            cover: Some(crate::services::steam_assets::cover_url(appid)),
             platform: "Steam".to_string(),
             metadata: game,
         });
@@ -1488,10 +1705,78 @@ mod tests {
     }
 
     #[test]
-    fn assembly_cache_reuses_arc_and_invalidates() {
-        invalidate_library_assembly_cache();
-        let cached = store_library_items(
-            42,
+    fn lookup_pairs_each_title_with_the_artist_after_it() {
+        let (platform, lookups) =
+            parse_library_lookup("platform=netease&title=%E9%AD%9A&by=a&title=B&by=&by=x&title=C");
+        assert_eq!(platform, "netease");
+        let pairs: Vec<_> = lookups
+            .iter()
+            .map(|l| (l.title.as_str(), l.by.as_deref()))
+            .collect();
+        assert_eq!(pairs, vec![("魚", Some("a")), ("B", None), ("C", None)]);
+        let many = (0..40)
+            .map(|i| format!("title={i}"))
+            .collect::<Vec<_>>()
+            .join("&");
+        assert_eq!(parse_library_lookup(&many).1.len(), LIBRARY_LOOKUP_LIMIT);
+    }
+
+    #[test]
+    fn lookup_finds_the_owner_item_by_name_and_artist() {
+        let song = |id: &str, title: &str, artist: &str| LibraryItem {
+            id: id.into(),
+            item_type: "music".into(),
+            title: title.into(),
+            cover: None,
+            platform: "Netease".into(),
+            metadata: json!({ "id": id, "ar": [{ "name": artist }] }),
+        };
+        let items = vec![
+            song("1", "Lemon", "Someone"),
+            song("2", "Lemon", "米津玄師"),
+            song("3", "三つ葉の結びめ", "やなぎなぎ"),
+            LibraryItem {
+                platform: "Steam".into(),
+                ..song("4", "Celeste", "")
+            },
+        ];
+        let lookup = |title: &str, by: Option<&str>| LibraryLookup {
+            title: title.into(),
+            by: by.map(str::to_string),
+        };
+        let found = lookup_library_items(
+            &items,
+            None,
+            "netease",
+            &[
+                lookup("lemon", Some("米津玄師/Someone Else")),
+                lookup("Lemon", None),
+                lookup("三つ葉の結びめ！", None),
+                lookup("Celeste", None),
+            ],
+        );
+        let ids: Vec<_> = found
+            .iter()
+            .map(|item| item.as_ref().map(|i| i.id.as_str()))
+            .collect();
+        assert_eq!(ids, vec![Some("2"), Some("1"), Some("3"), None]);
+
+        let mut hidden = LibrarySourcePreferences::default();
+        hidden
+            .categories
+            .insert("music".into(), vec!["Bilibili".into()]);
+        let found =
+            lookup_library_items(&items, Some(&hidden), "Netease", &[lookup("Lemon", None)]);
+        assert!(
+            found[0].is_none(),
+            "a source hidden from the library stays hidden"
+        );
+    }
+
+    #[tokio::test]
+    async fn assembly_cache_reuses_arc_and_invalidates() {
+        let cache = LibraryAssemblyCache::default();
+        let cached = cache.get_or_load(42, || async {
             vec![LibraryItem {
                 id: "1".into(),
                 item_type: "game".into(),
@@ -1499,13 +1784,13 @@ mod tests {
                 cover: None,
                 platform: "Steam".into(),
                 metadata: json!({}),
-            }],
-        );
-        let hit = cached_library_items(42).expect("cache hit");
+            }]
+        }).await;
+        let hit = cache.get(42).expect("cache hit");
         assert!(Arc::ptr_eq(&cached, &hit));
-        assert!(cached_library_items(7).is_none());
-        invalidate_library_assembly_cache();
-        assert!(cached_library_items(42).is_none());
+        assert!(cache.get(7).is_none());
+        cache.invalidate();
+        assert!(cache.get(42).is_none());
     }
 
     #[test]
@@ -1557,3 +1842,11 @@ mod tests {
         assert_eq!(counts.values().copied().sum::<usize>(), 2);
     }
 }
+
+#[cfg(test)]
+#[path = "library_items/cache_tests.rs"]
+mod cache_tests;
+
+#[cfg(test)]
+#[path = "library_items/paging_tests.rs"]
+mod paging_tests;

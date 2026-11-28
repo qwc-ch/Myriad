@@ -24,27 +24,78 @@
   min-height: 0;
 }
 
+/* ---- 常驻的 Agent：输入框停在写作器底边，对话往上展开，盖在纸面上；设置抽屉仍在它上面 ---- */
+
+.phantasi-note__agent {
+  position: relative;
+  z-index: 30;
+  flex: none;
+  height: 0;
+}
+
+.phantasi-note__agent .agent-panel-overlay-anchor[data-resident='true'] {
+  --agent-shell-max: min(34rem, calc(100dvh - 9rem));
+
+  position: absolute;
+  inset: auto auto 0.75rem 50%;
+  z-index: auto;
+  width: min(calc(100% - 2 * var(--note-gutter)), 40rem);
+}
+
+/* 收起对话：卡片按关闭时的节奏逐张收回输入行，输入框本身不动、不淡、仍可点。 */
+.phantasi-note__agent .agent-panel-overlay-anchor[data-resident='true'][data-phase='closing'] {
+  opacity: 1;
+  translate: -50% 0;
+  scale: 1;
+  pointer-events: auto;
+}
+
+/* 正文最后几行要能滚到输入框上面来。 */
+.phantasi-note__frame:has(> .phantasi-note__agent:not(:empty)) .phantasi-note__scroll {
+  padding-bottom: 6.5rem;
+  scroll-padding-bottom: 6.5rem;
+}
+
 /* ---- 顶栏：薄、透明 ---- */
 
 .phantasi-note__top {
+  /* 顶栏控件收到 2.25rem 一档，正文和抽屉里的控件不受影响。 */
+  --note-ctl-h: 2.25rem;
+  --note-ctl-h-lg: 2.25rem;
+
   display: flex;
   flex-shrink: 0;
   flex-direction: column;
-  gap: 0.35rem;
-  padding: 0.5rem var(--note-gutter) 0.45rem;
+  gap: 0.3rem;
+  padding: 0.4rem var(--note-gutter);
 }
 
 .phantasi-note__top-row {
   display: flex;
   align-items: center;
-  gap: 0.75rem;
+  gap: 0.65rem;
 }
 
 .phantasi-note__top-left,
 .phantasi-note__top-right {
   display: flex;
   align-items: center;
+  gap: 0.35rem;
+}
+
+.phantasi-note.phantasi-skin .phantasi-note__top .note-btn:not(.note-btn--icon) {
   gap: 0.4rem;
+  padding: 0 0.95rem;
+  font-size: 0.875rem;
+}
+
+.phantasi-note.phantasi-skin .phantasi-note__top .note-btn--quiet:not(.note-btn--icon) {
+  padding: 0 0.7rem;
+}
+
+.phantasi-note__top .note-btn__icon svg {
+  width: 1.1rem;
+  height: 1.1rem;
 }
 
 .phantasi-note__top-left {
@@ -98,6 +149,58 @@ html.dark .phantasi-note__peer {
 
 .phantasi-note__peer:first-child {
   margin-inline-start: 0.25rem;
+}
+
+.phantasi-note__count {
+  flex: none;
+  color: var(--note-ink-3);
+  font-size: 0.8125rem;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* ---- 视图按钮：显示当前视图，点一下换到下一个 ---- */
+
+.phantasi-note__view {
+  gap: 0.35rem;
+}
+
+/* 常驻的切换标记：告诉人这个按钮点了会换视图。 */
+.phantasi-note__view-mark {
+  display: inline-flex;
+  color: var(--note-ink-3);
+}
+
+.phantasi-note__view-mark svg {
+  width: 0.85rem;
+  height: 0.85rem;
+}
+
+.phantasi-note__view:hover .phantasi-note__view-mark {
+  color: var(--note-ink-2);
+}
+
+/* 换视图时图标轻轻转进来，提示「点了会轮换」。 */
+.phantasi-note__view-icon {
+  animation: phantasi-note-view-in var(--sm-dur-base, 220ms)
+    var(--sm-ease-enter, cubic-bezier(0.16, 1, 0.3, 1)) backwards;
+}
+
+@keyframes phantasi-note-view-in {
+  from {
+    opacity: 0;
+    transform: rotate(-90deg) scale(0.7);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .phantasi-note__view-icon {
+    animation: none;
+  }
+}
+
+html[data-perf-mode='exlight'] .phantasi-note__view-icon {
+  animation: none;
 }
 
 /* ---- 纸面 ---- */
@@ -687,6 +790,11 @@ html.dark .phantasi-note.phantasi-skin .phantasi-note__bubble-btn:hover {
   --note-widget-rows: 4;
 }
 
+/* 正文里的小组件：里面的列表滚到头，滚动交还给正文（同 embed.css 里博客那份）。 */
+.note-widget * {
+  overscroll-behavior-y: auto;
+}
+
 .note-widget__face {
   position: absolute;
   inset: 0;
@@ -716,126 +824,6 @@ html.dark .phantasi-note.phantasi-skin .phantasi-note__bubble-btn:hover {
   padding: 0.75rem;
   color: var(--phantasi-fg-dim, var(--note-ink-3, #6b7280));
   font-size: 0.85rem;
-  text-align: center;
-}
-
-.phantasi-note__widget-picker-layer {
-  display: flex;
-  position: fixed;
-  inset: 0;
-  z-index: 10060;
-  align-items: center;
-  justify-content: center;
-  padding: 1rem;
-  background: rgb(0 0 0 / 28%);
-}
-
-.phantasi-note__widget-picker {
-  display: flex;
-  flex-direction: column;
-  width: min(22rem, calc(100vw - 2rem));
-  max-height: min(70vh, 28rem);
-  overflow: hidden;
-  border: 1px solid var(--cfg-frost-border, var(--chrome-stroke, rgb(255 255 255 / 50%)));
-  border-radius: 0.7rem;
-  background: var(--cfg-frost-elevated-bg, var(--chrome-elevated, rgb(255 255 255 / 96%)));
-  backdrop-filter: var(--cfg-frost-filter, blur(17px) saturate(180%));
-  box-shadow:
-    0 16px 40px -12px rgb(0 0 0 / 28%),
-    0 0 0 1px rgb(255 255 255 / 40%) inset;
-}
-
-.phantasi-note__widget-picker-head {
-  display: flex;
-  flex-shrink: 0;
-  align-items: center;
-  gap: 0.5rem;
-  padding: 0.55rem 0.6rem 0.4rem;
-}
-
-.phantasi-note__widget-picker-search {
-  display: flex;
-  flex: 1 1 auto;
-  align-items: center;
-  gap: 0.4rem;
-  min-width: 0;
-  padding: 0 0.55rem;
-  border: 1px solid var(--note-line, rgb(0 0 0 / 10%));
-  border-radius: 0.45rem;
-  color: var(--note-ink-3, #6b7280);
-}
-
-.phantasi-note__widget-picker-search input {
-  width: 100%;
-  height: 2rem;
-  border: 0;
-  background: transparent;
-  color: var(--note-ink, inherit);
-  font: inherit;
-  font-size: 0.875rem;
-}
-
-.phantasi-note__widget-picker-search input:focus {
-  outline: none;
-}
-
-.phantasi-note__widget-picker-close {
-  display: inline-flex;
-  flex-shrink: 0;
-  align-items: center;
-  justify-content: center;
-  width: 1.75rem;
-  height: 1.75rem;
-  border: 0;
-  border-radius: 0.4rem;
-  background: transparent;
-  color: inherit;
-}
-
-.phantasi-note__widget-picker-list {
-  overflow: hidden auto;
-  padding: 0.25rem 0.4rem 0.5rem;
-}
-
-.phantasi-note__widget-picker-item {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.75rem;
-  width: 100%;
-  padding: 0.5rem 0.55rem;
-  border: 0;
-  border-radius: 0.45rem;
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  text-align: start;
-}
-
-.phantasi-note__widget-picker-item:hover,
-.phantasi-note__widget-picker-item:focus-visible {
-  background: rgb(0 0 0 / 5%);
-  outline: none;
-}
-
-.phantasi-note__widget-picker-name {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.phantasi-note__widget-picker-size {
-  flex-shrink: 0;
-  color: var(--note-ink-3, #6b7280);
-  font-size: 0.75rem;
-}
-
-.phantasi-note__widget-picker-empty {
-  margin: 0;
-  padding: 1.25rem 0.75rem;
-  color: var(--note-ink-3, #6b7280);
-  font-size: 0.875rem;
   text-align: center;
 }
 
@@ -869,37 +857,6 @@ html.dark .phantasi-note.phantasi-skin .phantasi-note__bubble-btn:hover {
 .phantasi-note.phantasi-skin .phantasi-note__blockbar-input:focus {
   outline: none;
   border-color: var(--note-ink);
-}
-
-/* ---- 底栏 ---- */
-
-.phantasi-note__foot {
-  display: flex;
-  flex-wrap: wrap;
-  flex-shrink: 0;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.75rem;
-  padding: 0.35rem var(--note-gutter) 0.45rem;
-  border-top: 1px solid var(--phantasi-line);
-}
-
-.phantasi-note__count {
-  color: var(--note-ink-3);
-  font-size: 0.8125rem;
-  font-variant-numeric: tabular-nums;
-}
-
-.phantasi-note__foot-left,
-.phantasi-note__foot-actions,
-.phantasi-note__foot-right {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-}
-
-.phantasi-note__foot-right {
-  margin-inline-start: auto;
 }
 
 /* ---- 行槛「+」 ---- */
@@ -1062,36 +1019,59 @@ html.dark .phantasi-note__menu {
     0 0 0 1px rgb(255 255 255 / 6%) inset;
 }
 
+.phantasi-note__menu--cards {
+  gap: 0;
+  width: min(23rem, calc(100vw - 1rem));
+  max-width: min(23rem, calc(100vw - 1rem));
+  max-height: min(70vh, 32rem);
+  padding: 0.4rem;
+  border-radius: 0.85rem;
+  overscroll-behavior: contain;
+}
+
+/* 一组一张双列网格，组间只留一条细线，不放标题。 */
+.phantasi-note__menu-group {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.15rem;
+}
+
+.phantasi-note__menu-group + .phantasi-note__menu-group {
+  margin-top: 0.3rem;
+  padding-top: 0.3rem;
+  border-top: 1px solid var(--note-line);
+}
+
 .phantasi-skin.phantasi-note__menu .phantasi-note__menu-item {
   display: flex;
   align-items: center;
   gap: 0.6rem;
-  height: 2.25rem;
-  padding: 0 0.6rem;
+  min-width: 0;
+  padding: 0.4rem;
   border: 0;
-  border-radius: 0.4rem;
+  border-radius: 0.6rem;
   background: transparent;
-  color: var(--note-ink-2);
-  font-size: 0.875rem;
-  font-weight: 500;
+  color: var(--note-ink);
   text-align: start;
-  white-space: nowrap;
   cursor: pointer;
   transition: var(--sm-t-fill);
 }
 
 .phantasi-skin.phantasi-note__menu .phantasi-note__menu-item:hover {
-  background: var(--note-fill-hover);
-  color: var(--note-ink);
+  background: var(--note-fill);
 }
 
 .phantasi-skin.phantasi-note__menu .phantasi-note__menu-item:focus-visible {
   outline: none;
-  box-shadow: var(--note-focus);
+  background: var(--note-fill);
+  box-shadow: inset 0 0 0 1.5px var(--note-line-strong);
 }
 
 .phantasi-note__menu-icon {
   display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
   color: var(--note-ink-3);
 }
 
@@ -1100,28 +1080,236 @@ html.dark .phantasi-note__menu {
   height: 1.15rem;
 }
 
-.phantasi-note__menu-item:hover .phantasi-note__menu-icon {
+/* 卡片的图标放进一块小方砖；指到哪张，那块砖翻成实色。 */
+.phantasi-note__menu--cards .phantasi-note__menu-icon {
+  width: 2.25rem;
+  height: 2.25rem;
+  border-radius: 0.55rem;
+  background: var(--note-fill);
+  color: var(--note-ink-2);
+  font-size: 0.75rem;
+  font-weight: 700;
+  transition:
+    background-color var(--sm-dur-fast, 140ms) var(--sm-ease-standard, ease),
+    color var(--sm-dur-fast, 140ms) var(--sm-ease-standard, ease);
+}
+
+.phantasi-note__menu--cards .phantasi-note__menu-icon svg {
+  width: 1.05rem;
+  height: 1.05rem;
+}
+
+.phantasi-note__menu--cards .phantasi-note__menu-item:hover .phantasi-note__menu-icon,
+.phantasi-note__menu--cards .phantasi-note__menu-item:focus-visible .phantasi-note__menu-icon {
+  background: var(--note-solid-bg);
+  color: var(--note-solid-fg);
+}
+
+.phantasi-note__menu-text {
+  display: flex;
+  flex-direction: column;
+  gap: 0.1rem;
+  min-width: 0;
+}
+
+.phantasi-note__menu-title {
+  display: flex;
+  align-items: baseline;
+  gap: 0.4rem;
+  min-width: 0;
+}
+
+.phantasi-note__menu-label,
+.phantasi-note__menu-desc {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.phantasi-note__menu-label {
   color: var(--note-ink);
+  font-size: 0.8125rem;
+  font-weight: 550;
+}
+
+.phantasi-note__menu-desc {
+  color: var(--note-ink-3);
+  font-size: 0.6875rem;
+  line-height: 1.35;
+}
+
+.phantasi-note__menu-icon--glyph {
+  font-size: 0.875rem;
+  font-weight: 650;
+}
+
+/* ---- 二级页：返回 + 标题 + 搜索，下面接同一套双列卡片 ---- */
+
+.phantasi-note__menu-page-head {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.1rem 0.4rem 0.35rem 0.1rem;
+}
+
+.phantasi-skin.phantasi-note__menu .phantasi-note__menu-back {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 1.9rem;
+  height: 1.9rem;
+  padding: 0;
+  border: 0;
+  border-radius: 0.5rem;
+  background: transparent;
+  color: var(--note-ink-2);
+  cursor: pointer;
+  transition: var(--sm-t-fill);
+}
+
+.phantasi-skin.phantasi-note__menu .phantasi-note__menu-back:hover {
+  background: var(--note-fill);
+  color: var(--note-ink);
+}
+
+.phantasi-skin.phantasi-note__menu .phantasi-note__menu-back:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1.5px var(--note-line-strong);
+}
+
+.phantasi-note__menu-back svg {
+  width: 1.1rem;
+  height: 1.1rem;
+}
+
+.phantasi-note__menu-page-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--note-ink);
+  font-size: 0.875rem;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.phantasi-note__menu-page-count {
+  flex: none;
+  color: var(--note-ink-3);
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.phantasi-note__menu-search {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 0.45rem;
+  margin: 0 0.25rem 0.4rem;
+  padding: 0 0.65rem;
+  border-radius: 0.6rem;
+  background: var(--note-fill);
+  color: var(--note-ink-3);
+  transition: box-shadow var(--sm-dur-fast, 140ms) var(--sm-ease-standard, ease);
+}
+
+.phantasi-note__menu-search:focus-within {
+  box-shadow: inset 0 0 0 1.5px var(--note-line-strong);
+}
+
+.phantasi-note__menu-search svg {
+  flex: none;
+  width: 0.95rem;
+  height: 0.95rem;
+}
+
+.phantasi-skin.phantasi-note__menu .phantasi-note__menu-search input,
+.phantasi-skin.phantasi-note__menu .phantasi-note__menu-search input:focus {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 2.25rem;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--note-ink);
+  font: inherit;
+  font-size: 0.8125rem;
+  outline: none;
+}
+
+.phantasi-note__menu-search input::-webkit-search-cancel-button {
+  appearance: none;
+}
+
+.phantasi-note__menu-empty {
+  margin: 0;
+  padding: 1.75rem 0.75rem;
+  color: var(--note-ink-3);
+  font-size: 0.8125rem;
+  text-align: center;
+}
+
+/* 翻页时内容淡入，外框不跳。 */
+.phantasi-note__menu--cards.is-ready > * {
+  animation: phantasi-note-page-in var(--sm-dur-fast, 140ms) var(--sm-ease-enter, ease) backwards;
+}
+
+@keyframes phantasi-note-page-in {
+  from {
+    opacity: 0;
+  }
+}
+
+.phantasi-note__menu-key {
+  flex: none;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--note-ink-3);
+  font: 500 0.625rem/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+  opacity: 0.8;
 }
 
 /* ---- 发布抽屉 ---- */
 
 .phantasi-note__drawer {
+  /* 跟顶栏同一档：控件 2.25rem，字小一号，留白收一点。 */
+  --note-ctl-h: 2.25rem;
+  --note-ctl-h-lg: 2.25rem;
+  --note-ctl-font: 0.875rem;
+  --note-drawer-pad: 1rem;
+  --note-stage-draft: var(--note-ink-3);
+  --note-stage-scheduled: #b7791f;
+  --note-stage-published: #2f855a;
+
   display: flex;
   position: absolute;
   inset: 0 0 0 auto;
   z-index: 35;
   flex-direction: column;
-  gap: 1.25rem;
-  width: min(22rem, 100%);
-  padding: 0.75rem 1.25rem 1.25rem;
-  overflow: auto;
+  gap: 0.8rem;
+  width: min(24rem, 100%);
+  padding: 0.6rem var(--note-drawer-pad) var(--note-drawer-pad);
+  overflow: hidden auto;
   border-left: 1px solid var(--note-line);
-  background: var(--note-paper);
-  box-shadow: -12px 0 32px rgb(0 0 0 / 8%);
+  background:
+    radial-gradient(140% 35% at 100% 100%, var(--note-fill) 0%, transparent 70%),
+    var(--note-paper);
+  box-shadow: -18px 0 48px -12px rgb(0 0 0 / 16%);
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
   user-select: none;
-  animation: phantasi-note-drawer-in var(--sm-dur-base, 220ms)
+  animation: phantasi-note-drawer-in var(--sm-dur-slow, 320ms)
     var(--sm-ease-enter, cubic-bezier(0.16, 1, 0.3, 1)) backwards;
+}
+
+html.dark .phantasi-note__drawer {
+  --note-stage-scheduled: #f6c56b;
+  --note-stage-published: #68d391;
 }
 
 .phantasi-note__drawer input,
@@ -1136,7 +1324,7 @@ html.dark .phantasi-note__menu {
 
 @keyframes phantasi-note-drawer-in {
   from {
-    transform: translateX(var(--sm-shift-md, 12px));
+    transform: translateX(2rem);
     opacity: 0;
   }
 
@@ -1153,97 +1341,1076 @@ html.dark .phantasi-note__menu {
   }
 
   to {
-    transform: translateX(var(--sm-shift-md, 12px));
+    transform: translateX(var(--sm-shift-lg, 1rem));
     opacity: 0;
   }
 }
 
+/* 打开时各块依次落下，读起来像一张卡在展开。 */
+.phantasi-note__drawer > * {
+  animation: sm-enter var(--sm-dur-slow, 320ms) var(--sm-ease-enter, cubic-bezier(0.16, 1, 0.3, 1))
+    backwards;
+}
+
+.phantasi-note__drawer > :nth-child(2) { animation-delay: 40ms; }
+.phantasi-note__drawer > :nth-child(3) { animation-delay: 80ms; }
+.phantasi-note__drawer > :nth-child(n + 4) { animation-delay: 120ms; }
+
 .phantasi-note__drawer-head {
   display: flex;
+  position: sticky;
+  top: -0.6rem;
+  z-index: 2;
   align-items: center;
-  justify-content: space-between;
   gap: 0.5rem;
+  margin: -0.6rem calc(var(--note-drawer-pad) * -1) 0;
+  padding: 0.6rem var(--note-drawer-pad) 0.4rem;
+  background: var(--note-paper);
 }
 
 .phantasi-note__drawer-title {
   margin: 0;
   color: var(--note-ink);
-  font-size: 1.0625rem;
+  font-size: 1rem;
   font-weight: 700;
 }
 
-.phantasi-note__drawer-actions {
+/* 关闭靠右；有「更新到博客」时它带着关闭一起靠右。 */
+.phantasi-note__drawer-head > .note-btn:not(.phantasi-note__drawer-close + *, .phantasi-note__drawer-update + .phantasi-note__drawer-close) {
+  margin-inline-start: auto;
+}
+
+.phantasi-note.phantasi-skin .phantasi-note__drawer-update {
+  height: 2rem;
+  padding: 0 0.7rem;
+  font-size: 0.8125rem;
+}
+
+.phantasi-note.phantasi-skin .phantasi-note__drawer-update svg {
+  width: 0.85rem;
+  height: 0.85rem;
+}
+
+.phantasi-note__drawer-status {
+  --note-stage: var(--note-stage-draft);
+
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  height: 1.5rem;
+  padding: 0 0.6rem;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--note-stage) 14%, transparent);
+  color: var(--note-stage);
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  transition: var(--sm-t-fill);
+}
+
+.phantasi-note__drawer-status.is-scheduled { --note-stage: var(--note-stage-scheduled); }
+.phantasi-note__drawer-status.is-published { --note-stage: var(--note-stage-published); }
+
+.phantasi-note__drawer-status-dot {
+  width: 0.45rem;
+  height: 0.45rem;
+  border-radius: 50%;
+  background: currentcolor;
+}
+
+.phantasi-note__drawer-status.is-scheduled .phantasi-note__drawer-status-dot {
+  animation: phantasi-note-pulse 1.8s ease-in-out infinite;
+}
+
+@keyframes phantasi-note-pulse {
+  50% {
+    box-shadow: 0 0 0 0.3rem color-mix(in srgb, currentcolor 18%, transparent);
+  }
+}
+
+/* 抽屉里的按钮、开关、分组跟着收紧，跟顶栏一个密度。
+   用 :where 把权重压到和控件底样式一样，后面各处单独调过的按钮（日期「修改」、封面「移除」等）照旧生效。 */
+.phantasi-note.phantasi-skin .phantasi-note__drawer :where(.note-btn:not(.note-btn--icon, .phantasi-note__drawer-update)) {
+  gap: 0.4rem;
+  padding: 0 0.95rem;
+  font-size: 0.875rem;
+}
+
+.phantasi-note__drawer .note-btn__icon svg {
+  width: 1.1rem;
+  height: 1.1rem;
+}
+
+.phantasi-note.phantasi-skin .phantasi-note__drawer :where(.note-switch__item) {
+  padding: 0 0.75rem;
+  font-size: 0.85rem;
+}
+
+.phantasi-note__drawer .note-section {
+  gap: 0.5rem;
+}
+
+.phantasi-note__drawer .note-section__body,
+.phantasi-note__drawer .note-field {
+  gap: 0.4rem;
+}
+
+.phantasi-note__drawer .note-chip {
+  min-height: 1.7rem;
+}
+
+/* ---- 列表里的那一项：缩成一行 ---- */
+
+.phantasi-note__postcard {
+  display: grid;
+  flex-shrink: 0;
+  grid-template-columns: 4.5rem minmax(0, 1fr);
+  align-items: center;
+  gap: 0.85rem;
+  margin: 0;
+  padding: 0.6rem;
+  border: 1px solid var(--note-line);
+  border-radius: 0.9rem;
+  background: var(--note-paper);
+  box-shadow: 0 10px 24px -18px rgb(0 0 0 / 35%);
+}
+
+.phantasi-note__postcard-cover {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  aspect-ratio: 1;
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  border-radius: 0.6rem;
+  background:
+    repeating-linear-gradient(135deg, var(--note-fill) 0 6px, transparent 6px 12px),
+    var(--note-fill);
+  color: var(--note-ink-3);
+  cursor: pointer;
+}
+
+.phantasi-note__postcard-cover:disabled {
+  cursor: wait;
+}
+
+.phantasi-note__postcard-cover:focus-visible {
+  outline: none;
+  box-shadow: var(--note-focus);
+}
+
+.phantasi-note__postcard-cover svg {
+  width: 1.25rem;
+  height: 1.25rem;
+}
+
+.phantasi-note__postcard-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  transition: transform var(--sm-dur-slow, 320ms) var(--sm-ease-emphasis, cubic-bezier(0.22, 1, 0.36, 1));
+  animation: phantasi-note-cover-in var(--sm-dur-slow, 320ms)
+    var(--sm-ease-enter, cubic-bezier(0.16, 1, 0.3, 1)) both;
+}
+
+.phantasi-note__postcard-cover:hover .phantasi-note__postcard-img {
+  transform: scale(1.08);
+}
+
+@keyframes phantasi-note-cover-in {
+  from {
+    transform: scale(1.1);
+    opacity: 0;
+  }
+}
+
+.phantasi-note__postcard-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  min-width: 0;
+}
+
+.phantasi-note__postcard-topic {
+  color: var(--note-ink-3);
+  font-size: 0.6875rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  animation: phantasi-note-tick var(--sm-dur-slow, 320ms) var(--sm-ease-enter, cubic-bezier(0.16, 1, 0.3, 1));
+}
+
+.phantasi-note__postcard-title {
+  overflow: hidden;
+  color: var(--note-ink);
+  font-size: 0.9375rem;
+  font-weight: 700;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.phantasi-note__postcard-meta {
+  overflow: hidden;
+  color: var(--note-ink-3);
+  font-size: 0.75rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 字段改了，卡上对应那一处轻轻闪一下。 */
+@keyframes phantasi-note-tick {
+  from {
+    opacity: 0.2;
+    transform: translateY(3px);
+  }
+}
+
+/* ---- 分页 ---- */
+
+.phantasi-note__drawer-tabs {
+  display: grid;
+  position: relative;
+  flex-shrink: 0;
+  grid-template-columns: repeat(var(--note-tab-count, 3), minmax(0, 1fr));
+  padding: 0.25rem;
+  border-radius: var(--note-ctl-radius);
+  background: var(--note-fill);
+}
+
+.phantasi-note__drawer-tab-thumb {
+  position: absolute;
+  inset: 0.25rem auto 0.25rem 0.25rem;
+  width: calc((100% - 0.5rem) / var(--note-tab-count, 3));
+  border-radius: calc(var(--note-ctl-radius) - 0.2rem);
+  background: var(--note-paper);
+  box-shadow:
+    0 1px 2px rgb(0 0 0 / 10%),
+    0 0 0 1px var(--note-line);
+  transform: translateX(calc(100% * var(--note-tab-index, 0)));
+  transition: transform var(--sm-dur-base, 220ms) var(--sm-ease-spring, cubic-bezier(0.34, 1.4, 0.64, 1));
+}
+
+.phantasi-note.phantasi-skin .phantasi-note__drawer-tab {
+  position: relative;
+  z-index: 1;
+  min-width: 0;
+  height: 1.85rem;
+  padding: 0 0.4rem;
+  overflow: hidden;
+  border: 0;
+  border-radius: calc(var(--note-ctl-radius) - 0.2rem);
+  background: transparent;
+  color: var(--note-ink-3);
+  font-size: 0.8125rem;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color var(--sm-dur-fast, 140ms) ease;
+}
+
+.phantasi-note.phantasi-skin .phantasi-note__drawer-tab:hover {
+  color: var(--note-ink-2);
+}
+
+.phantasi-note.phantasi-skin .phantasi-note__drawer-tab.is-on {
+  color: var(--note-ink);
+}
+
+.phantasi-note.phantasi-skin .phantasi-note__drawer-tab:focus-visible {
+  outline: none;
+  box-shadow: var(--note-focus);
+}
+
+.phantasi-note__drawer-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 0.9rem;
+  min-width: 0;
+  animation: phantasi-note-panel-forward var(--sm-dur-base, 220ms)
+    var(--sm-ease-enter, cubic-bezier(0.16, 1, 0.3, 1)) backwards;
+}
+
+.phantasi-note__drawer-panel[data-direction='back'] {
+  animation-name: phantasi-note-panel-back;
+}
+
+@keyframes phantasi-note-panel-forward {
+  from {
+    transform: translateX(var(--sm-shift-md, 12px));
+    opacity: 0;
+  }
+}
+
+@keyframes phantasi-note-panel-back {
+  from {
+    transform: translateX(calc(var(--sm-shift-md, 12px) * -1));
+    opacity: 0;
+  }
+}
+
+/* ---- 发布：当前状态 ---- */
+
+.phantasi-note__state-error {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: 0.6rem;
+  margin: 0;
+  padding: 0.7rem 0.85rem;
+  border-radius: 0.75rem;
+  background: var(--note-danger-fill);
+  color: var(--note-danger);
+  font-size: 0.8125rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.phantasi-note__state-error svg {
+  width: 1rem;
+  height: 1rem;
+  margin-top: 0.15rem;
+}
+
+.phantasi-note__state-error strong {
+  display: block;
+}
+
+/* 草稿只问一件事：什么时候公开。分段开关整宽，说明紧跟在下面。 */
+.phantasi-note__when {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.phantasi-note.phantasi-skin .phantasi-note__when-switch {
+  width: 100%;
+  height: 2.5rem;
+}
+
+.phantasi-note.phantasi-skin .phantasi-note__when-switch .note-switch__item {
+  min-width: 0;
+  font-size: 0.875rem;
+}
+
+.phantasi-note__route-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.9rem;
+  animation: sm-enter var(--sm-dur-base, 220ms) var(--sm-ease-enter, cubic-bezier(0.16, 1, 0.3, 1)) backwards;
+}
+
+.phantasi-note__route-body > .note-btn {
+  width: 100%;
+}
+
+.phantasi-note__publish {
+  display: flex;
+  flex-direction: column;
+  gap: 1.15rem;
+  animation: sm-enter var(--sm-dur-base, 220ms) var(--sm-ease-enter, cubic-bezier(0.16, 1, 0.3, 1)) backwards;
+}
+
+/* 定时中 / 已公开：一张带状态色的卡，时间写大，动作排在下面。 */
+.phantasi-note__state-card {
+  --note-stage: var(--note-stage-draft);
+
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  padding: 1rem;
+  border: 1px solid color-mix(in srgb, var(--note-stage) 30%, transparent);
+  border-radius: 0.9rem;
+  background: color-mix(in srgb, var(--note-stage) 7%, var(--note-paper));
+}
+
+.phantasi-note__state-card.is-scheduled { --note-stage: var(--note-stage-scheduled); }
+
+.phantasi-note__state-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  color: var(--note-stage);
+  font-size: 0.75rem;
+  font-weight: 700;
+}
+
+.phantasi-note__state-eyebrow svg {
+  width: 0.9rem;
+  height: 0.9rem;
+}
+
+.phantasi-note__state-time {
+  color: var(--note-ink);
+  font-size: 1.375rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+}
+
+.phantasi-note__state-sub {
+  margin-top: -0.35rem;
+  color: var(--note-ink-2);
+  font-size: 0.8125rem;
+}
+
+.phantasi-note__state-actions {
   display: flex;
   flex-wrap: wrap;
   gap: 0.5rem;
 }
 
-.phantasi-note__cover {
+/* 定时中的三条出路一样宽，主次只靠填色区分。 */
+.phantasi-note__state-actions.is-even {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.phantasi-note__state-actions.is-even > .note-btn {
+  min-width: 0;
+  padding-inline: 0.5rem;
+}
+
+/* 文章日期：平时一行，点「修改」才展开时间框。 */
+.phantasi-note__date-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.phantasi-note__date-line {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  min-height: 2rem;
+}
+
+/* 地址、日期两行的标签对齐，值从同一条竖线开始。 */
+.phantasi-note__date-line > .note-field__label {
+  flex-shrink: 0;
+  min-width: 5.5rem;
+}
+
+.phantasi-note__date-value {
+  overflow: hidden;
+  color: var(--note-ink);
+  font-size: 0.875rem;
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.phantasi-note__date-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  animation: sm-enter var(--sm-dur-fast, 140ms) var(--sm-ease-enter, cubic-bezier(0.16, 1, 0.3, 1)) backwards;
+}
+
+.phantasi-note.phantasi-skin .phantasi-note__choice.is-on svg {
+  animation: phantasi-note-tick var(--sm-dur-base, 220ms) var(--sm-ease-enter, cubic-bezier(0.16, 1, 0.3, 1));
+}
+
+.phantasi-note.phantasi-skin .phantasi-note__date-toggle {
+  height: 2rem;
+  margin-inline-start: auto;
+  padding: 0 0.6rem;
+  font-size: 0.8125rem;
+}
+
+/* 定时选择：常用时间三格、时间框、一句话说明它什么时候发出去。 */
+.phantasi-note__schedule {
   display: flex;
   flex-direction: column;
   gap: 0.6rem;
 }
 
-.phantasi-note__cover-card {
+.phantasi-note__presets {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.4rem;
+}
+
+.phantasi-note.phantasi-skin .phantasi-note__preset {
   display: flex;
   flex-direction: column;
-  gap: 0;
-  padding: 0;
-  border: 1px solid var(--note-line-strong);
-  border-radius: 0.75rem;
-  background: var(--note-fill);
-  overflow: hidden;
+  align-items: flex-start;
+  gap: 0.1rem;
+  min-width: 0;
+  padding: 0.5rem;
+  border: 1px solid var(--note-line);
+  border-radius: 0.65rem;
+  background: var(--note-paper);
+  color: var(--note-ink);
+  font-size: 0.8125rem;
+  font-weight: 600;
+  text-align: start;
   cursor: pointer;
-  color: inherit;
-  text-align: left;
+  transition: border-color var(--sm-dur-fast, 140ms) ease, background var(--sm-dur-fast, 140ms) ease;
 }
 
-.phantasi-note__cover-card:hover,
-.phantasi-note__cover-card:focus-visible {
+.phantasi-note.phantasi-skin .phantasi-note__preset > span {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.phantasi-note.phantasi-skin .phantasi-note__preset small {
+  color: var(--note-ink-3);
+  font-size: 0.6875rem;
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+}
+
+.phantasi-note.phantasi-skin .phantasi-note__preset:hover {
+  border-color: var(--note-line-strong);
+}
+
+.phantasi-note.phantasi-skin .phantasi-note__preset.is-on {
   border-color: var(--note-ink);
-  outline: none;
-}
-
-.phantasi-note__cover-card:disabled {
-  cursor: wait;
-  opacity: 0.7;
-}
-
-.phantasi-note__cover-thumb {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 100%;
-  aspect-ratio: 16 / 9;
-  border: 0;
-  border-radius: 0;
   background: var(--note-fill);
-  object-fit: cover;
-  animation: sm-fade-in var(--sm-dur-fast, 140ms) var(--sm-ease-enter, cubic-bezier(0.16, 1, 0.3, 1))
-    both;
+  box-shadow: inset 0 0 0 1px var(--note-ink);
 }
 
-.phantasi-note__cover-action {
-  padding: 0.55rem 0.75rem;
-  border-top: 1px solid var(--note-line);
+.phantasi-note.phantasi-skin .phantasi-note__preset.is-on small {
+  color: var(--note-ink-2);
+}
+
+.phantasi-note.phantasi-skin .phantasi-note__preset:focus-visible {
+  outline: none;
+  box-shadow: var(--note-focus);
+}
+
+.phantasi-note__schedule-custom {
+  animation: sm-enter var(--sm-dur-fast, 140ms) var(--sm-ease-enter, cubic-bezier(0.16, 1, 0.3, 1)) backwards;
+}
+
+.phantasi-note__schedule-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.phantasi-note__schedule-actions > .note-btn {
+  width: 100%;
+}
+
+.phantasi-note__schedule-summary {
+  margin: 0;
+  color: var(--note-ink-3);
+  font-size: 0.8125rem;
+}
+
+.phantasi-note__schedule-summary.is-ready {
+  color: var(--note-ink);
+  font-weight: 600;
+  animation: phantasi-note-tick var(--sm-dur-base, 220ms) var(--sm-ease-enter, cubic-bezier(0.16, 1, 0.3, 1));
+}
+
+/* ---- 信息 ---- */
+
+/* 分类：单选芯片。选中的实心，「不归类」虚线，新建就地变成输入框。 */
+.phantasi-note__choice-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.phantasi-note.phantasi-skin .phantasi-note__choice {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  height: 2rem;
+  padding: 0 0.8rem;
+  border: 1px solid var(--note-line);
+  border-radius: 999px;
+  background: var(--note-paper);
   color: var(--note-ink-2);
   font-size: 0.8125rem;
   font-weight: 600;
+  cursor: pointer;
+  transition:
+    background var(--sm-dur-fast, 140ms) ease,
+    color var(--sm-dur-fast, 140ms) ease,
+    border-color var(--sm-dur-fast, 140ms) ease,
+    transform var(--sm-dur-base, 220ms) var(--sm-ease-spring, cubic-bezier(0.34, 1.4, 0.64, 1));
 }
 
-.phantasi-note__cover-thumb--empty {
+.phantasi-note.phantasi-skin .phantasi-note__choice:hover {
+  border-color: var(--note-line-strong);
+  color: var(--note-ink);
+}
+
+.phantasi-note.phantasi-skin .phantasi-note__choice.is-none {
+  border-style: dashed;
+}
+
+.phantasi-note.phantasi-skin .phantasi-note__choice.is-on {
+  border-color: var(--note-ink);
+  border-style: solid;
+  background: var(--note-fill);
+  color: var(--note-ink);
+  box-shadow: inset 0 0 0 0.5px var(--note-ink);
+}
+
+.phantasi-note.phantasi-skin .phantasi-note__choice:active {
+  transform: scale(0.95);
+}
+
+.phantasi-note.phantasi-skin .phantasi-note__choice.is-add {
+  border-color: transparent;
+  background: transparent;
   color: var(--note-ink-3);
 }
 
-.phantasi-note__cover-thumb--empty svg {
+.phantasi-note.phantasi-skin .phantasi-note__choice.is-add:hover {
+  background: var(--note-fill);
+  color: var(--note-ink);
+}
+
+.phantasi-note.phantasi-skin .phantasi-note__choice svg {
+  width: 0.85rem;
+  height: 0.85rem;
+}
+
+.phantasi-note.phantasi-skin .phantasi-note__choice:focus-visible {
+  outline: none;
+  box-shadow: var(--note-focus);
+}
+
+.phantasi-note.phantasi-skin .phantasi-note__choice-input {
+  width: 10rem;
+  height: 2rem;
+  padding: 0 0.8rem;
+  border: 1px solid var(--note-ink);
+  border-radius: 999px;
+  background: var(--note-paper);
+  color: var(--note-ink);
+  font: inherit;
+  font-size: 0.8125rem;
+  outline: none;
+  animation: sm-enter var(--sm-dur-fast, 140ms) var(--sm-ease-enter, cubic-bezier(0.16, 1, 0.3, 1));
+}
+
+/* 封面：整宽 16:9，和文章头图同一个比例。来源写在左上角，悬停才说「点了换图」。 */
+.phantasi-note.phantasi-skin .phantasi-note__cover {
+  display: block;
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--note-line);
+  border-radius: 0.85rem;
+  background:
+    repeating-linear-gradient(135deg, var(--note-fill) 0 6px, transparent 6px 12px),
+    var(--note-fill);
+  color: var(--note-ink-3);
+  cursor: pointer;
+}
+
+.phantasi-note.phantasi-skin .phantasi-note__cover.is-empty {
+  border-style: dashed;
+  border-color: var(--note-line-strong);
+}
+
+.phantasi-note.phantasi-skin .phantasi-note__cover.is-empty:hover {
+  border-color: var(--note-ink);
+  color: var(--note-ink);
+}
+
+.phantasi-note.phantasi-skin .phantasi-note__cover:disabled {
+  cursor: wait;
+  opacity: 0.6;
+}
+
+.phantasi-note.phantasi-skin .phantasi-note__cover:focus-visible {
+  outline: none;
+  box-shadow: var(--note-focus);
+}
+
+.phantasi-note.phantasi-skin .phantasi-note__cover img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  transition: transform var(--sm-dur-slow, 320ms) var(--sm-ease-emphasis, cubic-bezier(0.22, 1, 0.36, 1));
+  animation: phantasi-note-cover-in var(--sm-dur-slow, 320ms)
+    var(--sm-ease-enter, cubic-bezier(0.16, 1, 0.3, 1)) both;
+}
+
+.phantasi-note.phantasi-skin .phantasi-note__cover:hover img {
+  transform: scale(1.04);
+}
+
+.phantasi-note__cover-badge {
+  position: absolute;
+  top: 0.6rem;
+  left: 0.6rem;
+  max-width: calc(100% - 1.2rem);
+  padding: 0.2rem 0.55rem;
+  overflow: hidden;
+  border-radius: 999px;
+  background: rgb(0 0 0 / 55%);
+  color: #fff;
+  font-size: 0.75rem;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  backdrop-filter: blur(6px);
+}
+
+.phantasi-note__cover-hover {
+  display: flex;
+  position: absolute;
+  inset: 0;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+  background: rgb(0 0 0 / 38%);
+  color: #fff;
+  font-size: 0.875rem;
+  font-weight: 700;
+  opacity: 0;
+  transition: opacity var(--sm-dur-fast, 140ms) ease;
+}
+
+.phantasi-note__cover-hover svg {
+  width: 1rem;
+  height: 1rem;
+}
+
+.phantasi-note.phantasi-skin .phantasi-note__cover:hover .phantasi-note__cover-hover,
+.phantasi-note.phantasi-skin .phantasi-note__cover:focus-visible .phantasi-note__cover-hover {
+  opacity: 1;
+}
+
+.phantasi-note__cover-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.3rem;
+  height: 100%;
+  padding: 1rem;
+  text-align: center;
+}
+
+.phantasi-note__cover-empty svg {
   width: 1.5rem;
   height: 1.5rem;
 }
 
-.phantasi-note__drawer-foot {
-  margin-top: auto;
-  padding-top: 1rem;
+.phantasi-note__cover-empty strong {
+  font-size: 0.875rem;
+}
+
+.phantasi-note__cover-empty small {
+  color: var(--note-ink-3);
+  font-size: 0.75rem;
+}
+
+.phantasi-note.phantasi-skin .phantasi-note__cover-reset {
+  align-self: flex-start;
+  height: 1.75rem;
+  margin-inline-start: -0.5rem;
+  padding: 0 0.5rem;
+  font-size: 0.8125rem;
+}
+
+/* 作者：「添加」也是一颗芯片，原生下拉叠在上面，键盘和读屏照常可用。 */
+.phantasi-note__chip-add {
+  display: inline-flex;
+  position: relative;
+  align-items: center;
+  gap: 0.25rem;
+  min-height: 1.85rem;
+  padding: 0 0.7rem;
+  border: 1px dashed var(--note-line-strong);
+  border-radius: 999px;
+  color: var(--note-ink-2);
+  font-size: 0.8125rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.phantasi-note__chip-add:hover,
+.phantasi-note__chip-add:focus-within {
+  border-color: var(--note-ink);
+  color: var(--note-ink);
+}
+
+.phantasi-note__chip-add svg {
+  width: 0.85rem;
+  height: 0.85rem;
+}
+
+.phantasi-note__chip-add select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.phantasi-note__slug {
+  display: flex;
+  align-items: center;
+  overflow: hidden;
+  border: 1px solid var(--note-line-strong);
+  border-radius: var(--note-ctl-radius);
+  background: var(--note-paper);
+  transition: border-color var(--sm-dur-fast, 140ms) ease, box-shadow var(--sm-dur-fast, 140ms) ease;
+}
+
+.phantasi-note__slug:focus-within {
+  border-color: var(--note-ink);
+  box-shadow: 0 0 0 1px var(--note-ink);
+}
+
+.phantasi-note__slug.is-invalid {
+  border-color: var(--note-danger);
+  box-shadow: 0 0 0 1px var(--note-danger);
+  animation: phantasi-note-shake 260ms ease;
+}
+
+@keyframes phantasi-note-shake {
+  25% { transform: translateX(-3px); }
+  75% { transform: translateX(3px); }
+}
+
+.phantasi-note__slug-prefix {
+  flex-shrink: 0;
+  padding-inline: 0.75rem 0.1rem;
+  color: var(--note-ink-3);
+  font: 500 0.8125rem/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.phantasi-note.phantasi-skin .phantasi-note__slug .note-input {
+  min-width: 0;
+  padding-inline-start: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.8125rem;
+}
+
+/* 旧地址：一行一条的等宽文本框。 */
+.phantasi-note.phantasi-skin .phantasi-note__old-paths {
+  height: auto;
+  min-height: 5.5rem;
+  padding-block: 0.55rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.8125rem;
+  line-height: 1.5;
+  white-space: pre;
+  resize: vertical;
+}
+
+.phantasi-note.phantasi-skin .phantasi-note__old-paths[aria-invalid='true'] {
+  border-color: var(--note-danger);
+  box-shadow: 0 0 0 1px var(--note-danger);
+}
+
+/* 地址和文章日期同一种行：标签、值、行尾的小动作。 */
+.phantasi-note__address-path {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--note-ink);
+  font: 500 0.8125rem/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+a.phantasi-note__address-path:hover {
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+
+.phantasi-note__address-path svg {
+  flex-shrink: 0;
+  width: 0.8rem;
+  height: 0.8rem;
+  color: var(--note-ink-3, var(--note-ink-2));
+}
+
+.phantasi-note.phantasi-skin .phantasi-note__address-copy {
+  width: 2rem;
+  height: 2rem;
+  padding: 0;
+}
+
+.phantasi-note.phantasi-skin .phantasi-note__address-copy svg {
+  width: 0.9rem;
+  height: 0.9rem;
+}
+
+/* ---- AI 伴读：两行列表，纸色和墨色，不另起颜色 ---- */
+
+.note-companion {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+}
+
+.note-companion__load-error {
+  margin: 0;
+  padding: 0.6rem 0.75rem;
+  border-radius: 0.65rem;
+  background: var(--note-danger-fill);
+  color: var(--note-danger);
+  font-size: 0.8125rem;
+}
+
+.note-companion__list {
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--note-line);
+  border-radius: 0.85rem;
+  background: var(--note-paper);
+  list-style: none;
+}
+
+.note-companion__row {
+  display: grid;
+  position: relative;
+  grid-template-columns: 2.25rem minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0.75rem;
+  min-height: 3.75rem;
+  padding: 0.6rem 0.6rem 0.6rem 0.75rem;
+}
+
+.note-companion__row + .note-companion__row {
   border-top: 1px solid var(--note-line);
+}
+
+.note-companion__icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.25rem;
+  height: 2.25rem;
+  border-radius: 0.6rem;
+  background: var(--note-fill);
+  color: var(--note-ink-3);
+  transition:
+    background var(--sm-dur-base, 220ms) ease,
+    color var(--sm-dur-base, 220ms) ease;
+}
+
+.note-companion__row.is-ready .note-companion__icon {
+  background: var(--note-fill-hover);
+  color: var(--note-ink);
+}
+
+.note-companion__icon svg {
+  width: 1.05rem;
+  height: 1.05rem;
+}
+
+.note-companion__text {
+  display: flex;
+  flex-direction: column;
+  gap: 0.1rem;
+  min-width: 0;
+}
+
+.note-companion__label {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+  color: var(--note-ink);
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+
+.note-companion__value {
+  color: var(--note-ink-3);
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+  animation: phantasi-note-tick var(--sm-dur-slow, 320ms) var(--sm-ease-enter, cubic-bezier(0.16, 1, 0.3, 1));
+}
+
+.note-companion__row.is-ready .note-companion__value {
+  color: var(--note-ink-2);
+}
+
+.note-companion__desc {
+  overflow: hidden;
+  color: var(--note-ink-3);
+  font-size: 0.75rem;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.note-companion__desc.is-error {
+  color: var(--note-danger);
+  white-space: normal;
+}
+
+.phantasi-note.phantasi-skin .note-companion__action {
+  flex-shrink: 0;
+}
+
+/* 生成中：行底一条细线来回走，图标也跟着轻轻呼吸。 */
+.note-companion__row.is-busy::after,
+.note-companion__row.is-loading::after {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  width: 35%;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--note-ink);
+  content: '';
+  animation: note-companion-run 1.2s ease-in-out infinite;
+}
+
+.note-companion__row.is-loading::after {
+  background: var(--note-line-strong);
+}
+
+.note-companion__row.is-busy .note-companion__icon {
+  animation: note-companion-breathe 1.2s ease-in-out infinite;
+}
+
+@keyframes note-companion-run {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(290%); }
+}
+
+@keyframes note-companion-breathe {
+  50% { opacity: 0.5; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .note-companion__row::after,
+  .note-companion__icon,
+  .note-companion__value {
+    animation: none;
+  }
+}
+
+html[data-perf-mode='exlight'] .note-companion__row::after,
+html[data-perf-mode='exlight'] .note-companion__icon,
+html[data-perf-mode='exlight'] .note-companion__value {
+  animation: none;
+}
+
+.phantasi-note__danger {
+  margin-top: 0.5rem;
+  padding-top: 0.9rem;
+  border-top: 1px dashed var(--note-line);
 }
 
 .phantasi-note__read .link-definition,
@@ -1258,14 +2425,28 @@ html.dark .phantasi-note__menu {
 
 @media (width < 640px) {
   .phantasi-note__top-right .note-btn--quiet .note-btn__label,
-  .phantasi-note__foot-actions .note-btn__label {
+  .phantasi-note__article-link .note-btn__label {
+    display: none;
+  }
+
+  .phantasi-note__count {
     display: none;
   }
 
   .phantasi-note__top-right .note-btn--quiet,
-  .phantasi-note__foot-actions .note-btn--quiet {
+  .phantasi-note__article-link {
     width: var(--note-ctl-h);
     padding: 0;
+  }
+
+  /* 顶栏按钮的内边距选择器更具体，这里要同等具体才盖得住。 */
+  .phantasi-note.phantasi-skin .phantasi-note__top .note-btn.phantasi-note__article-link {
+    padding: 0;
+  }
+
+  /* 视图按钮留着图标和切换标记，不缩成方块。 */
+  .phantasi-note__top-right .phantasi-note__view {
+    width: auto;
   }
 
   .phantasi-note__drawer {
@@ -1288,7 +2469,8 @@ html[data-perf-mode='exlight'] .phantasi-note__bubble,
 html[data-perf-mode='exlight'] .phantasi-note__blockbar,
 html[data-perf-mode='exlight'] .phantasi-note__gutter,
 html[data-perf-mode='exlight'] .phantasi-note__drawer,
-html[data-perf-mode='exlight'] .phantasi-note__cover-thumb,
+html[data-perf-mode='exlight'] .phantasi-note__drawer *,
+html[data-perf-mode='exlight'] .phantasi-note__drawer *::before,
 html[data-perf-mode='exlight'] .phantasi-note__read .link-definition,
 html[data-perf-mode='exlight'] .phantasi-note__read .footnote-definition,
 html[data-perf-mode='exlight'] .phantasi-note__read p[data-linkdef],
@@ -1299,7 +2481,7 @@ html[data-perf-mode='exlight'] .phantasi-note.phantasi-skin .phantasi-note__bubb
 html[data-perf-mode='exlight'] .phantasi-note.phantasi-skin .phantasi-note__blockbar-btn,
 html[data-perf-mode='exlight'] .phantasi-note__visual img,
 html[data-perf-mode='exlight'] .phantasi-note__menu,
-html[data-perf-mode='exlight'] .phantasi-note__widget-picker,
+html[data-perf-mode='exlight'] .phantasi-note__menu--cards.is-ready > *,
 html[data-perf-mode='exlight'] .phantasi-note__menu .phantasi-note__menu-item {
   animation: none;
   transition: none;
@@ -1316,7 +2498,8 @@ html[data-perf-mode='exlight'] .phantasi-note__menu .phantasi-note__menu-item {
   .phantasi-note__blockbar,
   .phantasi-note__gutter,
   .phantasi-note__drawer,
-  .phantasi-note__cover-thumb,
+  .phantasi-note__drawer *,
+  .phantasi-note__drawer *::before,
   .phantasi-note__read .link-definition,
   .phantasi-note__read .footnote-definition,
   .phantasi-note__read p[data-linkdef],
@@ -1327,7 +2510,7 @@ html[data-perf-mode='exlight'] .phantasi-note__menu .phantasi-note__menu-item {
   .phantasi-note.phantasi-skin .phantasi-note__blockbar-btn,
   .phantasi-note__visual img,
   .phantasi-note__menu,
-  .phantasi-note__widget-picker,
+  .phantasi-note__menu--cards.is-ready > *,
   .phantasi-note__menu .phantasi-note__menu-item {
     animation: none;
     transition: none;

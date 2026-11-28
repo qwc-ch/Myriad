@@ -4,9 +4,7 @@
 //! 纯 URL/名称/feed 优先级规则见 [`crate::services::agent::data_write_pure`]。
 
 use super::HandlerContext;
-use crate::models::entities::{
-    phantasi_items, phantasi_sources, phantasi_user_states, tapp_storage,
-};
+use crate::models::entities::{phantasi_sources, tapp_storage};
 use crate::services::agent::data_write_pure::{
     clamp_update_interval_minutes, collect_subscribe_url_candidates, is_disallowed_subscribe_ip,
     platform_write_cap_error, platform_write_items_over_cap, sanitize_feed_name,
@@ -24,11 +22,7 @@ use crate::services::tapp_storage::{
     read_storage_value, sandbox_storage_entries, validate_sandbox_storage_key,
     validate_storage_value_size, write_storage_value,
 };
-use chrono::Utc;
-use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter,
-    QuerySelect, TransactionTrait,
-};
+use sea_orm::{ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter, TransactionTrait};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::net::ToSocketAddrs;
@@ -67,6 +61,7 @@ pub async fn execute(
     ctx: &HandlerContext<'_>,
 ) -> Result<Value, String> {
     match capability_id {
+        "blog.note.update" => super::blog::execute(capability_id, params, ctx).await,
         "platform.write" => execute_platform_write(params).await,
         "platform.refresh" => execute_platform_refresh(params).await,
         "storage.set" => execute_storage_set(params, ctx).await,
@@ -377,7 +372,7 @@ async fn execute_phantasi_subscribe(
         {
             Ok(Ok(feed)) => {
                 // 成功解析！创建订阅
-                let now = chrono::Utc::now();
+                let now = crate::clock::now();
                 let name = custom_name
                     .clone()
                     .or(feed_name)
@@ -564,7 +559,7 @@ async fn execute_content_write(
             "frontendAction": {
                 "type": "copy_clipboard",
                 "value": text,
-                "timestamp": Utc::now().timestamp_millis()
+                "timestamp": crate::clock::now().timestamp_millis()
             }
         }));
     }
@@ -590,7 +585,7 @@ async fn execute_content_write(
                     "format": content_type,
                     "content": text
                 },
-                "timestamp": Utc::now().timestamp_millis()
+                "timestamp": crate::clock::now().timestamp_millis()
             }
         }));
     }
@@ -621,7 +616,7 @@ async fn execute_content_write(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .unwrap_or_else(|| format!("content_{}", Utc::now().timestamp_millis()));
+        .unwrap_or_else(|| format!("content_{}", crate::clock::now().timestamp_millis()));
     validate_sandbox_storage_key(&key).map_err(str::to_string)?;
     let mut value = content.clone();
     if params
@@ -640,7 +635,7 @@ async fn execute_content_write(
         .await
         .map_err(|error| error.to_string())?;
 
-    let now = Utc::now();
+    let now = crate::clock::now();
     Ok(json!({
         "success": true,
         "target": target_type,

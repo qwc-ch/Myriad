@@ -7,6 +7,7 @@ use serde_json::json;
 use crate::federation::types::*;
 
 use super::e2e::load_e2e_session;
+use super::outbound::record;
 use super::types::{
     ChannelDetail, ChannelSummary, CreateChannelRequest, MessageItem, SendMessageRequest,
     SendMessageResponse,
@@ -158,7 +159,7 @@ pub async fn create_channel(
             DatabaseBackend::Postgres,
             r#"INSERT INTO federation_channels
            (channel_id, user_id, remote_actor_id, channel_type, tapp_id, status, transport, properties, initiated_by, created_at)
-           VALUES ($1, $2, $3, $4, $5, 'pending', $6, $7, 'local', NOW())"#,
+           VALUES ($1, $2, $3, $4, $5, 'pending', $6, $7, 'local', $8::timestamptz)"#,
             [
                 channel_id.clone().into(),
                 user_id.into(),
@@ -167,6 +168,7 @@ pub async fn create_channel(
                 req.tapp_id.clone().into(),
                 transport.into(),
                 properties.clone().into(),
+                crate::clock::now().into(),
             ],
         ))
         .await
@@ -228,22 +230,27 @@ pub async fn create_channel(
     }
 
     let inbox = &remote.inbox_url;
-    if !inbox.is_empty() {
-        let act_id = insert_local_activity(
-            &txn,
-            user_id,
-            &activity_id,
-            "ChannelOpen",
-            Some("Channel"),
-            channel_open.clone(),
-        )
-        .await
-        .map_err(db_err)?;
-        enqueue_delivery(&txn, act_id, inbox, "pending")
+    let outbound = if inbox.is_empty() {
+        None
+    } else {
+        Some(
+            record(
+                &txn,
+                user_id,
+                &activity_id,
+                "ChannelOpen",
+                Some("Channel"),
+                channel_open.clone(),
+                inbox,
+            )
             .await
-            .map_err(db_err)?;
-    }
+            .map_err(db_err)?,
+        )
+    };
     txn.commit().await.map_err(db_err)?;
+    if let Some(outbound) = outbound {
+        outbound.send(db).await.map_err(db_err)?;
+    }
 
     tracing::info!(
         "[Channel] Created channel {} with remote {}",
@@ -266,7 +273,7 @@ pub async fn create_channel(
         properties: Some(properties),
         initiated_by: "local".to_string(),
         last_activity_at: None,
-        created_at: chrono::Utc::now().to_rfc3339(),
+        created_at: crate::clock::now().to_rfc3339(),
     })
 }
 
@@ -457,8 +464,12 @@ pub async fn close_channel(
     let closed = txn
         .execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            "UPDATE federation_channels SET status = 'closed', closed_at = NOW()              WHERE user_id = $1 AND channel_id = $2 AND status <> 'closed'",
-            [user_id.into(), channel_id.into()],
+            "UPDATE federation_channels SET status = 'closed', closed_at = $3::timestamptz              WHERE user_id = $1 AND channel_id = $2 AND status <> 'closed'",
+            [
+                user_id.into(),
+                channel_id.into(),
+                crate::clock::now().into(),
+            ],
         ))
         .await
         .map_err(db_err)?;
@@ -478,21 +489,20 @@ pub async fn close_channel(
     .await
     .map_err(db_err)?;
 
-    let act_id = insert_local_activity(
+    let outbound = record(
         &txn,
         user_id,
         &activity_id,
         "ChannelClose",
         Some("Channel"),
         close_activity,
+        &remote_inbox,
     )
     .await
     .map_err(db_err)?;
-    enqueue_delivery(&txn, act_id, &remote_inbox, "pending")
-        .await
-        .map_err(db_err)?;
 
     txn.commit().await.map_err(db_err)?;
+    outbound.send(db).await.map_err(db_err)?;
 
     crate::federation::ws_gateway::broadcast_to_channel(
         channel_id,
@@ -547,24 +557,6 @@ pub async fn delete_channel(
         ));
     }
 
-    // Messages first
-    db.execute_raw(Statement::from_sql_and_values(
-        DatabaseBackend::Postgres,
-        "DELETE FROM federation_channel_messages WHERE channel_id = $1",
-        [channel_id.into()],
-    ))
-    .await
-    .map_err(db_err)?;
-
-    // Related transfer rows (channel_id is not always FK-enforced)
-    db.execute_raw(Statement::from_sql_and_values(
-        DatabaseBackend::Postgres,
-        "DELETE FROM federation_file_transfers WHERE channel_id = $1",
-        [channel_id.into()],
-    ))
-    .await
-    .map_err(db_err)?;
-
     // Stop any leftover outbound deliveries for this channel id
     let _ = crate::federation::delivery::cancel_pending_deliveries_for_resource(
         db,
@@ -573,6 +565,7 @@ pub async fn delete_channel(
     )
     .await;
 
+    // The messages go with the last row (`channel_rows.sql`).
     db.execute_raw(Statement::from_sql_and_values(
         DatabaseBackend::Postgres,
         "DELETE FROM federation_channels WHERE user_id = $1 AND channel_id = $2",
@@ -581,15 +574,38 @@ pub async fn delete_channel(
     .await
     .map_err(db_err)?;
 
-    // Notify other local tabs/devices so they drop the conversation
-    crate::federation::ws_gateway::broadcast_to_channel(
-        channel_id,
-        &json!({
-            "type": "channel_deleted",
-            "channel_id": channel_id
-        }),
-    )
-    .await;
+    // The other end of a same-instance channel keeps its row and the history.
+    let other_end_remains = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT 1 FROM federation_channels WHERE channel_id = $1",
+            [channel_id.into()],
+        ))
+        .await
+        .map_err(db_err)?
+        .is_some();
+    if !other_end_remains {
+        // Related transfer rows (channel_id is not always FK-enforced)
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "DELETE FROM federation_file_transfers WHERE channel_id = $1",
+            [channel_id.into()],
+        ))
+        .await
+        .map_err(db_err)?;
+
+        // Notify other local tabs/devices so they drop the conversation. The
+        // socket registry is per channel, so with the other end still here
+        // this would drop it from their screen too.
+        crate::federation::ws_gateway::broadcast_to_channel(
+            channel_id,
+            &json!({
+                "type": "channel_deleted",
+                "channel_id": channel_id
+            }),
+        )
+        .await;
+    }
 
     tracing::info!("[Channel] Deleted channel {}", channel_id);
 
@@ -698,11 +714,12 @@ pub async fn send_message(
     let message_id = generate_message_id();
     let local_actor = actor_url(&base_url, username);
 
+    let now = crate::clock::now();
     db.execute_raw(Statement::from_sql_and_values(
         DatabaseBackend::Postgres,
         r#"INSERT INTO federation_channel_messages
            (channel_id, message_id, sender_actor, message_type, payload, reply_to, is_encrypted, created_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())"#,
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8::timestamptz)"#,
         [
             channel_id.into(),
             message_id.clone().into(),
@@ -711,6 +728,7 @@ pub async fn send_message(
             stored_payload.clone().into(),
             req.reply_to.clone().into(),
             is_encrypted.into(),
+            now.into(),
         ],
     ))
     .await
@@ -724,8 +742,13 @@ pub async fn send_message(
     };
     db.execute_raw(Statement::from_sql_and_values(
         DatabaseBackend::Postgres,
-        "UPDATE federation_channels SET last_activity_at = NOW(), status = $2 WHERE channel_id = $1",
-        [channel_id.into(), new_status.into()],
+        "UPDATE federation_channels SET last_activity_at = $3::timestamptz, status = $2 WHERE channel_id = $1 AND user_id = $4",
+        [
+            channel_id.into(),
+            new_status.into(),
+            now.into(),
+            user_id.into(),
+        ],
     ))
     .await
     .map_err(db_err)?;
@@ -756,19 +779,20 @@ pub async fn send_message(
         ..Default::default()
     };
     if let Some(inbox) = remote_inbox.filter(|s| !s.is_empty()) {
-        let act_id = insert_local_activity(
+        record(
             db,
             user_id,
             &activity_id,
             "ChannelMessage",
             Some("ChannelMessage"),
             msg_activity.clone(),
+            &inbox,
         )
         .await
+        .map_err(db_err)?
+        .send(db)
+        .await
         .map_err(db_err)?;
-        enqueue_delivery(db, act_id, &inbox, "pending")
-            .await
-            .map_err(db_err)?;
         delivery.queued = 1;
     } else {
         delivery.warning = Some("remote_inbox_missing".into());
@@ -934,8 +958,7 @@ mod tests {
             .next()
             .expect("body");
         assert!(body.contains("db.begin()"), "close must share a transaction");
-        assert!(body.contains("insert_local_activity"));
-        assert!(body.contains("enqueue_delivery"));
+        assert!(body.contains("record("));
         assert!(body.contains("status <> 'closed'"));
         assert!(
             !body.contains("let _ = db"),

@@ -40,10 +40,6 @@ export interface SettingGuidesCatalog {
     library: SettingGuideEntry
     libraryLayout: SettingGuideEntry
     libraryType: SettingGuideEntry
-    report: SettingGuideEntry
-    reportExpiry: SettingGuideEntry
-    reportAutoRegen: SettingGuideEntry
-    reportExpiryDays: SettingGuideEntry
     music: SettingGuideEntry
     musicPlatform: SettingGuideEntry
     musicPlaylist: SettingGuideEntry
@@ -92,9 +88,9 @@ export interface SettingGuidesCatalog {
     llm: SettingGuideEntry
     standard: SettingGuideEntry
     lite: SettingGuideEntry
-    liteEnable: SettingGuideEntry
     pro: SettingGuideEntry
     proEnable: SettingGuideEntry
+    aux: SettingGuideEntry
     image: SettingGuideEntry
     speech: SettingGuideEntry
     vendors: SettingGuideEntry
@@ -111,11 +107,13 @@ export interface SettingGuidesCatalog {
   agent: {
     agentPersona: SettingGuideEntry
     agentPersonaSpeech: SettingGuideEntry
+    agentPersonaVoice: SettingGuideEntry
     channels: SettingGuideEntry
     qqBot: SettingGuideEntry
     telegramBot: SettingGuideEntry
     discordBot: SettingGuideEntry
     feishuBot: SettingGuideEntry
+    onebotBot: SettingGuideEntry
     heartbeat: SettingGuideEntry
     skills: SettingGuideEntry
     memory: SettingGuideEntry
@@ -170,6 +168,7 @@ export interface SettingGuidesCatalog {
     proxyEnable: SettingGuideEntry
     proxyUrl: SettingGuideEntry
     proxyBypass: SettingGuideEntry
+    outboundFakeIpRanges: SettingGuideEntry
     geminiBaseUrl: SettingGuideEntry
     githubApiBaseUrl: SettingGuideEntry
     backup: SettingGuideEntry

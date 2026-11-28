@@ -46,6 +46,22 @@ const MAINT_CACHE_TTL: Duration = Duration::from_millis(250);
 /// Applied on proxy responses when upstream omitted it (static frontend often does).
 const PERMISSIONS_POLICY: &str = "geolocation=(self), microphone=(self), camera=()";
 
+/// Backend lookup for addresses of articles moved here from another blog. Must
+/// match backend `OLD_PATH_REDIRECT_PATH` in `api/blog.rs`.
+const OLD_PATH_REDIRECT_PATH: &str = "/api/blog/redirect";
+/// The lookup sits in front of every SPA document load, so it gets a short
+/// leash: a slow or down backend just means the SPA answers as before.
+const OLD_PATH_LOOKUP_TIMEOUT: Duration = Duration::from_millis(300);
+/// SPA routes and build assets. Never an old address (the backend refuses to
+/// store these), so skip the round trip. Keep in sync with
+/// `RESERVED_FIRST_SEGMENTS` in `crates/myriad-phantasi-notes/src/old_paths.rs`.
+const OLD_PATH_SKIP_FIRST_SEGMENTS: &[&str] = &[
+    "assets", "embed", "library", "studio", "config", "agent", "login", "register", "setup", "tapp",
+];
+/// Old blogs often end post addresses in one of these; anything else with an
+/// extension is a static file and goes straight to the frontend.
+const OLD_PATH_PAGE_EXTENSIONS: &[&str] = &["html", "htm", "shtml", "php", "asp", "aspx", "jsp"];
+
 #[derive(Clone)]
 struct AppState {
     state_path: PathBuf,
@@ -56,6 +72,9 @@ struct AppState {
     persona_requests: Arc<tokio::sync::Semaphore>,
     persona_streams: Arc<tokio::sync::Semaphore>,
     persona_controls: Arc<tokio::sync::Semaphore>,
+    /// Her link (`/api/agent/link`), the one persona WebSocket: held for as
+    /// long as each link is open, apart from requests and streams.
+    persona_links: Arc<tokio::sync::Semaphore>,
     federation_isolated: Arc<std::sync::atomic::AtomicBool>,
     federation_requests: Arc<tokio::sync::Semaphore>,
     federation_websockets: Arc<tokio::sync::Semaphore>,
@@ -159,6 +178,7 @@ async fn main() -> anyhow::Result<()> {
         persona_requests: Arc::new(tokio::sync::Semaphore::new(32)),
         persona_streams: Arc::new(tokio::sync::Semaphore::new(64)),
         persona_controls: Arc::new(tokio::sync::Semaphore::new(16)),
+        persona_links: Arc::new(tokio::sync::Semaphore::new(16)),
         // Unknown backend state must not send federation work into web.
         federation_isolated: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         federation_requests: Arc::new(tokio::sync::Semaphore::new(32)),
@@ -264,8 +284,8 @@ async fn handle(
     // ActivityPub/MFP endpoints registered outside /api (WebFinger discovery,
     // NodeInfo, actor documents and inboxes) — remote instances resolve
     // @user@domain against these, so they must not fall through to the frontend.
-    // SEO: crawler UAs on `/`, module indexes, /tapp/run/* and /journal/articles/*
-    // get the backend HTML shell; browsers get SPA.
+    // SEO: crawler UAs on `/`, module indexes and /tapp/run/* get the backend
+    // HTML shell; browsers get SPA. `/blog` always goes to the backend.
     let ua = req
         .headers()
         .get(header::USER_AGENT)
@@ -299,8 +319,35 @@ async fn handle(
     } else {
         &state.frontend_upstream
     };
+    // Articles moved here from another blog: their old root-level addresses
+    // would otherwise land in the SPA. Ask the backend first; on a hit answer
+    // 301 to the article, on a miss or any error serve the SPA as before.
+    if !persona
+        && !is_federation_path(&path)
+        && !is_backend_path_for(&path, ua, query)
+        && wants_old_path_lookup(req.method(), &path, req.headers(), ua)
+        && let Some(location) = lookup_old_path(&state, &path, req.headers()).await
+    {
+        return Ok(old_path_moved(&location));
+    }
     if persona && is_websocket_upgrade(req.headers()) {
-        return Ok(StatusCode::BAD_REQUEST.into_response());
+        // Only her link upgrades; every other persona path stays HTTP.
+        if path != PERSONA_LINK_PATH {
+            return Ok(StatusCode::BAD_REQUEST.into_response());
+        }
+        let Ok(permit) = state.persona_links.clone().try_acquire_owned() else {
+            return Ok(StatusCode::SERVICE_UNAVAILABLE.into_response());
+        };
+        return Ok(forward_websocket(
+            &state,
+            upstream,
+            &path_with_query(req.uri()),
+            req,
+            client_addr,
+            Some(permit),
+        )
+        .await
+        .unwrap_or_else(bad_gateway));
     }
     if persona {
         let subscription = req.method() == hyper::Method::GET
@@ -322,7 +369,7 @@ async fn handle(
             return Ok(StatusCode::SERVICE_UNAVAILABLE.into_response());
         };
         let response = tokio::time::timeout(
-            Duration::from_secs(600),
+            persona_request_timeout(&path),
             forward(
                 &state,
                 upstream,
@@ -504,6 +551,38 @@ fn backend_isolated(value: &serde_json::Value, field: &str) -> Option<bool> {
     }
 }
 
+/// The one persona path that is a WebSocket: her link, which a device dials.
+const PERSONA_LINK_PATH: &str = "/api/agent/link";
+
+/// Time a persona HTTP request has to answer with headers, upload included.
+/// Each sits one minute above the persona worker's own
+/// (`backend/src/persona/worker.rs`), so the worker answers first; the outer
+/// reverse proxy must wait longer still.
+const PERSONA_REQUEST_TIMEOUT: Duration = Duration::from_secs(11 * 60);
+/// Merope rig work and persona onboarding wait on image and vision providers
+/// for up to 15 minutes (`get_long_running_client`, `ONBOARDING_AI_TIMEOUT`),
+/// and the browser waits as long (`AI_IMAGE_REQUEST_TIMEOUT_MS`).
+const PERSONA_LONG_REQUEST_TIMEOUT: Duration = Duration::from_secs(18 * 60);
+const PERSONA_LONG_PATHS: [&str; 2] = ["/api/merope/rig", "/api/agent/persona"];
+
+fn persona_request_timeout(path: &str) -> Duration {
+    if PERSONA_LONG_PATHS
+        .iter()
+        .any(|prefix| is_under(path, prefix))
+    {
+        PERSONA_LONG_REQUEST_TIMEOUT
+    } else {
+        PERSONA_REQUEST_TIMEOUT
+    }
+}
+
+fn is_under(path: &str, prefix: &str) -> bool {
+    path == prefix
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|tail| tail.starts_with('/'))
+}
+
 fn is_persona_path(path: &str) -> bool {
     [
         "/api/agent",
@@ -512,16 +591,11 @@ fn is_persona_path(path: &str) -> bool {
         "/api/tapp/agent/v2/interactions",
     ]
     .iter()
-    .any(|prefix| {
-        path == *prefix
-            || path
-                .strip_prefix(prefix)
-                .is_some_and(|tail| tail.starts_with('/'))
-    })
+    .any(|prefix| is_under(path, prefix))
 }
 
 /// Includes AP object dereference paths as well as inbox and authenticated APIs.
-/// Index/SEO paths such as /reports and /library remain on their existing owners.
+/// Index/SEO paths such as /library remain on their existing owners.
 fn is_federation_path(path: &str) -> bool {
     matches!(
         path,
@@ -674,6 +748,7 @@ fn is_seo_crawler_ua(ua: &str) -> bool {
         "rogerbot",
         "screaming frog",
         "ia_archiver",
+        "archive.org_bot",
         "chatgpt-user",
         "gptbot",
         "claudebot",
@@ -725,18 +800,7 @@ fn wants_seo_html_shell(user_agent: &str) -> bool {
 ///
 /// `user_agent` is used only for crawler HTML shells (crawlers → backend, humans → SPA).
 fn is_seo_document_shell_path(path: &str) -> bool {
-    matches!(
-        path,
-        "/" | "/tapp"
-            | "/journal"
-            | "/journal/feeds"
-            | "/journal/notes"
-            | "/journal/friends"
-            | "/library"
-            | "/reports"
-    ) || path.starts_with("/tapp/run/")
-        || path.starts_with("/journal/articles/")
-        || path.starts_with("/journal/topics/")
+    matches!(path, "/" | "/tapp" | "/library") || path.starts_with("/tapp/run/")
 }
 
 #[cfg(test)]
@@ -752,7 +816,8 @@ fn is_backend_path_for(path: &str, user_agent: &str, query: &str) -> bool {
         || path == "/sitemap.xml"
         || path == "/robots.txt"
         || path == "/llms.txt"
-        || path == "/journal/notes.xml"
+        || path == "/blog"
+        || path.starts_with("/blog/")
     {
         return true;
     }
@@ -772,10 +837,152 @@ fn is_backend_path_for(path: &str, user_agent: &str, query: &str) -> bool {
         || path == "/inbox"
         // Actor, outbox, followers, following, per-user inbox, avatar
         || path.starts_with("/users/")
-        // Site media is served by the web process, including historical federation
-        // attachment URLs. Must not hit SPA or the federation worker.
-        || path.starts_with("/media/federation/")
+        // Site media is served by the web process. Must not hit SPA or the
+        // federation worker.
         || path.starts_with("/media/assets/")
+}
+
+/// A page request for a path that could be an old article address: GET/HEAD,
+/// not `/`, not an SPA route, no file extension (or an old page extension such
+/// as `.html`), and a document load. Browsers say so with `Sec-Fetch-Dest`;
+/// crawlers often send neither that nor `Accept: text/html`, so without the
+/// header a missing or wildcard Accept, or a crawler UA, also counts.
+fn wants_old_path_lookup(
+    method: &hyper::Method,
+    path: &str,
+    headers: &HeaderMap,
+    user_agent: &str,
+) -> bool {
+    if method != hyper::Method::GET && method != hyper::Method::HEAD {
+        return false;
+    }
+    if path == "/" || path.len() > 2048 || is_websocket_upgrade(headers) {
+        return false;
+    }
+    let first = path
+        .trim_start_matches('/')
+        .split('/')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if first.starts_with('@') || OLD_PATH_SKIP_FIRST_SEGMENTS.contains(&first.as_str()) {
+        return false;
+    }
+    let last = path
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or_default();
+    if let Some((_, extension)) = last.rsplit_once('.')
+        && !extension.is_empty()
+        && extension.len() <= 5
+        && extension.chars().all(|c| c.is_ascii_alphanumeric())
+        && !OLD_PATH_PAGE_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str())
+    {
+        return false;
+    }
+    let header = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_ascii_lowercase)
+    };
+    match header("sec-fetch-dest") {
+        Some(dest) => dest == "document",
+        None => match header("accept") {
+            None => true,
+            Some(accept) => {
+                accept.contains("text/html")
+                    || accept.contains("application/xhtml+xml")
+                    || accept.contains("*/*")
+                    || is_seo_crawler_ua(user_agent)
+            }
+        },
+    }
+}
+
+/// Ask the backend whether `path` is an old article address. Only the cookie
+/// travels along, so the backend applies the same blog visibility as `/blog`.
+async fn lookup_old_path(state: &AppState, path: &str, headers: &HeaderMap) -> Option<String> {
+    use http_body_util::BodyExt;
+    let url = format!(
+        "{}{}?path={}",
+        state.backend_upstream,
+        OLD_PATH_REDIRECT_PATH,
+        encode_query_value(path)
+    );
+    let mut builder = hyper::Request::builder()
+        .method(hyper::Method::GET)
+        .uri(&url)
+        .header(header::ACCEPT, "application/json");
+    if let Some(cookie) = headers.get(header::COOKIE) {
+        builder = builder.header(header::COOKIE, cookie);
+    }
+    let request = builder.body(Body::empty()).ok()?;
+    let lookup = async {
+        let response = state.client.request(request).await.ok()?;
+        if response.status() != StatusCode::OK {
+            return None;
+        }
+        let body = http_body_util::Limited::new(response.into_body(), 4096)
+            .collect()
+            .await
+            .ok()?
+            .to_bytes();
+        let value: serde_json::Value = serde_json::from_slice(&body).ok()?;
+        value
+            .get("location")
+            .and_then(serde_json::Value::as_str)
+            .filter(|location| is_blog_post_location(location))
+            .map(str::to_string)
+    };
+    match tokio::time::timeout(OLD_PATH_LOOKUP_TIMEOUT, lookup).await {
+        Ok(found) => found,
+        Err(_) => {
+            warn!(path, "old address lookup timed out; serving the SPA");
+            None
+        }
+    }
+}
+
+/// The backend only ever answers `/blog/posts/{slug}/`; anything else is not
+/// followed, so a bad answer can never turn the proxy into an open redirect.
+fn is_blog_post_location(location: &str) -> bool {
+    location.starts_with("/blog/posts/")
+        && location.len() <= 512
+        && !location.contains("//")
+        && location
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() && byte != b'\\')
+}
+
+fn old_path_moved(location: &str) -> Response {
+    let mut response = StatusCode::MOVED_PERMANENTLY.into_response();
+    if let Ok(value) = HeaderValue::from_str(location) {
+        response.headers_mut().insert(header::LOCATION, value);
+    }
+    // A day, not forever: an old address the owner later removes or moves to
+    // another article stops redirecting in browsers soon after.
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=86400"),
+    );
+    response
+}
+
+/// Percent-encode a request path as one query value. The path keeps its own
+/// escapes (`%E4…` becomes `%25E4…`); the backend decodes the query once and
+/// normalises the path itself.
+fn encode_query_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() * 3);
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 fn bad_gateway(err: anyhow::Error) -> Response {
@@ -1384,12 +1591,10 @@ mod tests {
         ] {
             assert!(is_federation_path(path), "missing {path}");
         }
-        for path in ["/media/federation/file", "/media/assets/id/a.png"] {
-            assert!(
-                !is_federation_path(path),
-                "site media must not go to the federation worker: {path}"
-            );
-        }
+        assert!(
+            !is_federation_path("/media/assets/id/a.png"),
+            "site media must not go to the federation worker"
+        );
         for path in [
             "/",
             "/reports",
@@ -1458,6 +1663,7 @@ mod tests {
             persona_requests: Arc::new(tokio::sync::Semaphore::new(32)),
             persona_streams: Arc::new(tokio::sync::Semaphore::new(64)),
             persona_controls: Arc::new(tokio::sync::Semaphore::new(16)),
+            persona_links: Arc::new(tokio::sync::Semaphore::new(16)),
             federation_upstream: Some(format!("http://{fed_address}")),
             federation_isolated: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             federation_requests: budget.clone(),
@@ -1534,6 +1740,7 @@ mod tests {
             persona_requests: Arc::new(tokio::sync::Semaphore::new(32)),
             persona_streams: budget.clone(),
             persona_controls: Arc::new(tokio::sync::Semaphore::new(16)),
+            persona_links: Arc::new(tokio::sync::Semaphore::new(16)),
             federation_upstream: Some(format!("http://{fed_address}")),
             federation_isolated: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             federation_requests: Arc::new(tokio::sync::Semaphore::new(32)),
@@ -1614,6 +1821,7 @@ mod tests {
             persona_requests: Arc::new(tokio::sync::Semaphore::new(32)),
             persona_streams: Arc::new(tokio::sync::Semaphore::new(64)),
             persona_controls: Arc::new(tokio::sync::Semaphore::new(16)),
+            persona_links: Arc::new(tokio::sync::Semaphore::new(16)),
             federation_upstream: Some(format!("http://{address}")),
             federation_isolated: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             federation_requests: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -1651,6 +1859,126 @@ mod tests {
             drop(client);
             worker.await.unwrap();
             while budget.available_permits() == 0 {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), test)
+            .await
+            .unwrap();
+        proxy.abort();
+    }
+
+    /// Her link is the one persona WebSocket: it goes through on its own
+    /// budget, held until the link closes, while every other persona path
+    /// still refuses an upgrade.
+    #[tokio::test]
+    async fn her_link_is_the_only_persona_websocket() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = upstream.local_addr().unwrap();
+        let worker = tokio::spawn(async move {
+            let (mut socket, _) = upstream.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(socket.read_u8().await.unwrap());
+            }
+            let request = String::from_utf8_lossy(&request).to_ascii_lowercase();
+            assert!(request.starts_with("get /api/agent/link "), "{request}");
+            assert!(request.contains("upgrade: websocket"));
+            assert!(request.contains("authorization: bearer mys_"));
+            socket.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n").await.unwrap();
+            let mut frame = [0; 8];
+            socket.read_exact(&mut frame).await.unwrap();
+            socket.write_all(&frame).await.unwrap();
+            let mut byte = [0];
+            assert_eq!(socket.read(&mut byte).await.unwrap(), 0);
+        });
+        let links = Arc::new(tokio::sync::Semaphore::new(1));
+        let requests = Arc::new(tokio::sync::Semaphore::new(32));
+        let state = Arc::new(AppState {
+            state_path: PathBuf::from("/__myriad_proxy_test_no_maintenance"),
+            backend_upstream: "http://127.0.0.1:1".into(),
+            frontend_upstream: "http://127.0.0.1:1".into(),
+            updater_upstream: "http://127.0.0.1:1".into(),
+            persona_upstream: Some(format!("http://{address}")),
+            persona_isolated: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            persona_requests: requests.clone(),
+            persona_streams: Arc::new(tokio::sync::Semaphore::new(64)),
+            persona_controls: Arc::new(tokio::sync::Semaphore::new(16)),
+            persona_links: links.clone(),
+            federation_upstream: None,
+            federation_isolated: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            federation_requests: Arc::new(tokio::sync::Semaphore::new(1)),
+            federation_websockets: Arc::new(tokio::sync::Semaphore::new(1)),
+            allow_direct_updater: false,
+            trusted_upstreams: vec![],
+            client: Client::builder(TokioExecutor::new()).build_http(),
+            maint_cache: Arc::new(RwLock::new(MaintCache::default())),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_address = listener.local_addr().unwrap();
+        let proxy = tokio::spawn(async move {
+            let app = Router::new().fallback(any(handle)).with_state(state);
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let handshake = |path: &str| {
+            format!(
+                "GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer mys_test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+            )
+        };
+        async fn status_line(client: &mut tokio::net::TcpStream) -> String {
+            let mut headers = Vec::new();
+            while !headers.ends_with(b"\r\n\r\n") {
+                headers.push(client.read_u8().await.unwrap());
+            }
+            String::from_utf8_lossy(&headers)
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_string()
+        }
+        let test = async {
+            // Other persona paths still refuse an upgrade, before any upstream.
+            for path in [
+                "/api/agent/runs/run_x/stream",
+                "/api/speech/convo/events",
+                "/api/agent/link/extra",
+            ] {
+                let mut client = tokio::net::TcpStream::connect(proxy_address).await.unwrap();
+                client.write_all(handshake(path).as_bytes()).await.unwrap();
+                assert!(
+                    status_line(&mut client).await.starts_with("HTTP/1.1 400"),
+                    "{path}"
+                );
+            }
+            let mut client = tokio::net::TcpStream::connect(proxy_address).await.unwrap();
+            client
+                .write_all(handshake("/api/agent/link").as_bytes())
+                .await
+                .unwrap();
+            assert!(status_line(&mut client).await.starts_with("HTTP/1.1 101"));
+            assert_eq!(links.available_permits(), 0);
+            assert_eq!(requests.available_permits(), 32, "not a request's budget");
+            // A second link waits for no one: the budget is full.
+            let mut second = tokio::net::TcpStream::connect(proxy_address).await.unwrap();
+            second
+                .write_all(handshake("/api/agent/link").as_bytes())
+                .await
+                .unwrap();
+            assert!(status_line(&mut second).await.starts_with("HTTP/1.1 503"));
+            let frame = [0x81, 0x82, 1, 2, 3, 4, b'h' ^ 1, b'i' ^ 2];
+            client.write_all(&frame).await.unwrap();
+            let mut echoed = [0; 8];
+            client.read_exact(&mut echoed).await.unwrap();
+            assert_eq!(echoed, frame);
+            drop(client);
+            worker.await.unwrap();
+            while links.available_permits() == 0 {
                 tokio::task::yield_now().await;
             }
         };
@@ -1701,18 +2029,28 @@ mod tests {
         assert!(is_backend_path("/sitemap.xml", browser));
         assert!(is_backend_path("/robots.txt", browser));
         assert!(is_backend_path("/llms.txt", browser));
-        assert!(is_backend_path("/journal/notes.xml", browser));
+        assert!(is_backend_path("/blog", browser));
+        assert!(is_backend_path("/blog/", browser));
+        assert!(is_backend_path("/blog/posts/hello/", browser));
+        assert!(is_backend_path("/blog/posts/hello/", googlebot));
+        assert!(!is_backend_path("/blogs", browser));
+        assert!(!is_backend_path("/journal/notes.xml", browser));
         assert!(!is_backend_path("/phantasi/notes.xml", browser));
         assert!(is_backend_path("/api/phantasi/notes.xml", browser));
         assert!(is_backend_path("/api/seo/sitemap.xml", browser));
         // Homepage / module indexes / Tapp / Phantasi SEO shells: crawlers only
         assert!(is_backend_path("/", googlebot));
         assert!(is_backend_path("/tapp", googlebot));
-        assert!(is_backend_path("/journal", "facebookexternalhit/1.1"));
-        assert!(is_backend_path("/journal/notes", googlebot));
+        // Wayback: `archive.org_bot` is followed by a space, so the generic `bot/` rule misses it.
+        let wayback =
+            "Mozilla/5.0 (compatible; archive.org_bot +http://archive.org/details/archive.org_bot)";
+        assert!(is_backend_path("/", wayback));
+        assert!(is_backend_path("/library", wayback));
+        assert!(!is_backend_path("/journal", "facebookexternalhit/1.1"));
+        assert!(!is_backend_path("/journal/notes", googlebot));
         assert!(!is_backend_path("/phantasi", "facebookexternalhit/1.1"));
         assert!(is_backend_path("/library", googlebot));
-        assert!(is_backend_path("/reports", googlebot));
+        assert!(!is_backend_path("/reports", googlebot));
         assert!(!is_backend_path("/", browser));
         assert!(!is_backend_path("/tapp", browser));
         assert!(!is_backend_path("/library", browser));
@@ -1724,11 +2062,9 @@ mod tests {
             "facebookexternalhit/1.1"
         ));
         assert!(!is_backend_path("/tapp/run/com.example.app", browser));
-        assert!(is_backend_path("/journal/articles/42", googlebot));
-        assert!(is_backend_path("/journal/feeds", googlebot));
-        assert!(!is_backend_path("/journal/feeds/9", googlebot));
-        assert!(is_backend_path("/journal/topics/ai", googlebot));
-        assert!(!is_backend_path("/journal/feeds/9", browser));
+        assert!(!is_backend_path("/journal/articles/42", googlebot));
+        assert!(!is_backend_path("/journal/feeds", googlebot));
+        assert!(!is_backend_path("/journal/topics/ai", googlebot));
         assert!(!is_backend_path("/journal/workbench/feeds", googlebot));
         assert!(!is_backend_path("/phantasi/item/42", googlebot));
         assert!(!is_backend_path("/phantasi/item/42", "Twitterbot/1.0"));
@@ -1765,11 +2101,6 @@ mod tests {
         assert!(is_backend_path("/users/misakimei/avatar", browser));
         // Note attachment media
         assert!(is_backend_path(
-            "/media/federation/1/abc-def_01.jpg",
-            browser
-        ));
-        assert!(is_backend_path("/media/federation/42/uuid.mp4", browser));
-        assert!(is_backend_path(
             "/media/assets/3f2a1b4c-5d6e-7f80-91a2-b3c4d5e6f708/a.png",
             browser
         ));
@@ -1783,7 +2114,7 @@ mod tests {
             "/.well-known/acme-challenge/token",
             browser
         ));
-        assert!(!is_backend_path("/media/federation", browser));
+        assert!(!is_backend_path("/media/federation/1/abc.jpg", browser));
         assert!(!is_backend_path("/media/other/x.jpg", browser));
     }
 
@@ -2320,6 +2651,33 @@ mod tests {
         let headers = HeaderMap::new();
         assert!(upstream_request_host(&headers).is_none());
     }
+    /// Rig and onboarding work outlast the 15 minutes the browser and the
+    /// image client wait; the rest of persona keeps the shorter leash.
+    #[test]
+    fn long_persona_work_outlasts_the_browser_wait() {
+        let browser = Duration::from_secs(15 * 60);
+        for path in [
+            "/api/merope/rig/import/preview",
+            "/api/merope/rig/full-body/id/import/preview",
+            "/api/merope/rig",
+            "/api/agent/persona/visual-from-portrait",
+        ] {
+            assert!(persona_request_timeout(path) > browser, "{path}");
+        }
+        for path in [
+            "/api/agent/process",
+            "/api/agent/personas",
+            "/api/merope/rigs",
+            "/api/speech",
+        ] {
+            assert_eq!(
+                persona_request_timeout(path),
+                PERSONA_REQUEST_TIMEOUT,
+                "{path}"
+            );
+        }
+    }
+
     #[test]
     fn persona_routes_and_legacy_capability_are_explicit() {
         for path in [
@@ -2352,6 +2710,220 @@ mod tests {
         );
         value["persona_http_isolated"] = json!("false");
         assert_eq!(backend_isolated(&value, "persona_http_isolated"), None);
+    }
+
+    fn old_path_test_state(backend: SocketAddr, frontend: SocketAddr) -> Arc<AppState> {
+        Arc::new(AppState {
+            state_path: PathBuf::from("/__myriad_proxy_test_no_maintenance"),
+            backend_upstream: format!("http://{backend}"),
+            frontend_upstream: format!("http://{frontend}"),
+            updater_upstream: format!("http://{frontend}"),
+            persona_upstream: None,
+            persona_isolated: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            persona_requests: Arc::new(tokio::sync::Semaphore::new(32)),
+            persona_streams: Arc::new(tokio::sync::Semaphore::new(64)),
+            persona_controls: Arc::new(tokio::sync::Semaphore::new(16)),
+            persona_links: Arc::new(tokio::sync::Semaphore::new(16)),
+            federation_upstream: None,
+            federation_isolated: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            federation_requests: Arc::new(tokio::sync::Semaphore::new(32)),
+            federation_websockets: Arc::new(tokio::sync::Semaphore::new(1)),
+            allow_direct_updater: false,
+            trusted_upstreams: vec![],
+            client: Client::builder(TokioExecutor::new()).build_http(),
+            maint_cache: Arc::new(RwLock::new(MaintCache::default())),
+        })
+    }
+
+    #[test]
+    fn old_path_lookup_only_for_page_loads_that_could_be_old_addresses() {
+        let get = hyper::Method::GET;
+        let browser = "Mozilla/5.0 (Macintosh) Safari/605.1.15";
+        let document = |dest: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("sec-fetch-dest", HeaderValue::from_str(dest).unwrap());
+            headers
+        };
+        let accept = |value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::ACCEPT, HeaderValue::from_str(value).unwrap());
+            headers
+        };
+        let page = document("document");
+        let page_load = |path: &str| wants_old_path_lookup(&get, path, &page, browser);
+        let anonymous =
+            |headers: &HeaderMap, ua: &str| wants_old_path_lookup(&get, "/a/", headers, ua);
+        assert!(page_load("/2024/05/hello/"));
+        assert!(page_load("/category/post"));
+        assert!(page_load("/2024/05/hello.html"));
+        assert!(page_load("/%E4%BD%A0%E5%A5%BD/"));
+        let head = hyper::Method::HEAD;
+        assert!(wants_old_path_lookup(&head, "/a/", &page, browser));
+        // Crawlers: no Sec-Fetch-Dest, and Accept may be missing or a wildcard.
+        assert!(anonymous(&HeaderMap::new(), "Googlebot/2.1"));
+        assert!(anonymous(&accept("*/*"), "curl/8"));
+        assert!(anonymous(
+            &accept("text/html,application/xhtml+xml"),
+            browser
+        ));
+        assert!(anonymous(&accept("application/json"), "Googlebot/2.1"));
+        assert!(!anonymous(&accept("application/json"), browser));
+        // Subresources, other methods, the homepage, SPA routes and static files.
+        assert!(!anonymous(&document("script"), browser));
+        assert!(!anonymous(&document("empty"), browser));
+        let post = hyper::Method::POST;
+        assert!(!wants_old_path_lookup(&post, "/a/", &page, browser));
+        assert!(!page_load("/"));
+        assert!(!page_load("/library"));
+        assert!(!page_load("/tapp/store"));
+        assert!(!page_load("/assets/index-abc.js"));
+        assert!(!page_load("/favicon.ico"));
+        assert!(!page_load("/@vite/client"));
+    }
+
+    #[test]
+    fn old_path_lookup_follows_only_blog_post_locations() {
+        assert!(is_blog_post_location("/blog/posts/hello/"));
+        assert!(is_blog_post_location("/blog/posts/n12/"));
+        assert!(!is_blog_post_location("https://evil.example/"));
+        assert!(!is_blog_post_location("//evil.example/blog/posts/x/"));
+        assert!(!is_blog_post_location("/blog/posts//evil.example/"));
+        assert!(!is_blog_post_location("/blog/posts/a\\b/"));
+        assert!(!is_blog_post_location("/library"));
+        assert_eq!(
+            encode_query_value("/a b/%E4?x&y#z"),
+            "/a%20b/%25E4%3Fx%26y%23z"
+        );
+    }
+
+    #[tokio::test]
+    async fn old_addresses_redirect_and_everything_else_reaches_the_spa() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let backend_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_address = backend_listener.local_addr().unwrap();
+        let seen = lookups.clone();
+        let backend = tokio::spawn(async move {
+            let app = Router::new().route(
+                OLD_PATH_REDIRECT_PATH,
+                axum::routing::get(
+                    move |axum::extract::Query(query): axum::extract::Query<
+                        std::collections::HashMap<String, String>,
+                    >,
+                          headers: HeaderMap| {
+                        let seen = seen.clone();
+                        async move {
+                            seen.fetch_add(1, Ordering::SeqCst);
+                            let path = query.get("path").cloned().unwrap_or_default();
+                            match path.as_str() {
+                                "/2024/05/hello/" | "/%E4%BD%A0%E5%A5%BD/" => {
+                                    Json(json!({"location": "/blog/posts/hello/"})).into_response()
+                                }
+                                // Hidden blog: only the signed-in visitor gets the answer.
+                                "/members/post/"
+                                    if headers
+                                        .get(header::COOKIE)
+                                        .is_some_and(|value| value == "session=1") =>
+                                {
+                                    Json(json!({"location": "/blog/posts/members/"}))
+                                        .into_response()
+                                }
+                                "/evil/" => Json(json!({"location": "https://evil.example/"}))
+                                    .into_response(),
+                                "/slow/" => {
+                                    tokio::time::sleep(Duration::from_secs(3)).await;
+                                    Json(json!({"location": "/blog/posts/slow/"})).into_response()
+                                }
+                                _ => StatusCode::NOT_FOUND.into_response(),
+                            }
+                        }
+                    },
+                ),
+            );
+            axum::serve(backend_listener, app).await.unwrap();
+        });
+        let frontend_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let frontend_address = frontend_listener.local_addr().unwrap();
+        let frontend = tokio::spawn(async move {
+            axum::serve(
+                frontend_listener,
+                Router::new().fallback(|| async { "spa" }),
+            )
+            .await
+            .unwrap();
+        });
+        let state = old_path_test_state(backend_address, frontend_address);
+        let peer = "127.0.0.1:4444".parse::<SocketAddr>().unwrap();
+        let send = |method: &str, path: &str, headers: &[(&str, &str)]| {
+            let mut builder = Request::builder().method(method).uri(path);
+            for (name, value) in headers {
+                builder = builder.header(*name, *value);
+            }
+            let request = builder.body(Body::empty()).unwrap();
+            handle(State(state.clone()), ConnectInfo(peer), request)
+        };
+        let document = [("sec-fetch-dest", "document")];
+        let spa = |response: Response| async move {
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                axum::body::to_bytes(response.into_body(), 1024)
+                    .await
+                    .unwrap(),
+                "spa"
+            );
+        };
+
+        let moved = send("GET", "/2024/05/hello/", &document).await.unwrap();
+        assert_eq!(moved.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(moved.headers()[header::LOCATION], "/blog/posts/hello/");
+        // Crawler with no fetch metadata, and a non-ASCII path in its encoded form.
+        let crawler = send(
+            "HEAD",
+            "/%E4%BD%A0%E5%A5%BD/",
+            &[("user-agent", "Googlebot/2.1")],
+        )
+        .await
+        .unwrap();
+        assert_eq!(crawler.status(), StatusCode::MOVED_PERMANENTLY);
+        let signed_in = send(
+            "GET",
+            "/members/post/",
+            &[("sec-fetch-dest", "document"), ("cookie", "session=1")],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            signed_in.headers()[header::LOCATION],
+            "/blog/posts/members/"
+        );
+        spa(send("GET", "/members/post/", &document).await.unwrap()).await;
+
+        // Misses, bad answers and a stalled backend all fall back to the SPA.
+        spa(send("GET", "/2024/05/missing/", &document).await.unwrap()).await;
+        spa(send("GET", "/evil/", &document).await.unwrap()).await;
+        let started = Instant::now();
+        spa(send("GET", "/slow/", &document).await.unwrap()).await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        // Requests that are never old addresses do not ask the backend at all.
+        let before = lookups.load(Ordering::SeqCst);
+        spa(
+            send("GET", "/2024/05/hello/", &[("sec-fetch-dest", "script")])
+                .await
+                .unwrap(),
+        )
+        .await;
+        spa(send("POST", "/2024/05/hello/", &document).await.unwrap()).await;
+        spa(send("GET", "/", &document).await.unwrap()).await;
+        spa(send("GET", "/assets/app.js", &document).await.unwrap()).await;
+        spa(send("GET", "/library", &document).await.unwrap()).await;
+        assert_eq!(lookups.load(Ordering::SeqCst), before);
+
+        // A backend that is down entirely: the SPA still answers.
+        backend.abort();
+        let _ = backend.await;
+        spa(send("GET", "/2024/05/hello/", &document).await.unwrap()).await;
+        frontend.abort();
     }
 
     #[tokio::test]

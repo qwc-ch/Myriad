@@ -2,9 +2,7 @@
 //! No model-supplied URL, category, permission grant or executable is accepted.
 use crate::services::agent::{self, executor::handlers::HandlerContext};
 use axum::{
-    Json,
     body::Bytes,
-    extract::State,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
@@ -38,18 +36,31 @@ struct Call {
     user_id: i32,
     autonomy_permission_cap: Option<Vec<String>>,
     params: HashMap<String, Value>,
+    /// The group chat the run happens in, for a call to a device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    venue: Option<String>,
+    /// Run with nobody there to answer, for a call to a device.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unattended: bool,
 }
 
 pub(crate) fn is_web_owned(capability: &str) -> bool {
     matches!(
         capability,
         "scheduler.create"
+            | "blog.notes"
+            | "blog.note"
+            | "blog.note.update"
             | "scheduler.trigger"
             | "scheduler.list"
             | "phantasi.schedule"
             | "task.submit"
             | "platform.refresh"
             | "system.metrics"
+            // Her link to the owner's devices lives in the web process.
+            | "device.screen.look"
+            | "device.notify.post"
+            | "device.voice.speak"
     )
 }
 
@@ -123,7 +134,7 @@ pub async fn handle(
     let Some(secret) = crate::middleware::auth::session_secret() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let now = chrono::Utc::now().timestamp();
+    let now = crate::clock::now().timestamp();
     let Some(nonce) = headers
         .get(HEADER)
         .and_then(|h| h.to_str().ok())
@@ -202,6 +213,8 @@ async fn execute(db: &sea_orm::DatabaseConnection, call: Call) -> Result<Value, 
         step_id: None,
         execution_context: None,
         autonomy_permission_cap: call.autonomy_permission_cap,
+        venue: call.venue,
+        unattended: call.unattended,
     };
     // Deliberately bypass the remote-dispatch wrapper: this is the state owner.
     agent::executor::handlers::execute_local_capability(
@@ -227,6 +240,8 @@ pub async fn call(
         user_id: context.user_id,
         autonomy_permission_cap: context.autonomy_permission_cap.clone(),
         params: params.clone(),
+        venue: context.venue.clone(),
+        unattended: context.unattended,
     })
     .map_err(|_| "Could not encode web capability")?;
     if body.len() > MAX_REQUEST {
@@ -234,7 +249,7 @@ pub async fn call(
     }
     let secret = crate::middleware::auth::session_secret()
         .ok_or("Web capability authentication unavailable")?;
-    let time = chrono::Utc::now().timestamp().to_string();
+    let time = crate::clock::now().timestamp().to_string();
     let nonce = uuid::Uuid::new_v4().simple().to_string();
     let signed = signature(&secret, &time, &nonce, &body)
         .ok_or("Web capability authentication unavailable")?;

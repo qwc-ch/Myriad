@@ -4,46 +4,39 @@ export const AGENT_AI_FIELD_KEYS = new Set([
   'qq_bot_enabled',
   'qq_bot_app_id',
   'qq_bot_app_secret',
+  'qq_bot_groups_enabled',
+  'qq_bot_group_ids',
   'telegram_bot_enabled',
   'telegram_bot_token',
   'discord_bot_enabled',
   'discord_bot_token',
+  'discord_bot_hear_other_bots',
   'feishu_bot_enabled',
   'feishu_bot_app_id',
   'feishu_bot_app_secret',
+  'onebot_bot_enabled',
+  'onebot_bot_groups_enabled',
+  'onebot_bot_group_ids',
+  'onebot_bot_ws_url',
+  'onebot_bot_access_token',
 ])
 
 // Bag keys from api/config/build.rs, with factory values from DynamicConfig::default.
 // Credentials and optional source/model overrides reset to an empty value.
 const AI_FIELD_DEFAULTS: Readonly<Record<string, string>> = {
-  provider: 'openai',
-  gemini_model: 'gemini-3.6-flash',
-  openai_model: 'minimax/minimax-m3',
-  openai_base_url: 'https://openrouter.ai/api/v1',
-  lite_enabled: 'false',
-  lite_provider: 'openai',
-  lite_gemini_model: 'gemini-3.5-flash-lite',
-  lite_openai_model: 'openai/gpt-oss-20b:free',
-  lite_openai_base_url: 'https://openrouter.ai/api/v1',
+  ai_model: 'minimax/minimax-m3',
   pro_enabled: 'false',
-  pro_provider: 'openai',
-  pro_gemini_model: 'gemini-3.1-pro-preview',
-  pro_openai_model: 'anthropic/claude-opus-5',
-  pro_openai_base_url: 'https://openrouter.ai/api/v1',
-  ai_image_provider: 'openrouter',
-  ai_image_model: 'openai/gpt-image-2',
-  ai_image_openai_base_url: 'https://api.openai.com/v1',
-  ai_image_volcengine_base_url: 'https://ark.cn-beijing.volces.com/api/v3',
-  tencent_region: 'ap-guangzhou',
-  speech_provider: 'tencent',
-  speech_openai_base_url: 'https://api.openai.com/v1',
-  provider_openai_base_url: 'https://api.openai.com/v1',
-  provider_volcengine_base_url: 'https://ark.cn-beijing.volces.com/api/v3',
+  pro_ai_model: 'anthropic/claude-opus-5.5',
+  ai_image_model: 'openai/gpt-image-2.5-sunburst',
   ai_vendor_sources: '[]',
   qq_bot_enabled: 'false',
+  qq_bot_groups_enabled: 'false',
   telegram_bot_enabled: 'false',
   discord_bot_enabled: 'false',
+  discord_bot_hear_other_bots: 'false',
   feishu_bot_enabled: 'false',
+  onebot_bot_enabled: 'false',
+  onebot_bot_groups_enabled: 'false',
 }
 
 export function defaultAiFieldValue(key: string): string {
@@ -94,8 +87,10 @@ export function defaultUiFieldValue(key: string): string {
   if (key === 'precise_location_enabled') return 'false'
   if (key === 'merope_enabled') return 'false'
   if (key === 'merope_speech_enabled') return 'false'
+  if (key === 'merope_voice_mode') return 'tts'
   if (key === 'proxy_url') return ''
   if (key === 'proxy_bypass') return ''
+  if (key === 'outbound_fake_ip_ranges') return ''
   if (key === 'gemini_base_url') return ''
   if (key === 'github_api_base_url') return ''
   return ''

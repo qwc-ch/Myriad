@@ -16,7 +16,7 @@ use sea_orm::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::services::tapp_registry::{self as shared_registry, RegistryIdentity};
+use crate::services::runtime_registry::{self as shared_registry, RegistryIdentity};
 
 const CODE_TTL_SECS: i64 = 10 * 60;
 
@@ -39,6 +39,7 @@ pub const QQ: PairingChannel = PairingChannel::of(ChannelPlatform::Qq);
 pub const TELEGRAM: PairingChannel = PairingChannel::of(ChannelPlatform::Telegram);
 pub const DISCORD_DM: PairingChannel = PairingChannel::of(ChannelPlatform::Discord);
 pub const FEISHU: PairingChannel = PairingChannel::of(ChannelPlatform::Feishu);
+pub const ONEBOT: PairingChannel = PairingChannel::of(ChannelPlatform::OneBot);
 
 /// Pairing rows share `user_identities` with OAuth, but they are not login identities.
 /// `discord` is the login / data-platform slug and must stay out of this set.
@@ -47,8 +48,9 @@ pub fn is_pairing_provider(provider: &str) -> bool {
 }
 
 /// SQL predicate excluding pairing rows from OAuth / avatar identity queries.
+/// Kept in sync with `ChannelPlatform::ALL` by `sql_pairing_predicate_lists_every_platform_provider`.
 pub const SQL_NOT_PAIRING_PROVIDER: &str =
-    "LOWER(provider) NOT IN ('qq', 'telegram', 'discord_dm', 'feishu')";
+    "LOWER(provider) NOT IN ('qq', 'telegram', 'discord_dm', 'feishu', 'onebot')";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredPairingCode {
@@ -276,13 +278,14 @@ async fn live_code_expiry(
     let row = db
         .query_one_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            "SELECT expires_at FROM tapp_runtime_registry \
+            "SELECT expires_at FROM runtime_registry \
              WHERE namespace = $1 AND subject_id = $2 \
-               AND expires_at > EXTRACT(EPOCH FROM NOW())::BIGINT \
+               AND expires_at > EXTRACT(EPOCH FROM $3::timestamptz)::BIGINT \
              ORDER BY updated_at DESC LIMIT 1",
             vec![
                 SeaValue::String(Some(channel.code_namespace.to_string())),
                 SeaValue::Int(Some(user_id)),
+                crate::clock::now().into(),
             ],
         ))
         .await?;
@@ -311,7 +314,7 @@ pub async fn mint_code(
     .await?;
     txn.execute_raw(Statement::from_sql_and_values(
         DatabaseBackend::Postgres,
-        "DELETE FROM tapp_runtime_registry WHERE namespace = $1 AND subject_id = $2",
+        "DELETE FROM runtime_registry WHERE namespace = $1 AND subject_id = $2",
         vec![
             SeaValue::String(Some(channel.code_namespace.to_string())),
             SeaValue::Int(Some(user_id)),
@@ -322,7 +325,7 @@ pub async fn mint_code(
     let mut bytes = [0u8; 5];
     rand::rng().fill_bytes(&mut bytes);
     let code = encode_pairing_code(bytes);
-    let expires_at = Utc::now() + ChronoDuration::seconds(CODE_TTL_SECS);
+    let expires_at = crate::clock::now() + ChronoDuration::seconds(CODE_TTL_SECS);
     let stored = StoredPairingCode {
         user_id,
         code: code.clone(),
@@ -373,7 +376,7 @@ pub async fn unpair(
     // Revoke first; running observers must fail their binding check even if cleanup fails.
     txn.execute_raw(Statement::from_sql_and_values(
         DatabaseBackend::Postgres,
-        "DELETE FROM tapp_runtime_registry WHERE subject_id = $1 AND namespace = $2",
+        "DELETE FROM runtime_registry WHERE subject_id = $1 AND namespace = $2",
         [user_id.into(), channel.code_namespace.into()],
     ))
     .await?;
@@ -503,22 +506,25 @@ fn insert_pairing_rows(
     keys: &[String],
     returning: &str,
 ) -> Statement {
-    let mut values: Vec<SeaValue> = Vec::with_capacity(keys.len() + 3);
+    let mut values: Vec<SeaValue> = Vec::with_capacity(keys.len() + 4);
     values.push(user_id.into());
     values.push(provider.into());
     values.push(scope.into());
+    // The placeholder of the site's clock, after the keys.
+    let now_param = keys.len() + 4;
     let rows = keys
         .iter()
         .enumerate()
         .map(|(index, key)| {
             values.push(key.as_str().into());
             format!(
-                "($1, $2, ${}, false, NOW(), jsonb_build_object('channel_scope', $3::text))",
+                "($1, $2, ${}, false, ${now_param}::timestamptz, jsonb_build_object('channel_scope', $3::text))",
                 index + 4
             )
         })
         .collect::<Vec<_>>()
         .join(", ");
+    values.push(crate::clock::now().into());
     Statement::from_sql_and_values(
         DatabaseBackend::Postgres,
         format!(
@@ -613,6 +619,10 @@ async fn bind_openids(
         return Ok(PairingBindResult::InvalidOrExpired);
     }
     txn.commit().await?;
+    // Whom she knew in groups before by this account is them.
+    if let Some(platform) = ChannelPlatform::from_provider(channel.provider) {
+        crate::services::agent::merope::group::strangers::adopt(db, platform, &keys, user_id).await;
+    }
     Ok(PairingBindResult::Bound { user_id })
 }
 
@@ -674,7 +684,7 @@ mod tests {
         use myriad_agent_rules::channel::{PairingBindResult, PairingLookup};
         use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 
-        let Ok(database_url) = std::env::var("CHANNEL_TEST_DATABASE_URL") else {
+        let Some(database_url) = crate::db::test_url(&["CHANNEL_TEST_DATABASE_URL"]) else {
             return;
         };
         let isolated =
@@ -763,3 +773,5 @@ mod binding;
 mod entry;
 pub(crate) use binding::{ChannelBinding, credential_scope};
 pub(crate) use entry::{PrivateText, handle_private_text};
+#[cfg(test)]
+pub(crate) use entry::unpaired_reply;

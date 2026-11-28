@@ -1,8 +1,21 @@
 import { currentCopy } from '../i18n/localeCopy'
 import { userFacingError } from '../utils/userFacingError'
 import { ApiError, apiService } from './api'
+import { announceDataChange } from './dataChangeEvents'
 
 export type MediaKind = 'upload' | 'generated'
+
+export const MEDIA_ORIGINS = [
+  'upload',
+  'generated',
+  'kept',
+  'channel',
+  'import',
+] as const
+
+export type MediaOrigin = (typeof MEDIA_ORIGINS)[number]
+
+export type MediaSource = MediaOrigin | 'legacy'
 
 export interface MediaAsset {
   id: number
@@ -22,6 +35,28 @@ export interface MediaAsset {
   derived_from_id?: number | null
 }
 
+/** Studio origin bucket for an asset. Falls back to `kind` only when `source` is absent. */
+export function mediaAssetOrigin(item: {
+  source?: string | null
+  kind?: string
+}): MediaOrigin {
+  switch (item.source) {
+    case 'generated':
+      return 'generated'
+    case 'kept':
+      return 'kept'
+    case 'channel':
+      return 'channel'
+    case 'import':
+    case 'legacy':
+      return 'import'
+    case 'upload':
+      return 'upload'
+    default:
+      return item.kind === 'generated' ? 'generated' : 'upload'
+  }
+}
+
 // Validate the response without changing the catalog path or asset identity.
 function validateMediaAsset(item: MediaAsset): void {
   if (!item || !Number.isInteger(item.id) || item.id <= 0 ||
@@ -31,7 +66,7 @@ function validateMediaAsset(item: MediaAsset): void {
 }
 
 export interface MediaFilter {
-  kind: 'all' | MediaKind
+  origin: 'all' | MediaOrigin
   format: string
   query: string
 }
@@ -45,6 +80,8 @@ export interface MediaPage {
   items: MediaAsset[]
   next_cursor: MediaCursor | null
   total?: number
+  origins?: MediaOrigin[]
+  formats?: string[]
 }
 
 export async function listMedia(
@@ -53,8 +90,8 @@ export async function listMedia(
 ): Promise<MediaPage> {
   const params = new URLSearchParams()
   if (options.filter) {
-    const { kind, format, query } = options.filter
-    if (kind !== 'all') params.set('kind', kind)
+    const { origin, format, query } = options.filter
+    if (origin !== 'all') params.set('origin', origin)
     if (format !== 'all') params.set('format', format)
     if (query.trim()) params.set('query', query.trim())
   }
@@ -72,6 +109,7 @@ export async function listMedia(
 
 export async function deleteMedia(id: number): Promise<void> {
   await apiService.delete(`/media/${id}`)
+  announceDataChange('media')
 }
 
 /**
@@ -85,12 +123,14 @@ export function mediaAssetSrc(item: MediaAsset): string {
 export async function publishMedia(id: number): Promise<MediaAsset> {
   const data = await apiService.post<{ item: MediaAsset }>(`/media/${id}/publication`)
   validateMediaAsset(data.item)
+  announceDataChange('media')
   return data.item
 }
 
 export async function unpublishMedia(id: number): Promise<MediaAsset> {
   const data = await apiService.delete<{ item: MediaAsset }>(`/media/${id}/publication`)
   validateMediaAsset(data.item)
+  announceDataChange('media')
   return data.item
 }
 
@@ -111,16 +151,18 @@ export async function uploadMedia(
     throw new Error(userFacingError(error, currentCopy().errors.mediaUploadFailed))
   }
   validateMediaAsset(data.item)
+  announceDataChange('media')
   return data.item
 }
 
 export async function previewMediaEdit(id: number, prompt: string, width: number, height: number, signal?: AbortSignal): Promise<string> {
-  const data = await apiService.post<{ image: string }>(`/media/${id}/edit-preview`, { prompt, width, height }, { signal, timeout: 240_000 })
+  const data = await apiService.post<{ image: string }>(`/media/${id}/edit-preview`, { prompt, width, height }, { signal })
   return data.image
 }
 
 export async function saveMediaEdit(id: number, image: string, generated: boolean): Promise<MediaAsset> {
   const data = await apiService.post<{ item: MediaAsset }>(`/media/${id}/edits`, { image, generated })
   validateMediaAsset(data.item)
+  announceDataChange('media')
   return data.item
 }

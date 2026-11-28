@@ -75,6 +75,19 @@ pub(super) struct OpenAIRequest {
     pub(super) max_tokens: Option<u32>,
 }
 
+/// How a JSON answer is held to its schema: the caller's to say, whatever
+/// answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JsonShape {
+    /// By the provider, where it takes a schema; by Anthropic's own API only
+    /// in the prompt.
+    ByProvider,
+    /// By Anthropic's own API as well (`output_config.format`).
+    Strict,
+    /// Said in the prompt alone.
+    InPrompt,
+}
+
 /// 一次「答案很短」的调用的输出上限。
 ///
 /// **这里没有「关掉思考」的参数，是有意的。** 各家的开关不是同一个东西：
@@ -163,6 +176,8 @@ pub(super) struct OpenAIErrorBody {
 pub(super) struct OpenAIChoice {
     #[serde(default)]
     pub(super) message: OpenAIResponseMessage,
+    #[serde(default)]
+    pub(super) finish_reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -253,6 +268,16 @@ impl Gateway {
     pub(super) fn light_thinking(self) -> Option<(&'static str, serde_json::Value)> {
         match self {
             Self::OpenRouter => Some(("reasoning", serde_json::json!({ "effort": "low" }))),
+            Self::OpenAi | Self::Gemini | Self::OpenAiCompatible => None,
+        }
+    }
+
+    /// 这一家「多想」怎么说，与 [`Gateway::light_thinking`] 同一个参数、同样只写
+    /// 有把握的那一个。Anthropic 自家 API 不走这里（见
+    /// `AiAnalyzer::with_deep_thinking`）：它的网关在这里认作 OpenAI 兼容。
+    pub(super) fn deep_thinking(self) -> Option<(&'static str, serde_json::Value)> {
+        match self {
+            Self::OpenRouter => Some(("reasoning", serde_json::json!({ "effort": "high" }))),
             Self::OpenAi | Self::Gemini | Self::OpenAiCompatible => None,
         }
     }

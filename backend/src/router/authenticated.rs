@@ -21,6 +21,23 @@ pub(super) fn build_authenticated_router(
                 middleware::auth::admin_middleware,
             )),
         )
+        // 报告风格：读、写、试写一章都只给管理员
+        .route(
+            "/api/reports/styles",
+            get(api::reports::get_report_styles)
+                .put(api::reports::update_report_styles)
+                .route_layer(from_fn_with_state(
+                    app_state.clone(),
+                    middleware::auth::admin_middleware,
+                )),
+        )
+        .route(
+            "/api/reports/styles/preview",
+            post(api::reports::preview_report_style).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::auth::admin_middleware,
+            )),
+        )
         .route("/api/platforms", get(api::platforms::list_platforms))
         .route(
             "/api/github/repo",
@@ -36,15 +53,6 @@ pub(super) fn build_authenticated_router(
                 app_state.clone(),
                 middleware::auth::admin_middleware,
             )),
-        )
-        .route(
-            "/api/media/migration",
-            get(api::media::media_migration_status)
-                .post(api::media::advance_media_migration)
-                .route_layer(from_fn_with_state(
-                    app_state.clone(),
-                    middleware::auth::admin_middleware,
-                )),
         )
         // Home free-layout stickers — admin AI generation + local upload
         .route(
@@ -82,6 +90,38 @@ pub(super) fn build_authenticated_router(
                 )),
         )
         .route(
+            "/api/media/remote",
+            post(api::media::import_remote_media)
+                .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))
+                .route_layer(from_fn_with_state(
+                    app_state.clone(),
+                    middleware::auth::admin_middleware,
+                )),
+        )
+        .route(
+            "/api/media/video-jobs",
+            post(api::media_video::create_job)
+                .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024))
+                .route_layer(from_fn_with_state(
+                    app_state.clone(),
+                    middleware::auth::admin_middleware,
+                )),
+        )
+        .route(
+            "/api/media/video-jobs/{id}",
+            get(api::media_video::job_status).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::auth::admin_middleware,
+            )),
+        )
+        .route(
+            "/api/media/video-jobs/{id}/content",
+            get(api::media_video::job_content).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::auth::admin_middleware,
+            )),
+        )
+        .route(
             "/api/media/{id}/edit-preview",
             post(api::media_edit::preview_edit)
                 .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))
@@ -112,6 +152,56 @@ pub(super) fn build_authenticated_router(
             "/api/media/{id}/publication",
             post(api::media::publish_media)
                 .delete(api::media::unpublish_media)
+                .route_layer(from_fn_with_state(
+                    app_state.clone(),
+                    middleware::auth::admin_middleware,
+                )),
+        )
+        // Local music library — admin catalog
+        .route(
+            "/api/local-music",
+            get(api::local_music::list_local_tracks)
+                .post(api::local_music::create_local_track)
+                .route_layer(from_fn_with_state(
+                    app_state.clone(),
+                    middleware::auth::admin_middleware,
+                )),
+        )
+        .route(
+            "/api/local-music/playlists",
+            get(api::local_music::list_local_playlists)
+                .post(api::local_music::create_local_playlist)
+                .route_layer(from_fn_with_state(
+                    app_state.clone(),
+                    middleware::auth::admin_middleware,
+                )),
+        )
+        .route(
+            "/api/local-music/playlists/{id}",
+            axum::routing::patch(api::local_music::update_local_playlist)
+                .delete(api::local_music::delete_local_playlist)
+                .route_layer(from_fn_with_state(
+                    app_state.clone(),
+                    middleware::auth::admin_middleware,
+                )),
+        )
+        .route(
+            "/api/local-music/upload",
+            post(api::local_music::upload_local_track)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    // Audio + optional cover in one multipart body.
+                    crate::services::memory_profile::max_audio_bytes()
+                        .saturating_add(crate::services::memory_profile::note_image_limit()),
+                ))
+                .route_layer(from_fn_with_state(
+                    app_state.clone(),
+                    middleware::auth::admin_middleware,
+                )),
+        )
+        .route(
+            "/api/local-music/{id}",
+            axum::routing::patch(api::local_music::update_local_track)
+                .delete(api::local_music::delete_local_track)
                 .route_layer(from_fn_with_state(
                     app_state.clone(),
                     middleware::auth::admin_middleware,
@@ -263,6 +353,15 @@ pub(super) fn build_authenticated_router(
         )
         // Library — 公开读站长资料库
         .route("/api/library", get(api::profile::get_library_data))
+        .route("/api/library/lookup", get(api::profile::lookup_library_data))
+        // 站内搜索：访客也能用，按各模块的可见性过滤
+        .route(
+            "/api/search",
+            get(api::site_search::site_search).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::auth::optional_current_admin_auth_middleware,
+            )),
+        )
         .route(
             "/api/library/preferences",
             get(api::profile::get_library_source_preferences),
@@ -275,8 +374,15 @@ pub(super) fn build_authenticated_router(
         )
         // Recent activities — 公开读站长动态
         .route("/api/activities", get(api::profile::get_recent_activities))
-        // GET /api/reports/latest 公开；GET /api/reports/list 须登录
-        .route("/api/reports/latest", get(api::reports::get_latest_report))
+        // GET /api/reports/latest 公开；GET /api/reports/list 须登录。latest 认出
+        // 管理员只为多给风格戳：凭据无效时照旧按访客返回
+        .route(
+            "/api/reports/latest",
+            get(api::reports::get_latest_report).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::auth::lenient_current_admin_auth_middleware,
+            )),
+        )
         .route(
             "/api/reports/list",
             get(api::tapp_runtime::list_reports).route_layer(from_fn_with_state(
@@ -308,7 +414,6 @@ pub(super) fn build_authenticated_router(
             "/api/phantasi",
             api::phantasi::create_phantasi_routes(app_state.clone()),
         )
-        .nest("/api/brew", api::phantasi::legacy_brew_image_cache_routes())
         // Phantasiai AI 增强 API
         // 注释 / 播客脚本 / 风格标签
         .nest(
@@ -824,6 +929,23 @@ pub(super) fn build_authenticated_router(
         .route(
             "/api/proxy/music/kugou/lyrics-verbatim",
             get(api::proxy::proxy_kugou_lyrics_verbatim),
+        )
+        // Local music library — guest-playable like netease/qq
+        .route(
+            "/api/proxy/music/local/playlist/{id}",
+            get(api::local_music::proxy_local_playlist),
+        )
+        .route(
+            "/api/proxy/music/local/lyrics/{id}",
+            get(api::local_music::proxy_local_lyrics),
+        )
+        .route(
+            "/api/proxy/music/local/audio/{id}",
+            get(api::local_music::proxy_local_audio),
+        )
+        .route(
+            "/api/proxy/music/local/cover/{id}",
+            get(api::local_music::proxy_local_cover),
         )
         // Bilibili debug/live-fetch routes — admin only (not public cache)
         .route(
@@ -1372,6 +1494,11 @@ mod security_route_wiring_tests {
         assert!(
             route_has_middleware(src, "/api/media/{id}", "admin_middleware"),
             "media delete must be admin only"
+        );
+        assert!(
+            route_has_middleware(src, "/api/media/remote", "admin_middleware")
+                && route_has_middleware(src, "/api/media/remote", "DefaultBodyLimit::max"),
+            "saving an outside image makes the server fetch: admin only, small body"
         );
         assert!(
             route_has_middleware(src, "/api/media/{id}/content", "auth_middleware"),

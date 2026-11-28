@@ -1,12 +1,11 @@
-use crate::services::agent::capability::CapabilityRef;
-use chrono::Utc;
 use sea_orm::DatabaseConnection;
 use serde_json::{Value, json};
+#[cfg(test)]
 use std::collections::HashMap;
 
 use super::agent_header::*;
 use super::types::*;
-use super::{capability, executor, mcp, memory, skill, types};
+use super::{capability, executor, memory};
 
 /// 一次办事结束后交给记忆抽取的材料。
 pub(crate) struct MemoryRecordParams<'a> {
@@ -15,8 +14,15 @@ pub(crate) struct MemoryRecordParams<'a> {
     pub(crate) user_input: &'a str,
     pub(crate) recipe: &'a Recipe,
     pub(crate) success: bool,
+    /// 这一轮最后说的话（完成或失败时给对方看的那段）。
+    pub(crate) reply: &'a str,
     /// 实际步骤执行结果（用于丰富记忆提取的上下文）
     pub(crate) step_results: Option<&'a std::collections::HashMap<String, StepResult>>,
+    /// 这一轮所在的会话与任务：办过的事据此找回原始记录。
+    pub(crate) session_id: Option<&'a str>,
+    pub(crate) task_id: Option<&'a str>,
+    /// 这一轮给过的经验和做法，按结果转正或放掉（见 `work_memory::settle_shown`）。
+    pub(crate) shown: &'a [memory::work_memory::Shown],
 }
 
 /// 办事结束后的记忆抽取，写入统一记忆表。
@@ -63,6 +69,14 @@ pub(crate) async fn record_execution_memory(params: MemoryRecordParams<'_>) {
             .map(|step| step.capability_id.clone())
             .collect(),
         success: params.success,
+        reply: Some(params.reply.to_string()).filter(|reply| !reply.trim().is_empty()),
+        origin: None,
+        record: memory::work_memory::RunRecord {
+            session: params.session_id.map(str::to_string),
+            task: params.task_id.map(str::to_string),
+            experience: None,
+        },
+        shown: params.shown.to_vec(),
     };
     let db = params.db.clone();
     let attribution = crate::services::ai_cost_ledger::current_ai_attribution();
@@ -135,7 +149,7 @@ impl AgentTurnBudget {
         task_id: String,
         kind: AgentTurnKind,
     ) -> Result<Self, String> {
-        let role = crate::services::tapp_context::role_for_subject(
+        let role = crate::services::permission_service::role_from_user_id(
             user_id,
             user_is_current_admin(db, user_id).await?,
         );
@@ -144,7 +158,7 @@ impl AgentTurnBudget {
             role,
             user_id,
             user_id,
-            AGENT_LEDGER_TAPP_ID,
+            crate::services::ai_quota::SITE_AGENT_SCOPE,
             AGENT_TURN_TOKEN_ESTIMATE,
             None,
             kind.reserve_options(),
@@ -168,7 +182,7 @@ impl AgentTurnBudget {
                 owner_id: user_id,
                 source: "agent".into(),
                 operation: operation.into(),
-                tapp_id: AGENT_LEDGER_TAPP_ID.into(),
+                tapp_id: None,
                 task_id,
             },
         })
@@ -261,6 +275,15 @@ impl AgentTurnBudget {
     ) -> Result<T, String> {
         use futures::FutureExt;
 
+        // Every agent turn is a thought of hers: none while her mind is on
+        // another core, and a handover away waits for this one to end.
+        let Some(_thought) = crate::services::her_log::pen::think() else {
+            tracing::info!(
+                operation,
+                "[Agent] Turn not run: her mind is on another device"
+            );
+            return Err("her mind is on another device now".into());
+        };
         let budget = Self::reserve(db, user_id, operation, task_id, kind).await?;
         let outcome = budget
             .scope(std::panic::AssertUnwindSafe(body).catch_unwind())
@@ -276,9 +299,6 @@ impl AgentTurnBudget {
         }
     }
 }
-
-/// Agent 在配额与成本账里的 bucket key（与 `AiLedgerAttribution.tapp_id` 一致）
-pub(crate) const AGENT_LEDGER_TAPP_ID: &str = "__agent__";
 
 /// Discovery list filtered by the same granted permissions the planner uses (`TappPermissionService::check`).
 pub async fn get_capabilities_summary_for_user(

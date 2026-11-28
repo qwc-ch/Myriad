@@ -1,17 +1,15 @@
-import type { MeropeRigManifest } from '../../../src/features/merope/rig/types'
+import type { MeropeRigManifest } from '@myriad/figure/rig'
+import { Anime25DPlayer } from '@myriad/figure/anime25drig'
+import { prepareAnime25DRigPsd, syntheticSeeThroughPsd } from '@myriad/figure/testing'
 import { createElement } from 'react'
 import { flushSync } from 'react-dom'
 import { createRoot } from 'react-dom/client'
-import Anime25DCharacter from '../../../src/features/merope/anime25drig/Anime25DCharacter'
-import { Anime25DPlayer } from '../../../src/features/merope/anime25drig/player'
-import { anime25DImportCopy } from '../../../src/features/merope/rig/anime25dImportCopy'
-import { prepareAnime25DRigPsd } from '../../../src/features/merope/rig/anime25dImporter'
-import { syntheticSeeThroughPsd } from '../../../src/features/merope/rig/anime25dImporter.fixture'
+import Anime25DCharacter from '../../../src/features/merope/character/Anime25DCharacter'
 import { createHyalite } from '../../../src/utils/liquidGlass/vendor/hyalite'
 
 const psd = syntheticSeeThroughPsd()
 psd.height = 300
-const assets = prepareAnime25DRigPsd(psd, '/unused.png', anime25DImportCopy()).then(prepared => {
+const assets = prepareAnime25DRigPsd(psd, { sourceMasterAssetId: '/unused.png' }).then(prepared => {
   const manifest: MeropeRigManifest = {
     ...prepared.source, schemaVersion: 1, quality: 'layered-2d', textures: [], parts: [],
   }
@@ -122,6 +120,7 @@ async function gpuCycles(cycles: number, failure = '', atlasSize = 0) {
   const snapshots = []
   let rejected = 0
   let unchanged = true
+  let drawingBufferBytes = 0
   const read = () => {
     const data = new Uint8Array(gl.drawingBufferWidth * gl.drawingBufferHeight * 4)
     gl.readPixels(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight, gl.RGBA, gl.UNSIGNED_BYTE, data)
@@ -146,6 +145,7 @@ async function gpuCycles(cycles: number, failure = '', atlasSize = 0) {
       try {
         await player.loadAtlas(url)
         player.resize(256, 300, 1)
+        drawingBufferBytes = Math.max(1, gl.drawingBufferWidth) * Math.max(1, gl.drawingBufferHeight) * 4
         player.tick(1 / 60)
         const before = read()
         const active = tracked.counts()
@@ -156,7 +156,7 @@ async function gpuCycles(cycles: number, failure = '', atlasSize = 0) {
         finally { gl.texImage2D = upload }
         if (failure) {
           // Redraw the retained outfit without advancing animation time.
-          ;(player as unknown as { draw: () => void }).draw()
+          ;(player as unknown as { stage: { draw: () => void } }).stage.draw()
           unchanged &&= before === read()
         }
         snapshots.push({ active, afterReplacement: tracked.counts(), activeBytes, afterReplacementBytes: tracked.bytes() })
@@ -165,7 +165,7 @@ async function gpuCycles(cycles: number, failure = '', atlasSize = 0) {
     }
     return {
       snapshots, final: tracked.counts(), rejected, unchanged, glError: gl.getError(),
-      finalBytes: tracked.bytes(), peakBytes: tracked.peak(), renderer,
+      finalBytes: tracked.bytes(), peakBytes: tracked.peak(), drawingBufferBytes, renderer,
       byteMetric: 'Requested RGBA8 texels and bufferData payload bytes; excludes driver overhead, framebuffers, decoded images, CPU copies and physical residency',
     }
   } finally {

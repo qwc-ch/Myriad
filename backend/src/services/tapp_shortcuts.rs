@@ -142,7 +142,7 @@ pub async fn register_shortcut(
         return Err(ShortcutRegistryError::InvalidKeys);
     }
 
-    let now = chrono::Utc::now().fixed_offset();
+    let now = crate::clock::now().fixed_offset();
     let storage_key = shortcut_storage_key(shortcut_id);
     let shortcut_data = json!({
         "id": shortcut_id,
@@ -357,7 +357,7 @@ mod tests {
             ConnectOptions, ConnectionTrait, Database, DatabaseBackend, EntityTrait, Schema,
         };
 
-        let Ok(url) = std::env::var("PHANTASI_TEST_DATABASE_URL") else {
+        let Some(url) = crate::db::test_url(&["PHANTASI_TEST_DATABASE_URL"]) else {
             return;
         };
         let mut options = ConnectOptions::new(url);

@@ -5,7 +5,7 @@ use axum::{
     Json,
     body::Bytes,
     extract::{Path, Query, Request, State},
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     response::Response,
 };
 use sea_orm::DatabaseConnection;
@@ -28,7 +28,8 @@ fn media_http(status: StatusCode, error: impl Into<String>) -> HttpError {
 }
 
 fn upload_budget(mime: &str) -> usize {
-    if mime.trim().to_ascii_lowercase().starts_with("video/") {
+    let mime = mime.trim().to_ascii_lowercase();
+    if mime.starts_with("video/") || mime.starts_with("audio/") {
         note_video_limit()
     } else {
         note_image_limit()
@@ -101,6 +102,34 @@ pub async fn upload_media(
     Ok(Json(json!({
         "success": true,
         "item": catalog_item(&created),
+    })))
+}
+
+#[derive(serde::Deserialize)]
+pub struct RemoteMediaBody {
+    url: String,
+}
+
+/// POST /api/media/remote
+///
+/// 笔记里贴进来、导入进来的外站图片：后端下载下来存成站点媒体（来源「导入」，私有），
+/// 正文换成本站地址，外站删图也不受影响。同样内容只存一份。
+pub async fn import_remote_media(
+    State(db): State<DatabaseConnection>,
+    AdminClaims(claims): AdminClaims,
+    Json(body): Json<RemoteMediaBody>,
+) -> Result<Json<Value>, HttpError> {
+    let user_id: i32 = claims
+        .subject_id()
+        .ok_or_else(|| media_http(StatusCode::UNAUTHORIZED, "Invalid user ID"))?;
+    let actor = MediaActor::admin(user_id).map_err(|err| HttpError(err.into()))?;
+    let asset = MediaService::from_data_paths(paths())
+        .import_remote_image(&db, actor, &body.url)
+        .await
+        .map_err(|err| HttpError(err.into()))?;
+    Ok(Json(json!({
+        "success": true,
+        "item": catalog_item(&asset),
     })))
 }
 
@@ -230,7 +259,7 @@ async fn read_file_field(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn journal_upload_does_not_call_federation_store() {
+    fn upload_does_not_call_federation_store() {
         let src = include_str!("media.rs");
         assert!(!src.contains(concat!("store_federation", "_media")));
         assert!(src.contains("MediaService"));
@@ -247,39 +276,4 @@ mod tests {
         assert!(upload.contains("MediaExposure::Private"));
         assert!(!upload.contains("MediaExposure::Public"));
     }
-}
-
-/// GET /api/media/migration — persisted cursor and last redacted failure.
-pub async fn media_migration_status(
-    State(db): State<DatabaseConnection>,
-    _admin: AdminClaims,
-) -> Result<Json<Value>, HttpError> {
-    let progress = crate::services::media::upgrade::status(&db)
-        .await
-        .map_err(|error| HttpError(error.into()))?;
-    Ok(Json(json!({"success": true, "progress": progress})))
-}
-
-#[derive(serde::Deserialize)]
-pub struct MediaMigrationRequest {
-    #[serde(default)]
-    pub restart: bool,
-}
-
-/// POST /api/media/migration — one bounded batch; repeat until complete.
-pub async fn advance_media_migration(
-    State(db): State<DatabaseConnection>,
-    _admin: AdminClaims,
-    Json(request): Json<MediaMigrationRequest>,
-) -> Result<Json<Value>, HttpError> {
-    let origins = crate::services::media::upgrade::configured_origins().await;
-    let store = MediaStore::new(paths().media.clone());
-    let legacy = crate::services::media::LegacyPaths::from_data_paths(paths());
-    let progress =
-        crate::services::media::upgrade::advance(&db, &store, &legacy, &origins, request.restart)
-            .await
-            .map_err(|error| HttpError(error.into()))?;
-    Ok(Json(
-        json!({"success": progress.error.is_none(), "progress": progress}),
-    ))
 }

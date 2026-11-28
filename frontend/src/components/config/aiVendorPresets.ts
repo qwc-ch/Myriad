@@ -72,7 +72,7 @@ export const AI_VENDOR_PRESETS: AiVendorPreset[] = [
     capabilities: ['text', 'image', 'speech'],
     keyPlaceholder: 'sk-or-v1-...',
     defaultTextModel: 'minimax/minimax-m3',
-    defaultImageModel: 'openai/gpt-image-2',
+    defaultImageModel: 'openai/gpt-image-2.5-sunburst',
     defaultSttModel: 'openai/gpt-transcribe',
     defaultTtsModel: '',
     defaultVoice: 'marin',
@@ -88,7 +88,7 @@ export const AI_VENDOR_PRESETS: AiVendorPreset[] = [
     capabilities: ['text', 'image', 'speech'],
     keyPlaceholder: 'sk-...',
     defaultTextModel: 'gpt-5.6-terra',
-    defaultImageModel: 'gpt-image-2',
+    defaultImageModel: 'gpt-image-2.5-sunburst',
     defaultSttModel: 'gpt-transcribe',
     defaultTtsModel: 'gpt-4o-mini-tts',
     defaultVoice: 'marin',
@@ -118,10 +118,10 @@ export const AI_VENDOR_PRESETS: AiVendorPreset[] = [
     docs_url: 'https://ai.google.dev/gemini-api/docs',
     capabilities: ['text', 'image', 'speech'],
     keyPlaceholder: 'AIza...',
-    defaultTextModel: 'gemini-3.6-flash',
+    defaultTextModel: 'gemini-3.8-flash',
     defaultImageModel: 'gemini-3.1-flash-image',
-    defaultSttModel: 'gemini-3.6-flash',
-    defaultTtsModel: 'gemini-2.5-flash-preview-tts',
+    defaultSttModel: 'gemini-3.8-flash',
+    defaultTtsModel: 'gemini-3.8-flash-tts',
     defaultVoice: 'Kore',
   },
   {
@@ -153,15 +153,16 @@ export const AI_VENDOR_PRESETS: AiVendorPreset[] = [
     base_url: 'https://ark.cn-beijing.volces.com/api/v3',
     docs_url: 'https://www.volcengine.com/docs/82379',
     capabilities: ['text', 'image'],
-    defaultImageModel: 'doubao-seedream-5-0-260128',
+    defaultImageModel: 'doubao-seedream-5-0-pro-260628',
   },
   {
     id: 'dashscope',
     defaultSlug: 'dashscope',
     kind: 'openai_compatible',
     display_name: 'DashScope',
-    base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
-    docs_url: 'https://help.aliyun.com/zh/model-studio/',
+    // International (Singapore): where the site's services are.
+    base_url: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1',
+    docs_url: 'https://www.alibabacloud.com/help/en/model-studio/',
     capabilities: ['text'],
     defaultTextModel: 'qwen-plus',
   },
@@ -182,7 +183,7 @@ export const AI_VENDOR_PRESETS: AiVendorPreset[] = [
     base_url: 'https://open.bigmodel.cn/api/paas/v4',
     docs_url: 'https://docs.bigmodel.cn/',
     capabilities: ['text'],
-    defaultTextModel: 'glm-4-flash',
+    defaultTextModel: 'glm-5.3-flash',
   },
   {
     id: 'siliconflow',
@@ -218,7 +219,7 @@ export const AI_VENDOR_PRESETS: AiVendorPreset[] = [
     base_url: 'https://api.x.ai/v1',
     docs_url: 'https://docs.x.ai/',
     capabilities: ['text', 'image'],
-    defaultTextModel: 'grok-3',
+    defaultTextModel: 'grok-4.7',
     defaultImageModel: 'grok-imagine-image-2.0',
   },
   {
@@ -563,44 +564,14 @@ function sharedKeyRefForPreset(
   }
 }
 
-function canonicalLegacySharedKeyRef(
-  source: Pick<AiVendorSource, 'kind' | 'base_url'>,
-): SharedAiKeyRef | null {
-  const baseUrl = (source.base_url || '').trim().replace(/\/+$/, '')
-  switch (source.kind.trim().toLowerCase()) {
-    case 'openai':
-      return !baseUrl || baseUrl === 'https://api.openai.com/v1'
-        ? 'openai'
-        : null
-    case 'openai_compatible':
-      return baseUrl === 'https://api.openai.com/v1' ? 'openai' : null
-    case 'openrouter':
-      return !baseUrl || baseUrl === 'https://openrouter.ai/api/v1'
-        ? 'openrouter'
-        : null
-    case 'gemini':
-      return !baseUrl || baseUrl === 'https://generativelanguage.googleapis.com'
-        ? 'gemini'
-        : null
-    case 'volcengine':
-      return !baseUrl || baseUrl === 'https://ark.cn-beijing.volces.com/api/v3'
-        ? 'volcengine'
-        : null
-    default:
-      return null
-  }
-}
-
 export function credentialModeForSource(
   source: Pick<
     AiVendorSource,
     'kind' | 'base_url' | 'api_key' | 'credential_mode'
   >,
 ): string {
-  const explicit = source.credential_mode?.trim()
-  if (explicit) return explicit
-  if (source.api_key?.trim()) return 'own'
-  return canonicalLegacySharedKeyRef(source) ? 'shared' : 'none'
+  // The server settles every source's mode before it stores one.
+  return source.credential_mode?.trim() || 'none'
 }
 
 export function sharedKeyRefForSource(
@@ -618,8 +589,7 @@ export function sharedKeyRefForSource(
   ) {
     return source.shared_key_ref
   }
-  if (source.credential_mode) return null
-  return canonicalLegacySharedKeyRef(source)
+  return null
 }
 
 export function apiFormatForSource(

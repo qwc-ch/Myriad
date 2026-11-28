@@ -65,6 +65,13 @@ pub struct Model {
     pub content_md: Option<String>,
     /// Server-owned body version; trigger increments when content or content_md changes.
     pub content_revision: i64,
+    /// 笔记公开地址的 slug。只有笔记有值，同一笔记源内唯一；抓来的文章保持 NULL。
+    #[sea_orm(column_type = "Text", nullable)]
+    pub slug: Option<String>,
+    /// 从别的博客搬来时原来的文章地址（规范化后的路径数组），访问会 301 到这篇。
+    /// 只有已发布的笔记有值；NULL 和空数组都表示没有。
+    #[sea_orm(column_type = "JsonBinary", nullable)]
+    pub old_paths: Option<Json>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -119,11 +126,12 @@ pub struct ItemResponse {
     // 用户状态
     pub is_read: bool,
     pub is_starred: bool,
-    pub read_progress: Option<f32>,
     /// Present when this response includes an authoritative user-state snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_revision: Option<i64>,
     pub content_revision: i64,
+    /// 笔记公开 slug。抓来的文章为 null。
+    pub slug: Option<String>,
     // AI 功能状态
     /// 是否已生成 AI 注释
     #[serde(default)]
@@ -142,7 +150,6 @@ impl ItemResponse {
         source_icon: Option<String>,
         is_read: bool,
         is_starred: bool,
-        read_progress: Option<f32>,
         has_ai_annotations: bool,
         has_ai_podcast: bool,
     ) -> Self {
@@ -170,9 +177,9 @@ impl ItemResponse {
             fulltext_fetched: m.fulltext_fetched,
             topic: m.topic,
             content_revision: m.content_revision,
+            slug: m.slug,
             is_read,
             is_starred,
-            read_progress,
             state_revision: None,
             has_ai_annotations,
             has_ai_podcast,
@@ -335,6 +342,7 @@ pub fn preview_query(query: sea_orm::Select<Entity>) -> sea_orm::Select<Entity> 
             Column::FulltextFetched,
             Column::Topic,
             Column::ContentRevision,
+            Column::Slug,
         ])
         .column_as(
             Expr::cust(preview_summary_sql("\"phantasi_items\".\"summary\"")),
@@ -379,6 +387,7 @@ mod preview_tests {
         assert!(sql.contains("\"phantasi_items\".\"summary\""));
         assert!(sql.contains("LEFT(\"phantasi_items\".\"summary\", 2048) AS \"summary\""));
         assert!(sql.contains("\"phantasi_items\".\"content_revision\""));
+        assert!(sql.contains("\"phantasi_items\".\"slug\""));
     }
 
     #[test]
@@ -468,6 +477,8 @@ mod preview_tests {
             fulltext_fetched: false,
             topic: None,
             content_revision: 1,
+            slug: None,
+            old_paths: None,
         };
         let (page, next) = split_list_page(vec![row(1), row(2), row(3)], 2);
         assert_eq!(
@@ -496,24 +507,18 @@ mod preview_tests {
             video_url: None,
             enclosures: None,
             categories: None,
-            published_at: chrono::Utc::now().into(),
-            fetched_at: chrono::Utc::now().into(),
+            published_at: crate::clock::now().into(),
+            fetched_at: crate::clock::now().into(),
             word_count: Some(1),
             reading_time: Some(1),
             fulltext_fetched: true,
             topic: None,
             content_revision: 3,
+            slug: None,
+            old_paths: None,
         };
-        let mut item = ItemResponse::from_model_with_ai(
-            model,
-            None,
-            None,
-            true,
-            true,
-            Some(42.0),
-            false,
-            false,
-        );
+        let mut item =
+            ItemResponse::from_model_with_ai(model, None, None, true, true, false, false);
         assert!(
             serde_json::to_value(&item)
                 .unwrap()
@@ -536,7 +541,7 @@ mod preview_tests {
         assert_eq!(preview[0]["content_revision"], 3);
         assert_eq!(detail["content_revision"], 3);
         assert_eq!(preview[0]["is_starred"], true);
-        assert_eq!(preview[0]["read_progress"], 42.0);
+        assert!(preview[0].get("read_progress").is_none());
         assert_eq!(detail["state_revision"], 9);
         assert_eq!(preview[0]["state_revision"], 9);
     }

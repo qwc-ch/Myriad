@@ -1,7 +1,7 @@
 //! 语音服务 API
 //!
 //! 提供 TTS（文本转语音）和 ASR（语音转文本）的 HTTP API。
-//! 探测/单条 TTS 走 `configured_provider`（`speech_source` 优先，否则 `speech_provider`）。
+//! 探测/单条 TTS 走 `configured_provider`（`speech_source`，留空是出厂的腾讯云）。
 //! batch 播客路径固定 `TencentSpeechService`。
 
 use crate::middleware::auth::Claims;
@@ -15,6 +15,7 @@ use axum::{
 use sea_orm::DatabaseConnection;
 
 use crate::services::data_paths::paths;
+use crate::services::standalone_tts::{INVALID_TTS_CODEC_MESSAGE, validate_tts_codec};
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -43,6 +44,15 @@ pub fn create_speech_routes(app_state: crate::state::AppState) -> Router<crate::
         .route("/asr", post(speech_to_text))
         // 服务状态
         .route("/status", get(get_speech_status))
+        // 她的原声：一轮回复的声音流，按面板自己生成的令牌配对
+        .route("/voice/{token}", get(voice_stream))
+        // Omni 模式下她听：录音交给 Omni 写下来，原声留给这一轮
+        .route(
+            "/omni/hear",
+            post(omni_hear).layer(axum::extract::DefaultBodyLimit::max(
+                crate::services::omni_voice::HEARD_MAX_BASE64 + 64 * 1024,
+            )),
+        )
         // 设置页可用性测试（TTS + 可选 ASR）
         .route("/test", post(test_speech_service))
         .route("/convo/start", post(start_convo_session))
@@ -349,6 +359,10 @@ pub struct SpeechStatusResponse {
     pub convo_enabled: bool,
     /// 人设开口朗读。人设未生效或开关关着时为 false。
     pub persona_speech_enabled: bool,
+    /// `omni`：她的声音整套是 Omni——听原声（`/omni/hear`）、边想边说（声音走
+    /// `/voice/{token}`）；否则 `tts`（实时对话是否走声网看 `convo_enabled`）。
+    /// 只在 Omni 真能用时才是 `omni`。
+    pub persona_voice: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -433,7 +447,7 @@ pub async fn text_to_speech(
     {
         Ok(response) => (StatusCode::OK, Json(response)),
         Err(msg) => {
-            let status = if msg.contains("empty") {
+            let status = if msg.contains("empty") || msg == INVALID_TTS_CODEC_MESSAGE {
                 StatusCode::BAD_REQUEST
             } else if msg.contains("too long") {
                 StatusCode::BAD_REQUEST
@@ -518,6 +532,19 @@ async fn batch_text_to_speech_inner(request: BatchTtsApiRequest) -> impl IntoRes
     }
 
     let codec = request.codec.as_deref().unwrap_or("mp3");
+    if let Err(error) = validate_tts_codec(codec) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(BatchTtsApiResponse {
+                success: false,
+                audios: None,
+                cache_hits: 0,
+                generated: 0,
+                errors: None,
+                error: Some(error),
+            }),
+        );
+    }
     let sample_rate = request.sample_rate.unwrap_or(16000);
 
     let mut audios = Vec::new();
@@ -943,14 +970,130 @@ async fn openai_speech_to_text(request: AsrApiRequest) -> (StatusCode, Json<AsrA
     }
 }
 
+/// 她一轮回复的原声：16 位单声道 PCM，24 kHz，边说边到。令牌由要播放的面板生成，
+/// 随这一轮的请求带上（`customData.voiceOut`）；只有同一个用户能听。这一轮不出声时
+/// 流立即结束，面板回到朗读。
+///
+/// GET /api/speech/voice/{token}
+pub async fn voice_stream(
+    Extension(claims): Extension<Claims>,
+    axum::extract::Path(token): axum::extract::Path<String>,
+) -> axum::response::Response {
+    let Some(user_id) = require_speech_user_id(&claims) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let Some(receiver) = crate::services::omni_voice::voice_in(&token, user_id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    use tokio_stream::StreamExt as _;
+    let stream = tokio_stream::wrappers::UnboundedReceiverStream::new(receiver)
+        .map(Ok::<_, std::convert::Infallible>);
+    axum::response::Response::builder()
+        .header(
+            axum::http::header::CONTENT_TYPE,
+            format!(
+                "audio/L16;rate={};channels=1",
+                crate::services::omni_voice::SAMPLE_RATE
+            ),
+        )
+        .header(axum::http::header::CACHE_CONTROL, "no-store")
+        .body(axum::body::Body::from_stream(stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct OmniHearRequest {
+    /// 面板生成的令牌，随这一轮的 `customData.voiceIn` 带上。
+    pub token: String,
+    /// 录音：base64 的 WAV。
+    pub audio: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct OmniHearResponse {
+    pub success: bool,
+    /// 写下来的话：这一轮的文字（历史、想起什么都从它来）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Omni 模式下她听：一段录音由 Omni 写成文字，原声按令牌留给这一轮，让她听到的是说出来
+/// 的样子。只在 Omni 真能用时可用。
+///
+/// POST /api/speech/omni/hear
+pub async fn omni_hear(
+    Extension(claims): Extension<Claims>,
+    Json(request): Json<OmniHearRequest>,
+) -> (StatusCode, Json<OmniHearResponse>) {
+    let fail = |status: StatusCode, error: &str| {
+        (
+            status,
+            Json(OmniHearResponse {
+                success: false,
+                text: None,
+                error: Some(error.to_string()),
+            }),
+        )
+    };
+    let Some(user_id) = require_speech_user_id(&claims) else {
+        return fail(StatusCode::FORBIDDEN, "A durable user account is required");
+    };
+    let Ok(omni) = crate::GLOBAL_DYNAMIC_CONFIG
+        .read()
+        .await
+        .merope_omni_voice()
+    else {
+        return fail(StatusCode::CONFLICT, "Her voice is not Omni");
+    };
+    let audio = request.audio.trim().to_string();
+    if audio.is_empty() || audio.len() > crate::services::omni_voice::HEARD_MAX_BASE64 {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "The recording is empty or too long",
+        );
+    }
+    let text = match crate::services::ai_cost_ledger::with_site_ai_ledger(
+        user_id,
+        "speech",
+        "omni_hear",
+        crate::services::omni_voice::transcribe(&omni, &audio),
+    )
+    .await
+    {
+        Ok(text) => text,
+        Err(error) => {
+            tracing::warn!(%error, "[Voice] what was said could not be written down");
+            return fail(StatusCode::BAD_GATEWAY, "Could not hear it");
+        }
+    };
+    if !text.is_empty() && !crate::services::omni_voice::keep_heard(&request.token, user_id, audio)
+    {
+        return fail(StatusCode::BAD_REQUEST, "Invalid token");
+    }
+    (
+        StatusCode::OK,
+        Json(OmniHearResponse {
+            success: true,
+            text: Some(text),
+            error: None,
+        }),
+    )
+}
+
 /// 获取语音服务状态
 ///
 /// GET /api/speech/status
 pub async fn get_speech_status() -> impl IntoResponse {
     let probe = crate::services::speech_runtime::speech_probe().await;
     let config = crate::GLOBAL_DYNAMIC_CONFIG.read().await;
-    let convo_enabled = crate::services::agora_convo::convo_configured(&config);
+    // Which whole voice she has: Agora only when it is chosen (or, never
+    // chosen, set up), her own only when Lite can say it.
+    let mode = config.merope_voice_mode_resolved();
+    let convo_enabled = mode == "agora";
     let persona_speech_enabled = config.merope_speech_enabled_resolved();
+    let persona_voice = if mode == "omni" { "omni" } else { "tts" };
     drop(config);
     let callback_ready = super::speech_conversation::callback_url(
         &crate::oauth_url_builder::SiteConfig::get_base_url().await,
@@ -958,11 +1101,12 @@ pub async fn get_speech_status() -> impl IntoResponse {
     .is_ok();
     let convo_enabled = convo_enabled && callback_ready;
     Json(SpeechStatusResponse {
-        available: probe.available || convo_enabled,
+        available: probe.available || convo_enabled || persona_voice == "omni",
         tts_enabled: probe.tts_enabled,
         asr_enabled: probe.asr_enabled,
         convo_enabled,
         persona_speech_enabled,
+        persona_voice,
         provider: Some(probe.provider),
         error: probe.error,
     })
@@ -1002,6 +1146,19 @@ pub async fn start_convo_session(
         return (
             StatusCode::FORBIDDEN,
             Json(AppError::fail_json("Agent is unavailable")),
+        )
+            .into_response();
+    }
+    // Her voice is Agora's only in the Agora mode.
+    if crate::GLOBAL_DYNAMIC_CONFIG
+        .read()
+        .await
+        .merope_voice_mode_resolved()
+        != "agora"
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(AppError::fail_json("Voice calls do not go through Agora")),
         )
             .into_response();
     }
@@ -1184,6 +1341,27 @@ mod realtime_error_tests {
         assert_eq!(response["uid"], 42);
         assert_eq!(response["agent_uid"], 43);
         assert_eq!(response["agent_id"], "agent");
+    }
+
+    #[tokio::test]
+    async fn batch_tts_rejects_traversal_codec_before_touching_cache() {
+        let response = batch_text_to_speech_inner(BatchTtsApiRequest {
+            source_id: 1,
+            article_id: 2,
+            dialogues: vec![BatchTtsDialogue {
+                index: 0,
+                speaker: "host".into(),
+                text: "hello".into(),
+                voice_type: None,
+                speed: None,
+            }],
+            codec: Some("mp3/../../../../etc/passwd".into()),
+            sample_rate: None,
+            force_regenerate: false,
+        })
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

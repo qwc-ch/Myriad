@@ -219,10 +219,14 @@ impl ChatSession {
                 // Still writing: the run keeps what it had said. Already
                 // written: the whole reply is saved, but she was still saying it.
                 if !super::agent::turn::cancel_chat_run(user_id, &session_id, &run_id).await {
-                    if let Ok(db) = super::tapp_registry::database() {
+                    if let Ok(db) = super::process_db::database() {
                         if let Err(error) =
-                            crate::api::agent::mark_spoken_reply_cut_off(&db, &session_id, &run_id)
-                                .await
+                            crate::services::agent::sessions::mark_spoken_reply_cut_off(
+                                &db,
+                                &session_id,
+                                &run_id,
+                            )
+                            .await
                         {
                             tracing::warn!(%error, "[Agora chat] could not mark a cut-off reply");
                         }
@@ -333,7 +337,7 @@ impl CompletionRequest {
 /// performance events remain on the authenticated Agent run stream.
 pub fn completion_chunk(run_id: &str, token: Option<&str>, finished: bool) -> serde_json::Value {
     serde_json::json!({
-        "id": run_id, "object": "chat.completion.chunk", "created": chrono::Utc::now().timestamp(),
+        "id": run_id, "object": "chat.completion.chunk", "created": crate::clock::now().timestamp(),
         "model": "myriad-chat",
         "choices": [{"index": 0, "delta": token.map(|text| serde_json::json!({"content": text})).unwrap_or(serde_json::json!({})),
             "finish_reason": if finished { Some("stop") } else { None }}]

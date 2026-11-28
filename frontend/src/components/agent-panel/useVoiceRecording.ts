@@ -1,15 +1,21 @@
-import type { VoiceInputTiming } from '../../features/merope/turnTrace'
+import type { VoiceInputTiming } from '../../features/merope/events/turnTrace'
 import { useCallback, useEffect, useRef, useState } from 'react'
+import {
+  dropPendingTurnTrace,
+  stageVoiceInputTrace,
+} from '../../features/merope/events/turnTrace'
 import {
   agoraConversationActive,
   startAgoraConversation,
   stopAgoraConversation,
   subscribeAgoraStopped,
-} from '../../features/merope/speech/agoraConversation'
+} from '../../features/merope/presence/agoraConversation'
+import { noteHeardVoice } from '../../features/merope/presence/engineFace'
 import {
   isSubmittableTranscript,
   pcmToWav,
 } from '../../features/merope/speech/audioWav'
+import { BargeIn } from '../../features/merope/speech/bargeIn'
 import { getSpeechPipeline } from '../../features/merope/speech/speechPipelineHost'
 import { TranscriptionQueue } from '../../features/merope/speech/transcriptionQueue'
 import { UtteranceCapture } from '../../features/merope/speech/utteranceCapture'
@@ -17,16 +23,15 @@ import {
   getVoicePresence,
   patchVoicePresence,
 } from '../../features/merope/speech/voicePresence'
-import {
-  dropPendingTurnTrace,
-  stageVoiceInputTrace,
-} from '../../features/merope/turnTrace'
 import { getDefaultLocale } from '../../i18n/locales'
 import {
   audioToBase64,
   getSpeechStatus,
+  omniHear,
   speechToText,
+  subscribeSpeechStatus,
 } from '../../services/speechApi'
+import { safeRandomUUID } from '../../utils/uuid'
 import {
   getAgentPanelMode,
   setAgentPanelMode,
@@ -118,6 +123,14 @@ export function useVoiceRecording(
   const openingRef = useRef(false)
   const mountedRef = useRef(true)
   const utteranceStartedRef = useRef(0)
+  const interruptionRef = useRef<BargeIn | null>(null)
+  if (!interruptionRef.current) {
+    interruptionRef.current = new BargeIn({
+      hold: () => getSpeechPipeline().hold(),
+      resume: () => getSpeechPipeline().resume(),
+      cancel: () => getSpeechPipeline().cancel(),
+    })
+  }
   const onResultRef = useRef(onResult)
   onResultRef.current = onResult
   const localeRef = useRef(locale)
@@ -125,12 +138,19 @@ export function useVoiceRecording(
   const transcriptionRef = useRef<TranscriptionQueue<{
     text: string
     timing: VoiceInputTiming
+    heard?: string
+    settle?: (words: boolean) => void
   }> | null>(null)
+  /** Her voice is Omni's: she hears recordings herself (no ASR). */
+  const omniRef = useRef(false)
   if (!transcriptionRef.current) {
     transcriptionRef.current = new TranscriptionQueue({
-      onResult: ({ text, timing }) => {
-        if (!mountedRef.current || !isSubmittableTranscript(text)) return
+      onResult: ({ text, timing, heard, settle }) => {
+        const words = isSubmittableTranscript(text)
+        settle?.(words)
+        if (!mountedRef.current || !words) return
         stageVoiceInputTrace(timing)
+        if (heard) noteHeardVoice(heard, text)
         onResultRef.current(text)
       },
       onError: (error) =>
@@ -141,24 +161,45 @@ export function useVoiceRecording(
     })
   }
 
+  // Asked at mount and again whenever settings drop the cached status: the
+  // panel stays mounted, so an answer from mount would keep the mic after
+  // speech is turned off.
   useEffect(() => {
+    let asked = 0
     let disposed = false
-    getSpeechStatus()
-      .then((s) => {
-        if (disposed) return
-        const convo = !!s.convo_enabled
-        convoRtcRef.current = convo
-        setSpeechAvailable(Boolean(s.available && (s.asr_enabled || convo)))
-      })
-      .catch(() => {})
+    const load = () => {
+      const ask = ++asked
+      getSpeechStatus()
+        .then((s) => {
+          if (disposed || ask !== asked) return
+          const convo = !!s.convo_enabled
+          convoRtcRef.current = convo
+          omniRef.current = s.persona_voice === 'omni'
+          setSpeechAvailable(
+            Boolean(s.available && (s.asr_enabled || convo || omniRef.current)),
+          )
+        })
+        .catch(() => {})
+    }
+    load()
+    const stop = subscribeSpeechStatus(load)
     return () => {
       disposed = true
+      stop()
     }
   }, [])
 
   const transcribe = useCallback(
-    (pcmData: Float32Array[], sampleRate: number, startedAt: number) => {
-      if (pcmData.length === 0) return
+    (
+      pcmData: Float32Array[],
+      sampleRate: number,
+      startedAt: number,
+      settle?: (words: boolean) => void,
+    ) => {
+      if (pcmData.length === 0) {
+        settle?.(false)
+        return
+      }
       const inputEnded = performance.now()
       const engine = LOCALE_ENGINE_MAP[localeRef.current] || '16k_zh'
       transcriptionRef.current!.enqueue(async (signal) => {
@@ -167,6 +208,23 @@ export function useVoiceRecording(
         const base64Audio = await audioToBase64(wavBlob)
         signal.throwIfAborted()
         const asrStarted = performance.now()
+        if (omniRef.current) {
+          // She hears it herself: written down for the turn's words, the
+          // recording kept for her under this token.
+          const heard = safeRandomUUID()
+          const result = await omniHear(heard, base64Audio, signal)
+          return {
+            text: result.success ? (result.text?.trim() ?? '') : '',
+            heard,
+            settle,
+            timing: {
+              input_started: startedAt,
+              input_ended: inputEnded,
+              asr_started: asrStarted,
+              asr_completed: performance.now(),
+            },
+          }
+        }
         const result = await speechToText(
           {
             audio_data: base64Audio,
@@ -179,6 +237,7 @@ export function useVoiceRecording(
         const text = result.success ? (result.text?.trim() ?? '') : ''
         return {
           text,
+          settle,
           timing: {
             input_started: startedAt,
             input_ended: inputEnded,
@@ -201,17 +260,22 @@ export function useVoiceRecording(
       }
 
       const event = recorder.capture.push(frame, getVoicePresence().ttsPlaying)
+      const interruption = interruptionRef.current!
       if (event.started) {
         utteranceStartedRef.current = performance.now()
         patchVoicePresence({ userSpeaking: true })
-        getSpeechPipeline().cancel()
+        interruption.begin()
       }
+      if (event.confirmed) interruption.confirm()
       if (event.ended) patchVoicePresence({ userSpeaking: false })
+      if (event.ended && !event.utterance) interruption.dismiss()
       if (event.utterance) {
+        const settle = interruption.awaitWords()
         transcribe(
           event.utterance.pcm,
           event.utterance.sampleRate,
           utteranceStartedRef.current,
+          settle,
         )
       }
     },
@@ -232,7 +296,8 @@ export function useVoiceRecording(
       )
       const status = await getSpeechStatus()
       if (!mountedRef.current || ticket !== lifecycleRef.current) return
-      if (!status.available || !status.asr_enabled) return
+      omniRef.current = status.persona_voice === 'omni'
+      if (!status.available || !(status.asr_enabled || omniRef.current)) return
 
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
@@ -311,6 +376,7 @@ export function useVoiceRecording(
     conversationRef.current = false
     setConversation(false)
     transcriptionRef.current!.reset()
+    interruptionRef.current!.reset()
     patchVoicePresence({ listening: false, userSpeaking: false })
     if (convoRtcRef.current && fromConversation) {
       isRecordingRef.current = false
@@ -351,6 +417,7 @@ export function useVoiceRecording(
         setIsRecording(false)
       }
       transcriptionRef.current!.reset()
+      interruptionRef.current!.reset()
       const ticket = ++lifecycleRef.current
       openingRef.current = true
       try {
@@ -415,6 +482,7 @@ export function useVoiceRecording(
       lifecycleRef.current += 1
       openingRef.current = false
       transcriptionRef.current!.reset()
+      interruptionRef.current!.reset()
       if (
         agoraConversationActive() ||
         (convoRtcRef.current && conversationRef.current)

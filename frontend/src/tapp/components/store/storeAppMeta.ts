@@ -1,9 +1,9 @@
+import type { TappPermission } from '@myriad/tapp-runtime'
 import type { ReactElement } from 'react'
-import type { TappPermission } from '../../types'
 import type { IconStyle } from '../../utils/tappColors'
 import type { UnifiedAppItem } from './types'
+import { PERMISSION_LEVELS } from '@myriad/tapp-runtime'
 import { createElement } from 'react'
-import { PERMISSION_LEVELS } from '../../runtime/permissionConfig'
 import { getTappIconStyle } from '../../utils/tappColors'
 import { hasStandaloneTappIcon } from '../TappIcon'
 
@@ -118,7 +118,7 @@ export function collectAppLanguageTags(app: UnifiedAppItem): string[] {
 
 export function formatAppLanguages(tags: string[], uiLocale: string): string {
   if (tags.length === 0) return '—'
-  let displayNames: Intl.DisplayNames | null = null
+  let displayNames: Intl.DisplayNames | null
   try {
     displayNames = new Intl.DisplayNames([uiLocale], { type: 'language' })
   } catch {

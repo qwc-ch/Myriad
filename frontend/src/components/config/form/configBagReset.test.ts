@@ -32,14 +32,14 @@ function config(): Config {
         'base_url',
         'site_title',
         'proxy_url',
+        'outbound_fake_ip_ranges',
         'music_source',
         'merope_enabled',
         'analytics_enabled',
       ),
     },
-    ai_config: { config_fields: fields('gemini_model', 'qq_bot_enabled') },
+    ai_config: { config_fields: fields('ai_model', 'qq_bot_enabled') },
     tripo_config: { config_fields: fields('tripo_enabled', 'tripo_model') },
-    report_config: { config_fields: [] },
   }
 }
 function value(
@@ -60,35 +60,20 @@ describe('config bag reset ownership', () => {
     assert.deepEqual(lab.ui_config, initial.ui_config)
     const ai = resetConfigBag(initial, 'ai')!
     assert.ok(ai)
-    assert.equal(value(ai, 'ai_config', 'gemini_model'), 'gemini-3.6-flash')
+    assert.equal(value(ai, 'ai_config', 'ai_model'), 'minimax/minimax-m3')
     assert.equal(value(ai, 'ai_config', 'qq_bot_enabled'), 'custom')
     assert.equal(resetConfigBag(initial, 'agent'), undefined)
   })
   it('restores usable AI defaults and clears credentials and source selections', () => {
     const expected = {
-      provider: 'openai',
-      gemini_model: 'gemini-3.6-flash',
-      openai_model: 'minimax/minimax-m3',
-      openai_base_url: 'https://openrouter.ai/api/v1',
+      ai_model: 'minimax/minimax-m3',
       pro_enabled: 'false',
-      pro_provider: 'openai',
-      pro_gemini_model: 'gemini-3.1-pro-preview',
-      pro_openai_model: 'anthropic/claude-opus-5',
-      pro_openai_base_url: 'https://openrouter.ai/api/v1',
-      lite_enabled: 'false',
-      lite_provider: 'openai',
-      lite_gemini_model: 'gemini-3.5-flash-lite',
-      lite_openai_model: 'openai/gpt-oss-20b:free',
-      lite_openai_base_url: 'https://openrouter.ai/api/v1',
-      ai_image_provider: 'openrouter',
-      ai_image_model: 'openai/gpt-image-2',
-      ai_image_openai_base_url: 'https://api.openai.com/v1',
-      ai_image_volcengine_base_url: 'https://ark.cn-beijing.volces.com/api/v3',
-      tencent_region: 'ap-guangzhou',
-      speech_provider: 'tencent',
-      speech_openai_base_url: 'https://api.openai.com/v1',
-      provider_openai_base_url: 'https://api.openai.com/v1',
-      provider_volcengine_base_url: 'https://ark.cn-beijing.volces.com/api/v3',
+      pro_ai_model: 'anthropic/claude-opus-5.5',
+      lite_ai_model: '',
+      aux_ai_source: '',
+      aux_judge_model: '',
+      aux_embedding_model: '',
+      ai_image_model: 'openai/gpt-image-2.5-sunburst',
       ai_vendor_sources: '[]',
       ai_source: '',
       lite_ai_source: '',
@@ -98,11 +83,6 @@ describe('config bag reset ownership', () => {
       speech_stt_model: '',
       speech_tts_model: '',
       speech_tts_voice: '',
-      gemini_api_key: '',
-      openai_api_key: '',
-      pro_openai_api_key: '',
-      lite_gemini_api_key: '',
-      tencent_secret_key: '',
       provider_openrouter_api_key: '',
     }
     const initial = config()
@@ -129,11 +109,20 @@ describe('config bag reset ownership', () => {
     assert.ok(reset)
     assert.equal(value(reset, 'ui_config', 'base_url'), 'custom')
     assert.equal(value(reset, 'ui_config', 'merope_enabled'), 'custom')
+    assert.equal(value(reset, 'ui_config', 'outbound_fake_ip_ranges'), '')
     assert.equal(value(reset, 'ai_config', 'qq_bot_enabled'), 'custom')
     assert.equal(reset.platforms[0].enabled, false)
     assert.equal(reset.platforms[0].config_fields[0].value, '')
     assert.equal(value(initial, 'ui_config', 'site_title'), 'custom')
     assert.equal(initial.platforms[0].enabled, true)
+  })
+  it('advanced reset clears fake-IP exceptions while other pages preserve them', () => {
+    const initial = config()
+    const advanced = resetConfigBag(initial, 'advanced')!
+    assert.equal(value(advanced, 'ui_config', 'outbound_fake_ip_ranges'), '')
+    const basic = resetConfigBag(initial, 'basic')!
+    assert.equal(value(basic, 'ui_config', 'outbound_fake_ip_ranges'), 'custom')
+    assert.equal(value(initial, 'ui_config', 'outbound_fake_ip_ranges'), 'custom')
   })
   it('actual bag arrays retain another page’s unsaved fields after page reset', async () => {
     const initial = config()

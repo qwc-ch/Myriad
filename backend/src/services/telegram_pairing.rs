@@ -1,7 +1,7 @@
 //! Telegram DM pairing entry: classify inbound text, then shared pairing I/O.
 
 use myriad_agent_rules::channel::{
-    InboundC2cText, PAIRING_REQUIRED_REPLY, PairingBindResult, PairingLookup,
+    ChannelFileRef, ChannelVoiceRef, InboundC2cText, PAIRING_REQUIRED_REPLY, PairingLookup,
     TelegramPrivateCallback, TelegramPrivateText,
 };
 use sea_orm::{DatabaseConnection, DbErr};
@@ -9,6 +9,7 @@ use tracing::warn;
 
 use crate::services::channel_pairing::{self, PrivateText, TELEGRAM};
 use crate::services::channel_platform::ChannelPlatform;
+use crate::services::channel_work::attachments::VoiceAudio;
 
 pub use crate::services::channel_pairing::{IssuedPairingCode, PairingStatus};
 
@@ -63,6 +64,27 @@ impl PrivateText for TelegramText<'_> {
         send_text(self.token, &self.event.chat_id_key(), text).await;
     }
 
+    async fn voice_audio(&self, voice: &ChannelVoiceRef) -> Result<Option<VoiceAudio>, String> {
+        let Some(file_id) = voice.source.strip_prefix("tg:") else {
+            return Ok(None);
+        };
+        let (bytes, _) =
+            crate::services::telegram_bot::download_file_bytes(self.token, file_id).await?;
+        Ok(Some(VoiceAudio {
+            bytes,
+            format: voice.format.clone(),
+        }))
+    }
+
+    async fn file_bytes(&self, file: &ChannelFileRef) -> Result<Option<Vec<u8>>, String> {
+        let Some(file_id) = file.url.strip_prefix("tg:") else {
+            return Ok(None);
+        };
+        let (bytes, _) =
+            crate::services::telegram_bot::download_file_bytes(self.token, file_id).await?;
+        Ok(Some(bytes))
+    }
+
     async fn start_work(
         &self,
         db: &DatabaseConnection,
@@ -91,7 +113,18 @@ pub async fn handle_callback(event: TelegramPrivateCallback, token: &str) {
     {
         warn!(?error, "Telegram callback ack failed");
     }
-    let Ok(db) = crate::services::tapp_registry::database() else {
+    // A button of a game they sit at: the game's, whoever they are.
+    if crate::services::channel_group::pressed(
+        crate::services::channel_platform::ChannelPlatform::Telegram,
+        &event.from_id.to_string(),
+        &event.data,
+    )
+    .await
+    .is_some()
+    {
+        return;
+    }
+    let Ok(db) = crate::services::process_db::database() else {
         warn!("Telegram callback skipped: database is not connected");
         return;
     };
@@ -137,6 +170,7 @@ mod tests {
             user_openid: "1001".into(),
             content: "帮我查天气".into(),
             images: Vec::new(),
+            ..Default::default()
         };
         let decision =
             ingest_channel_text(&event, PairingLookup::Unpaired, false, "telegram", "1001");

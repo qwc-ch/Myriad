@@ -1,7 +1,7 @@
+import type { MeropePerformanceEventDetail } from '@myriad/figure/events'
 import type { PageContent } from '../../../contexts/PageContentContext'
 import type { PerformanceDirective } from '../../../services/agent/types'
 import type { PerceptionSnapshot } from '../perception/registry'
-import type { MeropePerformanceEventDetail } from '../performanceEvents'
 
 /** Semantic only — no drivers. */
 
@@ -13,6 +13,8 @@ export interface BodyIntent {
   runId?: string
   source?: MeropePerformanceEventDetail['source']
   speechText?: string
+  /** Said in her own voice: the stream its sound is on (see `speakLine`). */
+  speechVoice?: string
   messageId?: string
   performance?: PerformanceDirective
   /** Update only a currently playing matching line */

@@ -25,7 +25,6 @@ import {
   fetchSettingsBackup,
   previewSettingsBackup,
   restoreSettingsBackup,
-  updateConfig,
 } from '../../services/configApi'
 
 import { purgeFrontendCachesAndReload } from '../../utils/frontendCachePurge'
@@ -62,7 +61,8 @@ interface AdvancedConfigSectionProps {
 }
 
 const SETTINGS_BACKUP_FORMAT = 'myriad-settings-backup'
-const MIN_SETTINGS_BACKUP_VERSION = 1
+/** v2 since 0.2.2; matches the server's floor. */
+const MIN_SETTINGS_BACKUP_VERSION = 2
 const SETTINGS_BACKUP_VERSION = 2
 
 interface ClientPreferenceDescriptor {
@@ -204,14 +204,14 @@ function isVersionedSettingsBackup(
   )
 }
 
-function isLegacyConfig(data: unknown): data is Record<string, unknown> {
+/** A settings backup this version no longer reads: valid, just too old. */
+function isOlderSettingsBackup(data: unknown): boolean {
   if (!data || typeof data !== 'object' || Array.isArray(data)) return false
-  const config = data as Record<string, unknown>
-  return Boolean(
-    config.platforms &&
-    config.ai_config &&
-    config.report_config &&
-    config.ui_config,
+  const backup = data as Record<string, unknown>
+  return (
+    backup.format === SETTINGS_BACKUP_FORMAT &&
+    typeof backup.version === 'number' &&
+    backup.version < MIN_SETTINGS_BACKUP_VERSION
   )
 }
 
@@ -327,23 +327,21 @@ export const AdvancedConfigSection: React.FC<AdvancedConfigSectionProps> = ({
       reader.onload = async (event) => {
         try {
           const data = JSON.parse(event.target?.result as string)
-          if (!isVersionedSettingsBackup(data) && !isLegacyConfig(data)) {
-            onMessage?.(t.config.importConfigInvalid, 'error')
+          if (!isVersionedSettingsBackup(data)) {
+            onMessage?.(
+              isOlderSettingsBackup(data)
+                ? t.config.importConfigTooOld
+                : t.config.importConfigInvalid,
+              'error',
+            )
             return
           }
-          if (isVersionedSettingsBackup(data)) {
-            const clientPlan = planClientPreferenceRestore(
-              data.client_preferences,
-            )
-            const backendPreview = await previewSettingsBackup(data)
-            setPendingClientRestore(clientPlan)
-            setRestorePreview(
-              combineRestorePreviews(backendPreview, clientPlan),
-            )
-          } else {
-            setPendingClientRestore(null)
-            setRestorePreview(null)
-          }
+          const clientPlan = planClientPreferenceRestore(
+            data.client_preferences,
+          )
+          const backendPreview = await previewSettingsBackup(data)
+          setPendingClientRestore(clientPlan)
+          setRestorePreview(combineRestorePreviews(backendPreview, clientPlan))
           setPendingImportData(data)
           setImportConfirmOpen(true)
         } catch {
@@ -361,20 +359,16 @@ export const AdvancedConfigSection: React.FC<AdvancedConfigSectionProps> = ({
     setImportConfirmOpen(false)
 
     try {
-      let attentionCount = 0
-      if (isVersionedSettingsBackup(pendingImportData)) {
-        const result = await restoreSettingsBackup(pendingImportData)
-        restoreClientPreferences(pendingClientRestore)
-        attentionCount =
-          result.unresolved_media.length + result.skipped_settings.length
-        // An empty notice also clears one left by an earlier restore.
-        stashRestoreNotice({
-          unresolvedMedia: result.unresolved_media,
-          skippedSettings: result.skipped_settings,
-        })
-      } else {
-        await updateConfig(pendingImportData)
-      }
+      if (!isVersionedSettingsBackup(pendingImportData)) return
+      const result = await restoreSettingsBackup(pendingImportData)
+      restoreClientPreferences(pendingClientRestore)
+      const attentionCount =
+        result.unresolved_media.length + result.skipped_settings.length
+      // An empty notice also clears one left by an earlier restore.
+      stashRestoreNotice({
+        unresolvedMedia: result.unresolved_media,
+        skippedSettings: result.skipped_settings,
+      })
       if (attentionCount > 0) {
         onMessage?.(
           format(t.config.importConfigSuccessNeedsAttention, {
@@ -538,6 +532,23 @@ export const AdvancedConfigSection: React.FC<AdvancedConfigSectionProps> = ({
             t.config.proxyBypassHint
           }
           {...bindGuide('advanced.proxyBypass', g.advanced.proxyBypass)}
+          layout="vertical"
+        />
+        <InputItem
+          itemKey="outbound_fake_ip_ranges"
+          label={t.config.outboundFakeIpRanges}
+          hint={t.config.outboundFakeIpRangesHint}
+          {...bindGuide(
+            'advanced.outboundFakeIpRanges',
+            g.advanced.outboundFakeIpRanges,
+          )}
+          value={getUiFieldValue('outbound_fake_ip_ranges')}
+          onChange={(v) =>
+            updateUiFieldValue('outbound_fake_ip_ranges', v)
+          }
+          placeholder={'198.18.0.0/15\nfdfe:dcba:9876::/48'}
+          multiline
+          rows={3}
           layout="vertical"
         />
         <InputItem

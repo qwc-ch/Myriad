@@ -4,18 +4,21 @@
 //! 要么什么都不变。调度器在每篇的发布事务里以 `FOR UPDATE SKIP LOCKED` 取下一篇到点稿件，
 //! 行锁就是认领：多实例同时到点也只有一个能拿到同一篇。
 
+use std::collections::HashSet;
+
 use chrono::{TimeZone, Utc};
 use myriad_phantasi_notes::{
-    NoteDocStatus, note_guid, note_link, render_note, validate_note,
+    NoteDocStatus, allocate_note_slug, note_guid, note_link, render_note, validate_note,
+    validate_slug,
 };
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection,
-    EntityTrait, PaginatorTrait, QueryFilter, QuerySelect, Set, Statement, TransactionTrait,
-    Value as SeaValue,
+    DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter, QuerySelect, Set, Statement,
+    TransactionTrait, Value as SeaValue,
 };
 use serde::Serialize;
 
-use crate::api::seo::PHANTASI_MINE_CATEGORY as NOTE_SOURCE_CATEGORY;
+use crate::services::public_site::PHANTASI_MINE_CATEGORY as NOTE_SOURCE_CATEGORY;
 use crate::error::HttpError;
 use crate::models::entities::{phantasi_items, phantasi_note_docs, phantasi_sources};
 use axum::{Json, http::StatusCode};
@@ -35,6 +38,140 @@ fn phantasi_store_http(context: &'static str, error: impl std::fmt::Display) -> 
         StatusCode::INTERNAL_SERVER_ERROR,
         format!("Failed to {context}"),
     )
+}
+
+fn slug_rejected() -> HttpError {
+    phantasi_http_err(
+        StatusCode::BAD_REQUEST,
+        "Slug must be 1-80 characters: a-z, 0-9, and hyphen",
+    )
+}
+
+fn slug_taken() -> HttpError {
+    phantasi_http_err(StatusCode::CONFLICT, "That slug is already used")
+}
+
+fn slug_store_err(context: &'static str, error: sea_orm::DbErr) -> HttpError {
+    if crate::federation::types::is_unique_violation(&error) {
+        slug_taken()
+    } else {
+        phantasi_store_http(context, error)
+    }
+}
+
+async fn taken_note_slugs<C: ConnectionTrait>(
+    db: &C,
+    source_id: i32,
+    except_item_id: i32,
+) -> Result<HashSet<String>, HttpError> {
+    let rows = phantasi_items::Entity::find()
+        .filter(phantasi_items::Column::SourceId.eq(source_id))
+        .filter(phantasi_items::Column::Id.ne(except_item_id))
+        .filter(phantasi_items::Column::Slug.is_not_null())
+        .select_only()
+        .column(phantasi_items::Column::Slug)
+        .into_tuple::<Option<String>>()
+        .all(db)
+        .await
+        .map_err(|error| phantasi_store_http("list note slugs", error))?;
+    Ok(rows.into_iter().flatten().collect())
+}
+
+async fn resolve_note_slug<C: ConnectionTrait>(
+    db: &C,
+    source_id: i32,
+    item_id: i32,
+    title: &str,
+    existing: Option<&str>,
+    requested: Option<&str>,
+) -> Result<String, HttpError> {
+    if let Some(raw) = requested {
+        let slug = raw.trim();
+        if validate_slug(slug).is_err() {
+            return Err(slug_rejected());
+        }
+        let taken = taken_note_slugs(db, source_id, item_id).await?;
+        if taken.contains(slug) {
+            return Err(slug_taken());
+        }
+        return Ok(slug.to_string());
+    }
+    if let Some(existing) = existing.filter(|slug| validate_slug(slug).is_ok()) {
+        return Ok(existing.to_string());
+    }
+    let taken = taken_note_slugs(db, source_id, item_id).await?;
+    Ok(allocate_note_slug(title, item_id, &taken))
+}
+
+/// 自动挑的 slug 最多挑几次：每次撞上都是另一篇刚占了它。
+const PICKED_SLUG_TRIES: usize = 8;
+
+/// 写这篇的 slug 和链接（连同 `item` 里别的改动）。写的时候撞上另一篇刚占的就再挑：
+/// 自动挑的换下一个号（人没填过它，不该看到它的 409），手填的由 `resolve_note_slug` 答 409。
+/// 每次在一个 savepoint 里写，撞了不毁掉外面的事务。
+async fn save_with_slug(
+    txn: &DatabaseTransaction,
+    item: phantasi_items::ActiveModel,
+    source_id: i32,
+    item_id: i32,
+    title: &str,
+    existing: Option<&str>,
+    requested: Option<&str>,
+) -> Result<phantasi_items::Model, HttpError> {
+    let mut tries = 0;
+    loop {
+        let slug = resolve_note_slug(txn, source_id, item_id, title, existing, requested).await?;
+        let mut active = item.clone();
+        active.link = Set(note_link(&slug));
+        active.slug = Set(Some(slug));
+        tries += 1;
+        let attempt = txn
+            .begin()
+            .await
+            .map_err(|error| phantasi_store_http("begin note slug", error))?;
+        match active.update(&attempt).await {
+            Ok(saved) => {
+                attempt
+                    .commit()
+                    .await
+                    .map_err(|error| phantasi_store_http("save note slug", error))?;
+                return Ok(saved);
+            }
+            Err(error) => {
+                attempt
+                    .rollback()
+                    .await
+                    .map_err(|error| phantasi_store_http("roll back note slug", error))?;
+                let taken = crate::federation::types::is_unique_violation(&error);
+                if !taken || tries == PICKED_SLUG_TRIES {
+                    return Err(slug_store_err("save note", error));
+                }
+            }
+        }
+    }
+}
+
+/// 站长改已发布笔记的 slug。校验失败 400，同一笔记源里已有则 409。
+pub(crate) async fn set_published_note_slug<C: ConnectionTrait>(
+    db: &C,
+    item_id: i32,
+    source_id: i32,
+    requested: &str,
+) -> Result<String, HttpError> {
+    let slug = resolve_note_slug(db, source_id, item_id, "", None, Some(requested)).await?;
+    let mut active = <phantasi_items::ActiveModel as Default>::default();
+    active.slug = Set(Some(slug.clone()));
+    active.link = Set(note_link(&slug));
+    let updated = phantasi_items::Entity::update_many()
+        .set(active)
+        .filter(phantasi_items::Column::Id.eq(item_id))
+        .exec(db)
+        .await
+        .map_err(|error| slug_store_err("save note slug", error))?;
+    if updated.rows_affected == 0 {
+        return Err(phantasi_http_err(StatusCode::NOT_FOUND, "Note not found"));
+    }
+    Ok(slug)
 }
 
 pub(crate) const NOTE_SOURCE_NAME: &str = "笔记";
@@ -81,7 +218,7 @@ async fn ensure_note_source<C: ConnectionTrait>(
         return Ok(source);
     }
 
-    let now = Utc::now();
+    let now = crate::clock::now();
     let source = phantasi_sources::ActiveModel {
         user_id: Set(user_id),
         name: Set(NOTE_SOURCE_NAME.to_string()),
@@ -127,7 +264,7 @@ async fn sync_item_count<C: ConnectionTrait>(
         .map_err(|error| phantasi_store_http("count notes", error))?;
     let mut active: phantasi_sources::ActiveModel = source.clone().into();
     active.item_count = Set(i32::try_from(count).unwrap_or(i32::MAX));
-    active.updated_at = Set(Utc::now().into());
+    active.updated_at = Set(crate::clock::now().into());
     active
         .update(db)
         .await
@@ -136,8 +273,8 @@ async fn sync_item_count<C: ConnectionTrait>(
 }
 
 /// 把一篇已经校验过的笔记写进 `phantasi_items`。有 `item_id` 就改，没有就新建。
-async fn write_published_item<C: ConnectionTrait>(
-    db: &C,
+async fn write_published_item(
+    db: &DatabaseTransaction,
     user_id: i32,
     item_id: Option<i32>,
     title: &str,
@@ -146,10 +283,11 @@ async fn write_published_item<C: ConnectionTrait>(
     image: Option<String>,
     published_at_ms: Option<i64>,
     author: Option<String>,
+    requested_slug: Option<&str>,
 ) -> Result<PublishedNote, HttpError> {
     let (rewritten_cover, rewritten_body) = crate::services::media::normalize_cited_media(
         db,
-        &crate::services::media::upgrade::configured_origins().await,
+        &crate::services::media::configured_origins().await,
         image.as_deref(),
         content_md,
     )
@@ -160,7 +298,7 @@ async fn write_published_item<C: ConnectionTrait>(
     validate_note(title, &content_md).map_err(validation_err)?;
     let source = ensure_note_source(db, user_id).await?;
     let rendered = render_note(title, &content_md);
-    let now = Utc::now();
+    let now = crate::clock::now();
     let topic = topic.filter(|value| !value.trim().is_empty());
     let cover = image
         .filter(|value| !value.trim().is_empty())
@@ -175,8 +313,17 @@ async fn write_published_item<C: ConnectionTrait>(
         if item.source_id != source.id {
             return Err(phantasi_http_err(StatusCode::NOT_FOUND, "Note not found"));
         }
+        let existing_id = item.id;
+        let current_slug = item.slug.clone();
+        // 读者看到的东西变了才算改过：博客页的 lastmod 和站点地图都取 fetched_at。
+        let changed = item.title != rendered.title
+            || item.content.as_deref() != Some(rendered.html.as_str())
+            || item.image != cover;
         let mut active: phantasi_items::ActiveModel = item.into();
-        active.title = Set(rendered.title);
+        if changed {
+            active.fetched_at = Set(now.into());
+        }
+        active.title = Set(rendered.title.clone());
         active.summary = Set(rendered.summary);
         active.content = Set(Some(rendered.html));
         active.content_md = Set(Some(content_md.to_string()));
@@ -188,10 +335,16 @@ async fn write_published_item<C: ConnectionTrait>(
         if let Some(published_at) = published_at_ms.and_then(millis_to_datetime) {
             active.published_at = Set(published_at.into());
         }
-        let item = active
-            .update(db)
-            .await
-            .map_err(|e| phantasi_store_http("save note", e))?;
+        let item = save_with_slug(
+            db,
+            active,
+            source.id,
+            existing_id,
+            &rendered.title,
+            current_slug.as_deref(),
+            requested_slug,
+        )
+        .await?;
         return Ok(PublishedNote {
             id: item.id,
             link: item.link,
@@ -221,13 +374,17 @@ async fn write_published_item<C: ConnectionTrait>(
         .insert(db)
         .await
         .map_err(|e| phantasi_store_http("save note", e))?;
-    let item_id = item.id;
-    let mut active: phantasi_items::ActiveModel = item.into();
-    active.link = Set(note_link(item_id));
-    let item = active
-        .update(db)
-        .await
-        .map_err(|e| phantasi_store_http("save note", e))?;
+    let (item_id, title) = (item.id, item.title.clone());
+    let item = save_with_slug(
+        db,
+        item.into(),
+        source.id,
+        item_id,
+        &title,
+        None,
+        requested_slug,
+    )
+    .await?;
     sync_item_count(db, &source).await?;
     Ok(PublishedNote {
         id: item.id,
@@ -241,7 +398,7 @@ async fn mark_doc_published<C: ConnectionTrait>(
     item: &PublishedNote,
     published_at_ms: Option<i64>,
 ) -> Result<phantasi_note_docs::Model, HttpError> {
-    let now = Utc::now();
+    let now = crate::clock::now();
     let published_at = published_at_ms
         .and_then(millis_to_datetime)
         .or_else(|| doc.published_at.map(|dt| dt.with_timezone(&Utc)))
@@ -287,11 +444,12 @@ async fn mark_doc_published<C: ConnectionTrait>(
 /// history. A caller that already advanced the draft in the same transaction
 /// (the editor's publish) passes the revision it started from, so that
 /// snapshot's media is bound too; otherwise it is the document's revision.
-pub async fn publish_doc_on<C: ConnectionTrait>(
-    txn: &C,
+pub async fn publish_doc_on(
+    txn: &DatabaseTransaction,
     doc: phantasi_note_docs::Model,
     published_at_ms: Option<i64>,
     history_since: i64,
+    requested_slug: Option<&str>,
 ) -> Result<(PublishedNote, phantasi_note_docs::Model), HttpError> {
     {
         let author = crate::services::note_authors::note_author_line(txn, doc.id).await?;
@@ -305,6 +463,7 @@ pub async fn publish_doc_on<C: ConnectionTrait>(
             doc.image.clone(),
             published_at_ms,
             author,
+            requested_slug,
         )
         .await?;
         let saved = mark_doc_published(txn, doc, &item, published_at_ms).await?;
@@ -314,7 +473,7 @@ pub async fn publish_doc_on<C: ConnectionTrait>(
             history_since,
             saved.image.as_deref(),
             &saved.content_md,
-            &crate::services::media::upgrade::configured_origins().await,
+            &crate::services::media::configured_origins().await,
         )
         .await
         .map_err(media_bind_http)?;
@@ -323,7 +482,7 @@ pub async fn publish_doc_on<C: ConnectionTrait>(
             item.id,
             saved.image.as_deref(),
             &saved.content_md,
-            &crate::services::media::upgrade::configured_origins().await,
+            &crate::services::media::configured_origins().await,
         )
         .await
         .map_err(media_bind_http)?;
@@ -358,7 +517,7 @@ pub async fn delete_note_with_doc(
             .all(&txn)
             .await
             .map_err(|e| phantasi_store_http("find note docs for delete", e))?;
-        for doc in docs {
+        for doc in &docs {
             crate::services::media::clear_note_doc(&txn, doc.id, Some(item_id))
                 .await
                 .map_err(media_bind_http)?;
@@ -368,7 +527,7 @@ pub async fn delete_note_with_doc(
             item_id,
             None,
             "",
-            &crate::services::media::upgrade::configured_origins().await,
+            &crate::services::media::configured_origins().await,
         )
         .await
         .map_err(media_bind_http)?;
@@ -382,14 +541,22 @@ pub async fn delete_note_with_doc(
             .await
             .map_err(|e| phantasi_store_http("delete note doc", e))?;
         sync_item_count(&txn, source).await?;
-        Ok::<_, HttpError>(())
+        Ok::<_, HttpError>(docs.iter().map(|doc| doc.id).collect::<Vec<_>>())
     }
     .await;
     match outcome {
-        Ok(()) => txn
-            .commit()
-            .await
-            .map_err(|e| phantasi_store_http("commit note delete", e)),
+        Ok(doc_ids) => {
+            txn.commit()
+                .await
+                .map_err(|e| phantasi_store_http("commit note delete", e))?;
+            // 还开着这篇的编辑器要马上退出，不然会一直重连一篇不存在的文档。
+            let hub = crate::services::note_collab::note_collab_hub();
+            for doc_id in doc_ids {
+                hub.publish_doc_deleted(doc_id);
+            }
+            crate::services::blog::request_rebuild();
+            Ok(())
+        }
         Err(error) => {
             if let Err(rollback) = txn.rollback().await {
                 tracing::warn!(error = %rollback, "note delete rollback failed");
@@ -438,7 +605,7 @@ pub async fn update_note_doc_topic(
         }
         // All published-note writers acquire article before document: publish/delete use
         // the same order. A failed revision CAS rolls back the metadata update above.
-        let now = Utc::now();
+        let now = crate::clock::now();
         let mut active = <phantasi_note_docs::ActiveModel as Default>::default();
         active.topic = Set(topic.clone());
         active.revision = Set(expected_revision + 1);
@@ -460,7 +627,7 @@ pub async fn update_note_doc_topic(
             &txn,
             doc_id,
             expected_revision,
-            &crate::services::media::upgrade::configured_origins().await,
+            &crate::services::media::configured_origins().await,
         )
         .await
         .map_err(media_bind_http)?;
@@ -476,6 +643,9 @@ pub async fn update_note_doc_topic(
             txn.commit()
                 .await
                 .map_err(|e| phantasi_store_http("commit note topic update", e))?;
+            if doc.item_id.is_some() {
+                crate::services::blog::request_rebuild();
+            }
             Ok(doc)
         }
         Err(error) => {
@@ -548,7 +718,7 @@ fn is_lock_not_available(error: &sea_orm::DbErr) -> bool {
 /// 已锁事务里退回草稿并记下 last_error，避免下一轮无限重试；409/5xx 整体回滚，稿件保持
 /// scheduled 供后续 tick 重试。
 pub async fn publish_due_note_docs(db: &DatabaseConnection) -> Result<usize, String> {
-    let cutoff = Utc::now();
+    let cutoff = crate::clock::now();
     let mut after = None;
     let mut published = 0;
     for _ in 0..MAX_DUE_NOTES_PER_TICK {
@@ -596,7 +766,7 @@ pub async fn publish_due_note_docs(db: &DatabaseConnection) -> Result<usize, Str
             }
         };
         let history_since = doc.revision;
-        let outcome = publish_doc_on(&savepoint, doc, published_at, history_since).await;
+        let outcome = publish_doc_on(&savepoint, doc, published_at, history_since, None).await;
         let committed = match outcome {
             Ok(_) => match savepoint.commit().await {
                 Ok(()) => txn.commit().await.map(|()| true),
@@ -623,7 +793,10 @@ pub async fn publish_due_note_docs(db: &DatabaseConnection) -> Result<usize, Str
             }
         };
         match committed {
-            Ok(true) => published += 1,
+            Ok(true) => {
+                published += 1;
+                crate::services::blog::request_rebuild();
+            }
             Ok(false) => {}
             Err(error) => {
                 tracing::error!(error = %error, doc_id, "failed to commit scheduled note");
@@ -642,7 +815,7 @@ async fn revert_due_doc<C: ConnectionTrait>(
     let mut active = <phantasi_note_docs::ActiveModel as Default>::default();
     active.status = Set(NoteDocStatus::Draft.as_str().to_string());
     active.last_error = Set(Some(label.to_string()));
-    active.updated_at = Set(Utc::now().into());
+    active.updated_at = Set(crate::clock::now().into());
     active.revision = Set(revision + 1);
     // A user edit, reschedule, or another publisher invalidates this worker's ownership.
     // Zero rows means the current owner decides the state; never undo their work.
@@ -667,7 +840,7 @@ pub async fn upsert_doc_for_published_item<C: ConnectionTrait>(
     image: Option<String>,
     published_at_ms: Option<i64>,
 ) -> Result<phantasi_note_docs::Model, HttpError> {
-    let now = Utc::now();
+    let now = crate::clock::now();
     let published_at = published_at_ms.and_then(millis_to_datetime);
     if let Some(existing) = phantasi_note_docs::Entity::find()
         .filter(phantasi_note_docs::Column::ItemId.eq(item.id))
@@ -724,10 +897,10 @@ pub async fn detach_note_docs_for_source<C: ConnectionTrait>(
         SET item_id = NULL,
             status = CASE WHEN d.status = 'published' THEN 'draft' ELSE d.status END,
             revision = d.revision + 1,
-            updated_at = NOW()
+            updated_at = $2::timestamptz
         WHERE d.item_id IN (SELECT id FROM phantasi_items WHERE source_id = $1)
         "#,
-        [SeaValue::Int(Some(source_id))],
+        [SeaValue::Int(Some(source_id)), crate::clock::now().into()],
     ))
     .await
     .map_err(|e| phantasi_store_http("detach note docs for source", e))?;
@@ -760,6 +933,7 @@ pub async fn write_note_with_doc(
             image.clone(),
             published_at_ms,
             None,
+            None,
         )
         .await?;
         let doc = upsert_doc_for_published_item(
@@ -783,7 +957,7 @@ pub async fn write_note_with_doc(
             doc.revision - 1,
             doc.image.as_deref(),
             &doc.content_md,
-            &crate::services::media::upgrade::configured_origins().await,
+            &crate::services::media::configured_origins().await,
         )
         .await
         .map_err(media_bind_http)?;
@@ -792,7 +966,7 @@ pub async fn write_note_with_doc(
             item.id,
             doc.image.as_deref(),
             &doc.content_md,
-            &crate::services::media::upgrade::configured_origins().await,
+            &crate::services::media::configured_origins().await,
         )
         .await
         .map_err(media_bind_http)?;
@@ -804,6 +978,7 @@ pub async fn write_note_with_doc(
             txn.commit()
                 .await
                 .map_err(|e| phantasi_store_http("commit note write", e))?;
+            crate::services::blog::request_rebuild();
             Ok(item)
         }
         Err(error) => {
@@ -848,7 +1023,7 @@ mod tests {
 
     async fn isolated_note_db() -> Option<DatabaseConnection> {
         use sea_orm::{ConnectOptions, Database};
-        let url = std::env::var("PHANTASI_TEST_DATABASE_URL").ok()?;
+        let url = crate::db::test_url(&["PHANTASI_TEST_DATABASE_URL"])?;
         let mut options = ConnectOptions::new(url);
         options
             .max_connections(1)
@@ -876,7 +1051,7 @@ mod tests {
     }
 
     async fn insert_test_source(db: &DatabaseConnection) {
-        let now = Utc::now();
+        let now = crate::clock::now();
         phantasi_sources::ActiveModel {
             user_id: Set(1),
             name: Set("Notes".into()),
@@ -898,7 +1073,7 @@ mod tests {
     }
 
     async fn insert_test_doc(db: &DatabaseConnection) -> phantasi_note_docs::Model {
-        let now = Utc::now();
+        let now = crate::clock::now();
         phantasi_note_docs::ActiveModel {
             user_id: Set(1),
             item_id: Set(None),
@@ -921,12 +1096,12 @@ mod tests {
     }
 
     async fn insert_test_item(db: &DatabaseConnection) -> phantasi_items::Model {
-        let now = Utc::now();
+        let now = crate::clock::now();
         phantasi_items::ActiveModel {
             source_id: Set(1),
             guid: Set(format!("test-note-{}", uuid::Uuid::new_v4())),
             title: Set("Published title".into()),
-            link: Set("/journal/articles/1".into()),
+            link: Set("/blog/posts/published-title/".into()),
             content: Set(Some("<p>Published body</p>".into())),
             content_md: Set(Some("Published body".into())),
             image: Set(Some("published.png".into())),
@@ -971,15 +1146,20 @@ mod tests {
     #[tokio::test]
     async fn concurrent_note_count_writes_follow_committed_item_changes() {
         use sea_orm::{ConnectOptions, Database, QuerySelect};
-        let Ok(url) = std::env::var("PHANTASI_TEST_DATABASE_URL") else {
+        let Some(url) = crate::db::test_url(&["PHANTASI_TEST_DATABASE_URL"]) else {
             return;
         };
         let admin = Database::connect(&url).await.unwrap();
-        let scope = format!("journal_count_{}", uuid::Uuid::new_v4().simple());
+        let scope = format!("note_count_{}", uuid::Uuid::new_v4().simple());
+        let turn = crate::db::SCHEMA_WORK
+            .acquire()
+            .await
+            .expect("never closed");
         admin
             .execute_unprepared(&format!("CREATE SCHEMA {scope}"))
             .await
             .unwrap();
+        drop(turn);
         let connect = || {
             let mut options = ConnectOptions::new(url.clone());
             options
@@ -1105,10 +1285,15 @@ mod tests {
         a.close().await.unwrap();
         b.close().await.unwrap();
         blocker.close().await.unwrap();
+        let turn = crate::db::SCHEMA_WORK
+            .acquire()
+            .await
+            .expect("never closed");
         admin
             .execute_unprepared(&format!("DROP SCHEMA {scope} CASCADE"))
             .await
             .unwrap();
+        drop(turn);
         assert!(
             deletion_results.0.is_ok() && deletion_results.1.is_ok(),
             "concurrent deletes must succeed: {deletion_results:?}"
@@ -1409,8 +1594,8 @@ mod tests {
             error_count: Set(0),
             item_count: Set(0),
             admin_only: Set(false),
-            created_at: Set(Utc::now().into()),
-            updated_at: Set(Utc::now().into()),
+            created_at: Set(crate::clock::now().into()),
+            updated_at: Set(crate::clock::now().into()),
             ..Default::default()
         }
         .insert(&db)
@@ -1468,7 +1653,7 @@ mod tests {
     }
 
     async fn migrated_note_db() -> Option<crate::db::IsolatedSchema> {
-        let url = std::env::var("PHANTASI_TEST_DATABASE_URL").ok()?;
+        let url = crate::db::test_url(&["PHANTASI_TEST_DATABASE_URL"])?;
         let isolated = crate::db::IsolatedSchema::migrated(&url, "note_schedule_test").await;
         isolated
             .db
@@ -1499,6 +1684,116 @@ mod tests {
                 .unwrap(),
             6
         );
+        drop(db);
+        isolated.drop().await;
+    }
+
+    /// Publishes `doc` with `requested` while another note holds the slug
+    /// `draft-title`, not committed until this one waits for it.
+    async fn publish_against_a_taken_slug(
+        db: &DatabaseConnection,
+        doc: phantasi_note_docs::Model,
+        requested: Option<&'static str>,
+    ) -> Result<(PublishedNote, phantasi_note_docs::Model), HttpError> {
+        let item = insert_test_item(db).await;
+        let holder = db.begin().await.unwrap();
+        let pid: i32 = holder
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT pg_backend_pid() AS pid",
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "pid")
+            .unwrap();
+        holder
+            .execute_unprepared(&format!(
+                "UPDATE phantasi_items SET slug = 'draft-title' WHERE id = {}",
+                item.id
+            ))
+            .await
+            .unwrap();
+        let publish = async {
+            let txn = db.begin().await.unwrap();
+            let since = doc.revision;
+            let published = publish_doc_on(&txn, doc, None, since, requested).await;
+            match &published {
+                Ok(_) => txn.commit().await.unwrap(),
+                Err(_) => txn.rollback().await.unwrap(),
+            }
+            published
+        };
+        let release = async {
+            for _ in 0..600 {
+                let waiting: i64 = db
+                    .query_one_raw(Statement::from_string(
+                        DatabaseBackend::Postgres,
+                        format!(
+                            "SELECT count(*) AS n FROM pg_stat_activity \
+                             WHERE {pid} = ANY(pg_blocking_pids(pid))"
+                        ),
+                    ))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .try_get("", "n")
+                    .unwrap();
+                if waiting > 0 {
+                    holder.commit().await.unwrap();
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            panic!("nothing waited for the slug");
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            tokio::join!(publish, release).0
+        })
+        .await
+        .expect("publishing must not hang on a taken slug")
+    }
+
+    #[tokio::test]
+    async fn a_picked_slug_taken_meanwhile_is_picked_again() {
+        let Some(isolated) = migrated_note_db().await else {
+            return;
+        };
+        let db = isolated.db.clone();
+        let doc = insert_test_doc(&db).await;
+        let (item, saved) = publish_against_a_taken_slug(&db, doc, None).await.unwrap();
+        assert_eq!(item.link, note_link("draft-title-2"));
+        assert_eq!(saved.status, "published");
+        let kept = phantasi_items::Entity::find_by_id(item.id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept.slug.as_deref(), Some("draft-title-2"));
+        assert_eq!(kept.source_id, 1);
+        drop(db);
+        isolated.drop().await;
+    }
+
+    #[tokio::test]
+    async fn a_slug_someone_chose_that_is_taken_meanwhile_is_still_a_conflict() {
+        let Some(isolated) = migrated_note_db().await else {
+            return;
+        };
+        let db = isolated.db.clone();
+        let doc = insert_test_doc(&db).await;
+        let doc_id = doc.id;
+        let refused = publish_against_a_taken_slug(&db, doc, Some("draft-title"))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(refused.0.status(), StatusCode::CONFLICT);
+        let left = phantasi_note_docs::Entity::find_by_id(doc_id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(left.status, "scheduled");
         drop(db);
         isolated.drop().await;
     }
@@ -1558,7 +1853,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let now = Utc::now();
+        let now = crate::clock::now();
         let due = insert_test_doc(&db).await;
         let invalid = insert_test_doc(&db).await;
         let mut empty_title: phantasi_note_docs::ActiveModel = invalid.clone().into();

@@ -6,29 +6,35 @@
 //! something — so it cannot drift from what actually happened, survives
 //! restarts, and needs no reset.
 //!
-//! - **Energy** follows the day (low at night) and drops with how many
+//! - **Energy** follows her own day (low near her bedtime and when woken,
+//!   slow just after she gets up) and drops with how many
 //!   different people she has been talking to lately. Five people wear her out
 //!   more than five turns with one.
-//! - **Curiosity** grows with the time since she last learned anything new
-//!   about anyone, and learning eases it.
+//! - **How long since she learned something new** (a fact about someone,
+//!   something looked up or found out, something heard): a fact, not a
+//!   score. Her everyday doings are not learning.
+//! - **How today has left her**: every push of her emotion toward anyone
+//!   since she got up, the older ones fainter (`myriad_merope::elsewhere::
+//!   own_feeling`). Not her feeling toward anyone, which stays with them:
+//!   how she is, wherever she goes next.
 //!
 //! Two different uses, kept apart:
 //! - **Mechanical knobs** the system turns from these numbers: how long she
 //!   waits between speaking up unprompted, how far recall wanders by
-//!   association, how often her mind drifts. They budget cost and intrusion.
+//!   association (narrower when she is tired or low), how often her mind
+//!   drifts. They budget cost and intrusion.
 //! - **What the model is told** is only the facts underneath ([`SelfFacts`]):
 //!   the time, how many people talked with her lately, how long since anyone
-//!   came, how long since she learned something new. How tired or curious she
-//!   is, and what that does to how she talks, is the model's judgment, never
-//!   an instruction. Scores never reach a prompt.
+//!   came, how long since she learned something new, and in words how today
+//!   has left her. How tired or curious she
+//!   is, what she does about it and how she talks, is the model's judgment,
+//!   never an instruction. Scores never reach a prompt.
 
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Timelike, Utc};
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QuerySelect};
-
-use crate::models::entities::agent_addressee_state;
+use sea_orm::DatabaseConnection;
 
 /// Energy each recent person costs at the moment they spoke.
 const FATIGUE_PER_PERSON: f64 = 12.0;
@@ -36,8 +42,6 @@ const FATIGUE_PER_PERSON: f64 = 12.0;
 const FATIGUE_TAU_H: f64 = 1.5;
 /// Only this far back counts toward either.
 const LOOKBACK_H: i64 = 24;
-/// The want to know builds over most of a day without anything new.
-const CURIOSITY_TAU_H: f64 = 6.0;
 const CACHE_FOR: Duration = Duration::from_secs(30);
 /// The shortest wait between unprompted words; tiredness only lengthens it.
 pub const BASE_PROACTIVE_COOLDOWN_SECS: i64 = 180;
@@ -53,6 +57,8 @@ pub struct SelfFacts {
     pub hours_since_anyone: Option<f64>,
     /// Since she last learned anything new about anyone; `None`: never.
     pub hours_since_learned: Option<f64>,
+    /// How today has left her, off even (0 is even); told only in words.
+    pub feeling: f64,
 }
 
 /// How far back "lately" reaches for the people count.
@@ -62,8 +68,6 @@ const RECENT_PEOPLE_H: f64 = 6.0;
 pub struct SelfState {
     /// 0–100.
     pub energy: f64,
-    /// 0–100: 0 just learned something, 100 nothing new for long.
-    pub curiosity: f64,
     pub facts: SelfFacts,
 }
 
@@ -72,18 +76,13 @@ impl SelfState {
         self.energy < 40.0
     }
 
-    pub fn curious(&self) -> bool {
-        self.curiosity >= 60.0
-    }
-
-    /// The same state, with curiosity from how long ago she last learned
-    /// something new (`None`: never).
+    /// The same state, knowing how long ago she last learned something new
+    /// (`None`: never).
     pub fn with_last_learned(self, hours_ago: Option<f64>) -> Self {
         let hours = hours_ago
             .filter(|hours| hours.is_finite() && *hours >= 0.0)
             .unwrap_or(f64::INFINITY);
         Self {
-            curiosity: 100.0 * (1.0 - (-hours / CURIOSITY_TAU_H).exp()),
             facts: SelfFacts {
                 hours_since_learned: hours.is_finite().then_some(hours),
                 ..self.facts
@@ -99,10 +98,27 @@ impl SelfState {
         (BASE_PROACTIVE_COOLDOWN_SECS as f64 * (1.0 + 3.0 * spent * spent)).round() as i64
     }
 
-    /// How far recall may wander by association, `0..=1`. Tiredness narrows
-    /// thought to what was actually said.
+    /// The same state, left by today as `feeling` (see
+    /// `myriad_merope::elsewhere::own_feeling`).
+    pub fn with_feeling(self, feeling: f64) -> Self {
+        Self {
+            facts: SelfFacts {
+                feeling: if feeling.is_finite() { feeling } else { 0.0 },
+                ..self.facts
+            },
+            ..self
+        }
+    }
+
+    /// How far recall may wander by association, `0..=1`. Tiredness and a
+    /// low mood narrow thought to what was actually said (a bad mood
+    /// narrows attention; Gasper & Clore 2002).
     pub fn recall_breadth(&self) -> f64 {
-        if self.tired() { 0.5 } else { 1.0 }
+        if self.tired() || myriad_merope::elsewhere::own_feeling_is_low(self.facts.feeling) {
+            0.5
+        } else {
+            1.0
+        }
     }
 
     /// The facts for a decision model, which judges for itself.
@@ -113,31 +129,56 @@ impl SelfState {
             people_recently: facts.people_recently,
             hours_since_anyone: facts.hours_since_anyone.map(round_tenth),
             hours_since_learned: facts.hours_since_learned.map(round_tenth),
+            today_left_you: myriad_merope::elsewhere::own_feeling_words(facts.feeling)
+                .map(str::to_string),
         }
     }
 }
 
-/// Energy at this hour of her day, before anyone has tired her.
-fn day_energy(hour: u32) -> f64 {
-    match hour {
-        0..=5 => 25.0,
-        6 => 40.0,
-        7..=8 => 55.0,
-        9..=17 => 75.0,
-        18..=21 => 65.0,
-        22 => 50.0,
-        _ => 35.0,
+/// Energy at this point of her own day, before anyone has tired her: by
+/// how long until she goes to bed and since she got up, not the clock, so
+/// it moves with her hours.
+fn day_energy(at: myriad_merope::timing::DayAt) -> f64 {
+    if at.asleep {
+        return 25.0;
+    }
+    if at.since_up < 60 {
+        return 55.0;
+    }
+    match at.until_bed {
+        0..=90 => 25.0,
+        91..=150 => 35.0,
+        151..=210 => 50.0,
+        211..=450 => 65.0,
+        _ => 75.0,
     }
 }
 
-/// `contacts` are, for each person, hours since they last talked to her.
+/// [`derive_at`] on a day of her usual hours (to bed 01:30, up 08:30).
+#[cfg(test)]
 pub fn derive(hour: u32, contacts: &[f64]) -> SelfState {
+    let minute = hour * 60;
+    let at = myriad_merope::timing::DayAt {
+        asleep: (90..510).contains(&minute),
+        since_up: (minute + 1440 - 510) % 1440,
+        until_bed: (90 + 1440 - minute) % 1440,
+    };
+    derive_at(at, hour, contacts)
+}
+
+/// `at` is where she is in her own day, `hour` the clock's; `contacts`
+/// are, for each person, hours since they last talked to her.
+pub fn derive_at(
+    at: myriad_merope::timing::DayAt,
+    hour: u32,
+    contacts: &[f64],
+) -> SelfState {
     let load: f64 = contacts
         .iter()
         .filter(|hours| hours.is_finite() && **hours >= 0.0)
         .map(|hours| (-hours / FATIGUE_TAU_H).exp())
         .sum();
-    let energy = (day_energy(hour) - FATIGUE_PER_PERSON * load).clamp(5.0, 100.0);
+    let energy = (day_energy(at) - FATIGUE_PER_PERSON * load).clamp(5.0, 100.0);
     let valid: Vec<f64> = contacts
         .iter()
         .copied()
@@ -145,7 +186,6 @@ pub fn derive(hour: u32, contacts: &[f64]) -> SelfState {
         .collect();
     SelfState {
         energy,
-        curiosity: 0.0,
         facts: SelfFacts {
             local_hour: hour,
             local_minute: 0,
@@ -155,6 +195,7 @@ pub fn derive(hour: u32, contacts: &[f64]) -> SelfState {
                 .count(),
             hours_since_anyone: valid.iter().copied().reduce(f64::min),
             hours_since_learned: None,
+            feeling: 0.0,
         },
     }
 }
@@ -167,7 +208,13 @@ static CACHE: LazyLock<Mutex<Option<(Instant, SelfState)>>> = LazyLock::new(|| M
 
 /// Her state now. Recomputed at most every half minute.
 pub async fn current(db: &DatabaseConnection) -> SelfState {
-    if let Some(state) = CACHE
+    // A recorded scene has its own world and clock: nothing from another.
+    #[cfg(test)]
+    let cached = !crate::services::channel_group::g0::on();
+    #[cfg(not(test))]
+    let cached = true;
+    if cached
+        && let Some(state) = CACHE
         .lock()
         .ok()
         .and_then(|cached| *cached)
@@ -176,7 +223,9 @@ pub async fn current(db: &DatabaseConnection) -> SelfState {
     {
         return state;
     }
-    let now = Utc::now();
+    // Her clock, as her day's is: a replayed or simulated turn reads the
+    // state of its own moment.
+    let now = super::clock::now();
     let contacts = recent_contacts(db, now).await.unwrap_or_default();
     let learned = crate::services::agent::memory::unified::last_learned_at(db)
         .await
@@ -184,10 +233,18 @@ pub async fn current(db: &DatabaseConnection) -> SelfState {
         .flatten()
         .map(|at| (now - at.with_timezone(&Utc)).num_seconds().max(0) as f64 / 3600.0);
     // Her day runs on the host clock, as the do-not-disturb window does.
-    let local = chrono::Local::now();
-    let mut state = derive(local.hour(), &contacts).with_last_learned(learned);
+    let local = super::clock::local_now();
+    let day = super::timing::her_day();
+    let pushes = pushes_since_up(db, now, day.since_up)
+        .await
+        .unwrap_or_default();
+    let mut state = derive_at(day, local.hour(), &contacts)
+        .with_last_learned(learned)
+        .with_feeling(myriad_merope::elsewhere::own_feeling(&pushes, now));
     state.facts.local_minute = local.minute();
-    if let Ok(mut cached) = CACHE.lock() {
+    if cached
+        && let Ok(mut cached) = CACHE.lock()
+    {
         *cached = Some((Instant::now(), state));
     }
     state
@@ -198,59 +255,59 @@ async fn recent_contacts(
     now: DateTime<Utc>,
 ) -> Result<Vec<f64>, sea_orm::DbErr> {
     let since = (now - chrono::Duration::hours(LOOKBACK_H)).fixed_offset();
-    let spoken: Vec<Option<chrono::DateTime<chrono::FixedOffset>>> =
-        agent_addressee_state::Entity::find()
-            .select_only()
-            .column(agent_addressee_state::Column::LastUserMessageAt)
-            .filter(agent_addressee_state::Column::LastUserMessageAt.gt(since))
-            .into_tuple()
-            .all(db)
-            .await?;
-    Ok(spoken
+    Ok(super::store::last_talked_since(db, since)
+        .await?
         .into_iter()
-        .flatten()
         .map(|at| (now - at.with_timezone(&Utc)).num_seconds().max(0) as f64 / 3600.0)
         .collect())
 }
 
-fn roughly(hours: f64) -> String {
-    if hours < 1.0 {
-        "less than an hour ago".into()
-    } else if hours < 1.5 {
-        "about an hour ago".into()
-    } else if hours < 24.0 {
-        format!("about {} hours ago", hours.round())
-    } else {
-        "more than a day ago".into()
-    }
+/// Every push of her emotion toward anyone since she got up `since_up`
+/// minutes ago: how far each change moved it. Turns that only let her
+/// settle are not pushes. What landed hard in her own time since then
+/// pushes it too (`undertone::gaps_between`); what was only fine does not.
+async fn pushes_since_up(
+    db: &DatabaseConnection,
+    now: DateTime<Utc>,
+    since_up: u32,
+) -> Result<Vec<myriad_merope::elsewhere::Push>, sea_orm::DbErr> {
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+    let since = now - chrono::Duration::minutes(i64::from(since_up));
+    let mut pushes: Vec<myriad_merope::elsewhere::Push> = db
+        .query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT at, (after->>'emotion')::float8 - (before->>'emotion')::float8 AS moved \
+             FROM agent_affect_events \
+             WHERE at >= $1 AND at <= $2 AND cause <> 'user_turn'",
+            [since.fixed_offset().into(), now.fixed_offset().into()],
+        ))
+        .await?
+        .iter()
+        .filter_map(|row| {
+            Some(myriad_merope::elsewhere::Push {
+                at: row
+                    .try_get::<chrono::DateTime<chrono::FixedOffset>>("", "at")
+                    .ok()?
+                    .with_timezone(&Utc),
+                valence: row.try_get::<f64>("", "moved").ok()?,
+            })
+        })
+        .collect();
+    let (own, _) =
+        super::undertone::gaps_between(db, since.fixed_offset(), now.fixed_offset()).await;
+    pushes.extend(own);
+    Ok(pushes)
 }
 
-/// Her own day as plain facts. What it does to her — tired, restless,
-/// curious, glad of company — is left to the model and the personality.
+/// Her own day as plain facts (`myriad_merope::speaking::format_day_section`).
+/// What it does to her — tired, restless, curious, glad of company — is left
+/// to the model and the personality.
 pub fn format_day_section(facts: &SelfFacts) -> String {
-    let mut lines = vec![format!(
-        "It is {:02}:{:02} for you.",
-        facts.local_hour, facts.local_minute
-    )];
-    lines.push(match facts.people_recently {
-        0 => "Nobody else has talked with you in the last few hours.".to_string(),
-        1 => "One person has talked with you in the last few hours.".to_string(),
-        n => format!("{n} different people have talked with you in the last few hours."),
-    });
-    if let Some(hours) = facts.hours_since_anyone.filter(|hours| *hours >= 1.0) {
-        lines.push(format!(
-            "Before this, the last time anyone came was {}.",
-            roughly(hours)
-        ));
-    }
-    lines.push(match facts.hours_since_learned {
-        Some(hours) => format!(
-            "You last learned something new about anyone {}.",
-            roughly(hours)
-        ),
-        None => "You have not learned anything new about anyone yet.".to_string(),
-    });
-    format!("## Your day\n{}", lines.join(" "))
+    myriad_merope::speaking::format_day_section(
+        facts.hours_since_anyone,
+        facts.hours_since_learned,
+        facts.feeling,
+    )
 }
 
 #[cfg(test)]
@@ -261,6 +318,27 @@ mod tests {
     fn the_night_and_many_people_tire_her() {
         assert!(derive(14, &[]).energy >= 65.0);
         assert!(derive(3, &[]).tired(), "night");
+        // Her own hours, not the clock's: still up at 00:30 an hour before
+        // bed is tired; at 09:00, two hours after getting up, she is not.
+        use myriad_merope::timing::DayAt;
+        let up_late = DayAt {
+            asleep: false,
+            since_up: 16 * 60,
+            until_bed: 60,
+        };
+        assert!(derive_at(up_late, 0, &[]).tired());
+        let morning = DayAt {
+            asleep: false,
+            since_up: 120,
+            until_bed: 16 * 60,
+        };
+        assert_eq!(derive_at(morning, 9, &[]).energy, 75.0);
+        let woken = DayAt {
+            asleep: true,
+            since_up: 20 * 60,
+            until_bed: 22 * 60,
+        };
+        assert!(derive_at(woken, 9, &[]).tired(), "woken before she gets up");
         let one = derive(14, &[0.1]);
         assert!(!one.tired());
         let crowd = derive(14, &[0.1, 0.2, 0.2, 0.3, 0.5]);
@@ -300,14 +378,9 @@ mod tests {
     }
 
     #[test]
-    fn nothing_new_for_long_makes_her_curious_and_learning_eases_it() {
+    fn how_long_since_she_learned_something_is_a_fact_not_a_score() {
         let base = derive(14, &[]);
-        assert!(
-            base.with_last_learned(None).curious(),
-            "never learned anything"
-        );
-        assert!(base.with_last_learned(Some(10.0)).curious());
-        assert!(!base.with_last_learned(Some(0.5)).curious());
+        assert_eq!(base.with_last_learned(None).facts.hours_since_learned, None);
         assert_eq!(
             base.with_last_learned(Some(12.04))
                 .facts_view()
@@ -320,8 +393,13 @@ mod tests {
     fn the_model_is_told_facts_not_how_to_feel() {
         let night = derive(2, &[0.2, 0.5, 1.0, 3.0, 7.0]).with_last_learned(Some(9.2));
         let day = format_day_section(&night.facts);
-        assert!(day.starts_with("## Your day\nIt is 02:00 for you."));
-        assert!(day.contains("4 different people have talked with you"));
+        // The clock is in the Now section, on every turn.
+        assert!(day.starts_with("## Your day\n"));
+        assert!(!day.contains("02:00"));
+        assert!(
+            !day.contains("people"),
+            "how many, in the talks since she got up"
+        );
         assert!(day.contains("about 9 hours ago"));
         for verdict in ["tired", "energy", "shorter", "lonely", "curious", "glad"] {
             assert!(
@@ -330,12 +408,100 @@ mod tests {
             );
         }
         let quiet = format_day_section(&derive(14, &[7.0]).facts);
-        assert!(quiet.contains("Nobody else has talked with you"));
         assert!(quiet.contains("the last time anyone came was about 7 hours ago"));
         assert!(quiet.contains("have not learned anything new"));
         let view = night.facts_view();
         assert_eq!(view.local_time, "02:00");
         assert_eq!(view.people_recently, 4);
         assert_eq!(view.hours_since_anyone, Some(0.2));
+    }
+
+    #[test]
+    fn how_today_left_her_is_told_in_words_and_narrows_her_when_low() {
+        let even = derive(14, &[]);
+        assert!(!format_day_section(&even.facts).contains("left you"));
+        assert_eq!(even.facts_view().today_left_you, None);
+        assert_eq!(even.recall_breadth(), 1.0);
+        let low = even.with_feeling(-30.0);
+        assert!(
+            format_day_section(&low.facts)
+                .contains("What has happened today has left you hurting.")
+        );
+        assert_eq!(low.facts_view().today_left_you.as_deref(), Some("hurting"));
+        assert_eq!(low.recall_breadth(), 0.5, "a bad mood narrows her");
+        let glad = even.with_feeling(30.0);
+        assert_eq!(glad.recall_breadth(), 1.0);
+        assert!(
+            !format_day_section(&glad.facts).contains("30"),
+            "words, never the score"
+        );
+    }
+
+    /// The pushes are every change of her emotion toward anyone since she
+    /// got up, by how far it moved; turns that only let her settle, and
+    /// what came before she got up, are not among them.
+    #[tokio::test]
+    async fn pushes_are_every_change_toward_anyone_since_she_got_up() {
+        use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+        let Some(url) = crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"]) else {
+            return;
+        };
+        let isolated = crate::db::IsolatedSchema::migrated(&url, "her_own_feeling").await;
+        let db = isolated.db.clone();
+        let now = crate::clock::now();
+        let mut people = Vec::new();
+        for name in ["feeling-a", "feeling-b"] {
+            let id: i32 = db
+                .query_one_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "INSERT INTO users (username) VALUES ($1) RETURNING id",
+                    [name.into()],
+                ))
+                .await
+                .unwrap()
+                .unwrap()
+                .try_get("", "id")
+                .unwrap();
+            people.push(id);
+        }
+        for (user_id, minutes_ago, cause, before, after) in [
+            (people[0], 50, "user_scold", 50.0, 20.0),
+            (people[0], 45, "user_turn", 20.0, 25.0),
+            (people[1], 10, "user_appraisal", 50.0, 70.0),
+            (people[1], 600, "user_praise", 50.0, 90.0),
+        ] {
+            let affect = |emotion: f64| {
+                serde_json::json!({
+                    "mood": 50.0, "arousal": 50.0, "emotion": emotion, "emotionArousal": 50.0
+                })
+            };
+            db.execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO agent_affect_events (id, user_id, at, cause, impulse, baseline_mood, \
+                 baseline_arousal, before, after, created_at) \
+                 VALUES ($1, $2, $3, $4, '{}'::jsonb, 50, 50, $5, $6, NOW())",
+                [
+                    uuid::Uuid::new_v4().to_string().into(),
+                    user_id.into(),
+                    (now - chrono::Duration::minutes(minutes_ago))
+                        .fixed_offset()
+                        .into(),
+                    cause.into(),
+                    affect(before).into(),
+                    affect(after).into(),
+                ],
+            ))
+            .await
+            .unwrap();
+        }
+        let mut pushes: Vec<f64> = pushes_since_up(&db, now, 120)
+            .await
+            .unwrap()
+            .iter()
+            .map(|push| push.valence)
+            .collect();
+        pushes.sort_by(f64::total_cmp);
+        assert_eq!(pushes, [-30.0, 20.0]);
+        isolated.drop().await;
     }
 }

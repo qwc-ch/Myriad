@@ -1,9 +1,9 @@
 use super::super::HandlerContext;
-use crate::models::entities::{phantasi_items, phantasi_sources, phantasi_user_states};
+use crate::models::entities::{phantasi_items, phantasi_sources};
 use once_cell::sync::Lazy;
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, QuerySelect, QueryTrait, Statement,
+    ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, QueryFilter, QueryOrder,
+    QuerySelect, QueryTrait, Statement,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -969,7 +969,7 @@ pub(super) async fn execute_phantasi_items(
             "matchKind": match_kind,
             "frontendAction": {
                 "type": "phantasi_open_article",
-                "timestamp": chrono::Utc::now().timestamp_millis(),
+                "timestamp": crate::clock::now().timestamp_millis(),
                 "params": {
                     "articleId": article_id,
                     "articleLink": article_link,

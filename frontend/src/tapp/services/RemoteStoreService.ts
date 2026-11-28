@@ -1,6 +1,7 @@
-import type { TappManifest } from '../types'
+import type { TappManifest } from '@myriad/tapp-runtime'
 import type { RemoteStoreLocales } from '../utils/storeLocale'
 import type { StorePreviewDescriptor } from '../utils/storePreview'
+import { maxDeclaredAssets } from '@myriad/tapp-runtime'
 import { currentCopy, formatCurrent } from '../../i18n/localeCopy'
 import { ApiError, apiService } from '../../services/api'
 import {
@@ -16,7 +17,6 @@ import {
 } from '../utils/storePackagePaths'
 import { isStoreAppAvailable } from '../utils/storePolicy'
 import { parseStorePreview } from '../utils/storePreview'
-import { maxDeclaredAssets } from '../utils/tappPackageLimits'
 
 /** `{ success, error, data }` envelope of the store-source admin endpoints. */
 interface StoreEnvelope {
@@ -624,13 +624,9 @@ class RemoteStoreServiceImpl {
 
   /** 同一次下载共用 bust id；不复用上次会话。 */
   private newStoreDownloadSessionId(): string {
-    if (
-      typeof crypto !== 'undefined' &&
-      typeof crypto.randomUUID === 'function'
-    ) {
-      return crypto.randomUUID().replaceAll('-', '')
-    }
-    return `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`
+    // getRandomValues also works outside secure contexts, unlike randomUUID.
+    const bytes = crypto.getRandomValues(new Uint8Array(16))
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
   }
 
   /** 所有商店宿主都 bust；不靠非简单请求头。 */

@@ -19,6 +19,7 @@ import { useI18n } from '../contexts/I18nContext'
 import { useWidgetResizeObserver } from '../hooks/animation'
 import { isExlight, useAnimationLevel } from '../hooks/useAnimationLevel'
 import { useDebouncedWindowSize } from '../hooks/useSharedEventListener'
+import { dropWidgetPopups } from '../lib/widgetPopup'
 import {
   findEmptyHomeSlot,
   HOME_FREE_ROWS,
@@ -41,6 +42,7 @@ import { STICKER_WIDGET_TYPE, WidgetGridItem } from './WidgetGridItem'
 import {
   homeGridPixelHeight,
   resolveHomeGridMetrics,
+  widgetsInReadingOrder,
 } from './widgetGridMetrics'
 import { homeSlotAnchor } from './widgetGridStickerPick'
 import { coveringWidgetId, heldWidgetId } from './widgetPlacementPreview'
@@ -157,6 +159,17 @@ const WidgetGrid = forwardRef<WidgetGridHandle, WidgetGridProps>(
     })
     const { isCompact, currentWidgets, currentGridWidth, currentGridHeight } =
       metrics
+    // 编辑期间沿用进入编辑时的 DOM 顺序，退出编辑再按位置重排（见 widgetsInReadingOrder）。
+    const [frozenOrder, setFrozenOrder] = useState<string[] | null>(null)
+    if (isEditMode && frozenOrder === null) {
+      setFrozenOrder(widgetsInReadingOrder(currentWidgets).map((w) => w.id))
+    } else if (!isEditMode && frozenOrder !== null) {
+      setFrozenOrder(null)
+    }
+    const orderedWidgets = widgetsInReadingOrder(
+      currentWidgets,
+      isEditMode ? frozenOrder : null,
+    )
     const [containerWidth, setContainerWidth] = useState(0)
     const containerRef = useRef<HTMLDivElement | null>(null)
     const gridRectRef = useRef<DOMRect | null>(null)
@@ -167,7 +180,12 @@ const WidgetGrid = forwardRef<WidgetGridHandle, WidgetGridProps>(
       isFreeLayout,
     )
     const rowCountMorphing = useRowCountMorphing(currentGridHeight)
-    const { saveToHistory } = useWidgetGridHistory(isEditMode, onWidgetsChange)
+    const { saveToHistory } = useWidgetGridHistory(
+      isEditMode,
+      widgets,
+      layoutMode,
+      onWidgetsChange,
+    )
 
     const widgetTypeById = useMemo(() => {
       const map = new Map<string, WidgetType>()
@@ -262,6 +280,8 @@ const WidgetGrid = forwardRef<WidgetGridHandle, WidgetGridProps>(
       (widgetId: string) => {
         const { widgets: current, onWidgetsChange: notify } = latestRef.current
         const next = current.filter((widget) => widget.id !== widgetId)
+        // 卡没了，它的弹窗也没了来处：收回留着的一起销毁。
+        dropWidgetPopups((entry) => entry.widget.id === widgetId)
         notify?.(next)
         saveToHistory(next)
       },
@@ -438,7 +458,7 @@ const WidgetGrid = forwardRef<WidgetGridHandle, WidgetGridProps>(
                   stickerPickActive ? ' pointer-events-none' : ''
                 }`}
               >
-                {currentWidgets.map((rawWidget, index) => {
+                {orderedWidgets.map((rawWidget, index) => {
                   const widget =
                     resizingWidget?.widgetId === rawWidget.id &&
                     resizingWidget.draftSize !== rawWidget.size

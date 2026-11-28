@@ -16,6 +16,7 @@ import { SurfaceThemeApplier } from '../components/SurfaceThemeApplier'
 import { ToastContainer } from '../components/ToastContainer'
 import { TourHint } from '../components/tour/TourHint'
 import { TourOverlayHost } from '../components/tour/TourOverlayHost'
+import { WidgetPopupHost } from '../components/widgetPopup/loadWidgetPopupHost'
 
 import { API_URL } from '../config'
 import { useI18n } from '../contexts/I18nContext'
@@ -37,6 +38,10 @@ import {
   useWallpaper,
 } from '../hooks/useWallpaper'
 import {
+  isWidgetPopupHostArmed,
+  subscribeWidgetPopupHost,
+} from '../lib/widgetPopup'
+import {
   isWidgetSettingsHostArmed,
   subscribeWidgetSettingsHost,
 } from '../lib/widgetSettingsHost'
@@ -46,6 +51,7 @@ import {
   applyNavLayoutToDocument,
   getNavLayoutSnapshot,
 } from '../utils/navLayout'
+import { ensureSiteChromeCookieSync } from '../utils/siteChromeCookie'
 import {
   getColorFromCache,
   saveColorToCache,
@@ -74,6 +80,21 @@ const TappShortcutSettingsModal = lazy(() =>
     default: m.TappShortcutSettingsModal,
   })),
 )
+
+/** 首次打开小组件弹窗才拉宿主代码。 */
+function DeferredWidgetPopupHost() {
+  const armed = useSyncExternalStore(
+    subscribeWidgetPopupHost,
+    isWidgetPopupHostArmed,
+    isWidgetPopupHostArmed,
+  )
+  if (!armed) return null
+  return (
+    <Suspense fallback={null}>
+      <WidgetPopupHost />
+    </Suspense>
+  )
+}
 
 function DeferredWidgetSettingsModals() {
   const armed = useSyncExternalStore(
@@ -145,6 +166,7 @@ export function AppLayout({ children }: AppLayoutProps) {
   // 设置强调色 --cfg-accent：与 Hero adaptive 同源，随主题/壁纸重算
   useEffect(() => {
     ensureCfgAccentSync()
+    ensureSiteChromeCookieSync()
   }, [])
 
   const { loadWallpaper: loadWallpaperFromHook } = useWallpaper()
@@ -399,6 +421,7 @@ export function AppLayout({ children }: AppLayoutProps) {
       <main className="relative z-10">{children}</main>
 
       <DeferredWidgetSettingsModals />
+      <DeferredWidgetPopupHost />
 
       <TourHint />
       <SiteFooter isHomePage={location.pathname === '/'} />

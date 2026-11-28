@@ -35,12 +35,11 @@ interface ActivityChange {
 
 interface Activity {
   platform_name: string
-  event_type: 'imported' | 'updated' | 'legacy_updated' | string
+  event_type: 'imported' | 'updated' | string
   title: string
   changes: ActivityChange[]
   change_count: number
   change_date: string
-  legacy?: boolean
 }
 
 function metricLabel(metric: string | undefined, t: ShellTranslationKeys): string {
@@ -661,7 +660,7 @@ const ActivityItem = memo(
                       hasCover
                         ? undefined
                         : {
-                            color: 'var(--color-primary)',
+                            color: 'var(--cfg-accent)',
                             backgroundColor:
                               'color-mix(in srgb, var(--color-primary) 12%, transparent)',
                           }

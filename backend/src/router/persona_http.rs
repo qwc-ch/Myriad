@@ -84,13 +84,14 @@ mod tests {
             .with_state(state.clone());
         let persona = build_persona_router(state.clone()).with_state(state);
         for path in [
-            "/api/agent/process",
+            "/api/agent/process/stream",
             "/api/agent/notifications/stream",
             "/api/agent/runs/id/stream",
             "/api/speech/convo/start",
             "/api/speech/convo/chat/completions",
             "/api/merope/rig/active",
             "/api/tapp/agent/v2/interactions/id/result",
+            "/api/agent/link",
         ] {
             let request = || {
                 Request::builder()

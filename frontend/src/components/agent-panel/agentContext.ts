@@ -1,10 +1,9 @@
 export type AgentContextRoute =
-  'home' | 'library' | 'phantasi' | 'reports' | 'config' | 'tapp' | 'other'
+  'home' | 'library' | 'studio' | 'config' | 'tapp' | 'other'
 
 const ROUTE_PREFIXES: ReadonlyArray<readonly [string, AgentContextRoute]> = [
   ['/library', 'library'],
-  ['/journal', 'phantasi'],
-  ['/reports', 'reports'],
+  ['/studio', 'studio'],
   ['/config', 'config'],
   ['/tapp', 'tapp'],
 ]

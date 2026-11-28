@@ -1,6 +1,12 @@
 use serde::{Deserialize, Serialize};
 use std::env;
 
+/// The official OpenAI endpoint: a source of kind `openai` with no address
+/// of its own, and the built-in `openai` slug, go here.
+pub const OPENAI_API_BASE: &str = "https://api.openai.com/v1";
+/// The same for Volcengine Ark.
+pub const VOLCENGINE_API_BASE: &str = "https://ark.cn-beijing.volces.com/api/v3";
+
 /// AI 模型层级
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ModelTier {
@@ -97,6 +103,56 @@ impl AiVendorSource {
         )
     }
 
+    /// Give a source with no credential mode the one it always had: its own
+    /// key when it has one, else the shared key of its vendor on that vendor's
+    /// own endpoint, else none. Every writer settles a source before storing
+    /// it, so reading never has to guess.
+    pub fn settle_credential_mode(&mut self) {
+        if !self.credential_mode.trim().is_empty() {
+            return;
+        }
+        if self
+            .api_key
+            .as_deref()
+            .is_some_and(|key| !key.trim().is_empty())
+        {
+            self.credential_mode = "own".to_string();
+        } else if let Some(key_ref) = self.canonical_shared_key_ref() {
+            self.credential_mode = "shared".to_string();
+            self.shared_key_ref = Some(key_ref.to_string());
+        } else {
+            self.credential_mode = "none".to_string();
+            self.shared_key_ref = None;
+        }
+    }
+
+    fn canonical_shared_key_ref(&self) -> Option<&'static str> {
+        let kind = self.kind.trim().to_ascii_lowercase();
+        let base_url = self.base_url.trim().trim_end_matches('/');
+        match kind.as_str() {
+            "openai" if base_url.is_empty() || base_url == "https://api.openai.com/v1" => {
+                Some("openai")
+            }
+            "openai_compatible" if base_url == "https://api.openai.com/v1" => Some("openai"),
+            "openrouter" if base_url.is_empty() || base_url == "https://openrouter.ai/api/v1" => {
+                Some("openrouter")
+            }
+            "gemini"
+                if base_url.is_empty()
+                    || base_url == "https://generativelanguage.googleapis.com" =>
+            {
+                Some("gemini")
+            }
+            "volcengine"
+                if base_url.is_empty()
+                    || base_url == "https://ark.cn-beijing.volces.com/api/v3" =>
+            {
+                Some("volcengine")
+            }
+            _ => None,
+        }
+    }
+
     pub fn is_agora(&self) -> bool {
         let slug = self.slug.trim().to_ascii_lowercase();
         self.kind.trim().eq_ignore_ascii_case("agora")
@@ -104,6 +160,74 @@ impl AiVendorSource {
             || slug == "agora"
             || slug.starts_with("agora-")
     }
+}
+
+/// Lite 档作为她的原声：DashScope 的 OpenAI 兼容端点、模型与音色。
+/// 不派生 Debug：带着密钥，不该出现在任何日志里。
+#[derive(Clone)]
+pub struct OmniVoice {
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    /// 空：模型默认音色。
+    pub voice: String,
+}
+
+/// Models whose source says whether they answer typed decisions rather than
+/// chat (OpenRouter lists such a model's output as `decisions`), by model id.
+static DECISIONS_MODELS: std::sync::LazyLock<
+    std::sync::RwLock<std::collections::HashMap<String, bool>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Whether `model` answers typed decisions (TypeSafe Jev, Microsoft-Decision)
+/// rather than chat: it writes no text, so only judgments asked as questions
+/// can use it. What its source said, once asked; until then, by name.
+pub fn is_decisions_model(model: &str) -> bool {
+    let model = model.trim();
+    if let Some(known) = model_kind(model) {
+        return known;
+    }
+    model.trim_start_matches('~').starts_with("typesafe/jev")
+}
+
+/// What `model`'s source said about it, if it has been asked.
+pub fn model_kind(model: &str) -> Option<bool> {
+    DECISIONS_MODELS
+        .read()
+        .ok()
+        .and_then(|known| known.get(model.trim()).copied())
+}
+
+/// Records what `model`'s source said: whether it answers decisions.
+pub fn remember_model_kind(model: &str, decisions: bool) {
+    if let Ok(mut known) = DECISIONS_MODELS.write() {
+        known.insert(model.trim().to_owned(), decisions);
+    }
+    if let Ok(mut unsaid) = UNSAID_MODELS.write() {
+        unsaid.remove(model.trim());
+    }
+}
+
+/// Models whose source was asked what kind they are and did not say (it
+/// could not be reached in time, or answered nothing readable).
+static UNSAID_MODELS: std::sync::LazyLock<
+    std::sync::RwLock<std::collections::HashSet<String>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Records that `model`'s source was asked and did not say, until it does.
+pub fn remember_model_unsaid(model: &str) {
+    if model_kind(model).is_none()
+        && let Ok(mut unsaid) = UNSAID_MODELS.write()
+    {
+        unsaid.insert(model.trim().to_owned());
+    }
+}
+
+/// Whether `model`'s source was asked and has not said what kind it is.
+fn model_unsaid(model: &str) -> bool {
+    UNSAID_MODELS
+        .read()
+        .is_ok_and(|unsaid| unsaid.contains(model.trim()))
 }
 
 /// 解析后的 AI 配置（已根据 tier 确定具体的 provider/key/model）
@@ -319,35 +443,34 @@ impl AppConfig {
 /// 这些配置可以在运行时通过API修改
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DynamicConfig {
-    // AI 配置（标准模型）
-    pub ai_provider: String,
-    pub gemini_api_key: Option<String>,
-    pub gemini_model: String,
-    pub openai_api_key: Option<String>,
-    pub openai_model: String,
-    pub openai_base_url: String,
-    pub openai_max_tokens: i32,
-    // AI 配置（Lite 模型）
-    pub lite_enabled: bool,
-    pub lite_ai_provider: String,
-    pub lite_gemini_api_key: Option<String>,
-    pub lite_gemini_model: String,
-    pub lite_openai_api_key: Option<String>,
-    pub lite_openai_model: String,
-    pub lite_openai_base_url: String,
-    /// Optional model for Lite's small typed judgments (affect appraisal,
-    /// event decisions, memory extraction, whether to look something up),
-    /// on the same provider and credentials. Blank: Lite's own model.
-    pub lite_judge_model: String,
-    // AI 配置（Pro 模型）
+    // 文本模型：每一档是一个服务商源（slug）加一个模型名。
+    /// Standard 的服务商源。留空按出厂的 OpenRouter。
+    pub ai_source: String,
+    pub ai_model: String,
+    /// Lite 的服务商源。留空跟 Standard 用同一个。
+    pub lite_ai_source: String,
+    /// Lite 的模型。留空就不用 Lite，没有单独的开关。
+    pub lite_ai_model: String,
+    /// Optional model for small typed judgments (affect appraisal, event
+    /// decisions, memory extraction, whether to look something up, her
+    /// acting), on the judgment and embedding source. Blank: Lite's own model.
+    /// A decisions model (TypeSafe Jev) only answers typed questions: it
+    /// judges her acting, and judgments that write text stay on Lite's model.
+    pub aux_judge_model: String,
+    /// Optional embedding model on the judgment and embedding source: recall
+    /// then finds a memory by what it means, not only by its words. Blank:
+    /// words only.
+    pub aux_embedding_model: String,
+    /// Where the judgment and embedding models run, their own source apart
+    /// from Lite's (a vendor source slug): Lite can move (to DashScope, say)
+    /// while they stay where they are. Blank (never chosen): Lite's source
+    /// of now, which is also what the settings page shows chosen.
+    pub aux_ai_source: String,
+    // Pro 有开关；开着却没填模型时，Pro 的活交给 Standard。
     pub pro_enabled: bool,
-    pub pro_ai_provider: String,
-    pub pro_gemini_api_key: Option<String>,
-    pub pro_gemini_model: String,
-    pub pro_openai_api_key: Option<String>,
-    pub pro_openai_model: String,
-    pub pro_openai_base_url: String,
-    pub topic_style: String,
+    /// Pro 的服务商源。留空跟 Standard 用同一个。
+    pub pro_ai_source: String,
+    pub pro_ai_model: String,
 
     // 平台配置
     pub github_enabled: Option<bool>,
@@ -370,7 +493,7 @@ pub struct DynamicConfig {
     pub bangumi_username: Option<String>,
     pub bangumi_access_token: Option<String>,
     /// 平台展示顺序（平台名称列表，如 ["Steam", "GitHub", ...]）
-    /// 决定报告页平台卡片的出现顺序，未列出的平台按默认顺序排在最后
+    /// 决定报告舞台里平台的先后（资料库来源也按它排），未列出的平台按默认顺序排在最后
     pub platform_order: Option<Vec<String>>,
     pub bangumi_user_agent: Option<String>,
     /// X (Twitter) 平台
@@ -407,55 +530,34 @@ pub struct DynamicConfig {
     /// PSN NPSSO cookie（ca.account.sony.com 获取，服务端凭据）
     pub psn_npsso: Option<String>,
 
-    /// OpenWeather API key（落库字段）
-    pub openweather_api_key: Option<String>,
-
-    // 语音：tencent_* 为 tencent 分支凭据；speech_provider 决定出站。
-    pub tencent_secret_id: Option<String>,
-    pub tencent_secret_key: Option<String>,
-    pub tencent_region: Option<String>, // 默认 ap-guangzhou
-    /// 语音服务商字符串。出站 parse：openai/openai_compatible、openrouter、gemini、minimax；其余 tencent。
-    pub speech_provider: String,
-    /// 落库字段；语音出站不读此开关
-    pub speech_reuse_text_credentials: bool,
-    pub speech_openai_api_key: Option<String>,
-    pub speech_openai_base_url: String,
-    pub speech_openrouter_api_key: Option<String>,
     pub speech_stt_model: String,
     pub speech_tts_model: String,
     pub speech_tts_voice: String,
 
-    /// 全站共用的服务商凭据（文字 / 图片 / 语音都从这里取）
+    /// 共享密钥：服务商源选「共享」时用的 key（文字 / 图片 / 语音都从这里取）。
+    /// 地址在源上，不在这里。
     pub provider_openai_api_key: Option<String>,
-    pub provider_openai_base_url: String,
     pub provider_openrouter_api_key: Option<String>,
     pub provider_gemini_api_key: Option<String>,
     /// TinyFish Search / Fetch host secret. Search is free; the key is still required.
     #[serde(default)]
     pub provider_tinyfish_api_key: Option<String>,
     pub provider_volcengine_api_key: Option<String>,
-    pub provider_volcengine_base_url: String,
     /// 可添加的服务商源列表（OAuth providers 同款：可多家、可同 kind 多源）
     pub ai_vendor_sources: Vec<AiVendorSource>,
-    pub ai_source: String,
-    pub lite_ai_source: String,
-    pub pro_ai_source: String,
+    /// 图片走的服务商源（slug）。留空按出厂的 OpenRouter。
     pub ai_image_source: String,
+    /// 语音走的服务商源（slug）。留空按出厂的腾讯云。
     pub speech_source: String,
-
-    /// 声网 Conversational AI（实时对话通道）。默认关。
-    pub agora_convo_enabled: bool,
-    pub agora_app_id: String,
-    pub agora_app_certificate: String,
-    pub agora_customer_id: String,
-    pub agora_customer_secret: Option<String>,
-    /// 空则运行时回落到 `https://api.agora.io/cn`
-    pub agora_api_base: String,
 
     /// QQ 机器人办事通道。默认关；凭证只写，不复用 Discord OAuth。
     pub qq_bot_enabled: bool,
     pub qq_bot_app_id: String,
     pub qq_bot_app_secret: Option<String>,
+    /// 官方 QQ 机器人群聊：默认关。打开后只认白名单里的 group_openid。
+    pub qq_bot_groups_enabled: bool,
+    /// group_openid 白名单，逗号分隔（规范化后）。空：不参与任何群。
+    pub qq_bot_group_ids: String,
 
     /// Telegram 机器人办事通道。默认关；bot token 只写，不是 MTProto api_hash。
     pub telegram_bot_enabled: bool,
@@ -464,11 +566,25 @@ pub struct DynamicConfig {
     /// Discord 机器人办事通道。默认关；bot token 只写，不复用数据平台 OAuth。
     pub discord_bot_enabled: bool,
     pub discord_bot_token: Option<String>,
+    /// 群聊里是否也听见其他 bot 与 webhook 发的行。默认关；打开后只进上下文，
+    /// 不当作点名她。
+    #[serde(default)]
+    pub discord_bot_hear_other_bots: bool,
 
     /// 飞书机器人办事通道。默认关；app_secret 只写。企业自建应用 + 长连接。
     pub feishu_bot_enabled: bool,
     pub feishu_bot_app_id: String,
     pub feishu_bot_app_secret: Option<String>,
+
+    /// OneBot 11 办事通道（正向 WebSocket，对接 SnowLuma 的 wsServers）。默认关。
+    /// ws_url 是路由信息，可读回；access_token 只写。
+    pub onebot_bot_enabled: bool,
+    pub onebot_bot_ws_url: String,
+    pub onebot_bot_access_token: Option<String>,
+    /// 群聊默认关。个人 QQ 号已经在很多群里，不打开就不记录、不应答。
+    pub onebot_bot_groups_enabled: bool,
+    /// 群号白名单，逗号分隔（规范化后）。空：打开群聊时不限群。
+    pub onebot_bot_group_ids: String,
 
     // UI 配置
     pub ui_wallpaper_url: Option<String>,
@@ -481,9 +597,6 @@ pub struct DynamicConfig {
     pub ui_evocative_fps: i32,
     /// 涟漪效果 Canvas 质量（默认 0.85；后端按 f64 存储）
     pub ui_evocative_ripple_quality: f64,
-    pub ui_theme: Option<String>,
-    pub ui_primary_color: Option<String>,
-    pub ui_secondary_color: Option<String>,
 
     /// 第一方访客统计（pageview / engagement / event）是否开启；关闭后服务端拒绝采集
     pub analytics_enabled: bool,
@@ -542,22 +655,23 @@ pub struct DynamicConfig {
     pub island_show_music: bool,
     pub island_show_tapp: bool,
 
-    // AI 图片生成配置（统一服务：OpenAI 兼容 / OpenRouter / Volcengine）
-    // 分辨率由调用方（agent / tapp）在请求参数中决定，不设全局配置
-    pub ai_image_provider: String,
+    // AI 图片生成：源是 `ai_image_source`，这里是模型。分辨率由调用方
+    // （agent / tapp）在请求参数中决定，不设全局配置。
     pub ai_image_model: String,
-    pub ai_image_openai_api_key: Option<String>,
-    /// OpenAI 兼容图片接口 Base URL（如官方 /v1 或第三方代理）
-    pub ai_image_openai_base_url: String,
-    pub ai_image_openrouter_api_key: Option<String>,
-    pub ai_image_volcengine_api_key: Option<String>,
-    pub ai_image_volcengine_base_url: String,
 
     /// Merope：设定、状态、主动对话、事件开口。默认关。用户界面叫 Agent 人设。
     pub merope_enabled: bool,
 
     /// 人设形象是否开口朗读聊天回复。默认关；人设未生效时一律关。
     pub merope_speech_enabled: bool,
+    /// 她的声音是哪一整套（见 `merope_voice_mode_resolved`）：
+    /// `tts` 浏览器听写（ASR）→ Lite → 朗读（TTS）；`agora` 实时对话走声网（声网的 ASR 与
+    /// TTS，中间是 Lite），打字聊天仍是 Lite + TTS；`omni` 全由 Lite 档的 Omni 听、想、说，
+    /// 要求 Lite 档直连 DashScope（见 `merope_omni_voice`）。空：没选过，按旧行为——
+    /// 配了声网就是 `agora`，否则 `tts`。
+    pub merope_voice_mode: String,
+    /// `omni` 时她的音色：预置音色名或复刻得到的音色 id；空为模型默认。
+    pub merope_voice_voice: String,
 
     /// Agent 人设的页面形象：当前生效的 2.5D 图集包 id（sha256 hex）。
     /// None = 没有编译过的骨骼，浮动层只回退主立绘。站点级——全站一份形象。
@@ -566,6 +680,18 @@ pub struct DynamicConfig {
     /// Hugging Face token used only by the backend when invoking the remote
     /// See-through ZeroGPU Space. This is a write-only host credential.
     pub see_through_hf_token: Option<String>,
+    /// The See-through Space (`owner/name`) to decompose with; None is
+    /// Myriad's own. A Space serving `decompose` fits portraits on a canvas
+    /// of their own shape; any other pads them to a square.
+    pub see_through_space: Option<String>,
+    /// Where her portrait style recipes come from: None is this build's own;
+    /// a URL is a recipe service (`services::persona_style`), answered with
+    /// `merope_persona_token`. A URL without a token is an error, never a
+    /// quiet return to this build's own style.
+    pub merope_persona_url: Option<String>,
+    /// Bearer token for `merope_persona_url`. A write-only host credential:
+    /// only the backend's request to that service reads it.
+    pub merope_persona_token: Option<String>,
 
     // 3D 模型生成配置（独立于 AI 图片 Provider）
     pub tripo_enabled: bool,
@@ -635,12 +761,8 @@ pub struct DynamicConfig {
     pub user_perm_ai_search: bool,
     /// 3d:generate - Tripo 3D 模型生成
     pub user_perm_3d_generate: bool,
-    /// report:write - privileged，始终只限管理员；字段保留供 DB/API 兼容
-    pub user_perm_report_write: bool,
     /// network:fetch - 发起网络请求
     pub user_perm_network_fetch: bool,
-    /// media:control - basic，始终允许；字段保留供 DB/API 兼容
-    pub user_perm_media_control: bool,
     /// component:theme - 注册主题组件
     pub user_perm_component_theme: bool,
     /// shortcut:register - 注册快捷键
@@ -675,36 +797,12 @@ pub struct DynamicConfig {
     pub guest_perm_ai_image: bool,
     /// ai:search - 联网搜索（游客）
     pub guest_perm_ai_search: bool,
-    /// 3d:generate - Tripo 3D 模型生成（游客）
-    pub guest_perm_3d_generate: bool,
-    /// report:write - privileged，始终只限管理员；字段保留供 DB/API 兼容（游客）
-    pub guest_perm_report_write: bool,
     /// network:fetch - 发起网络请求（游客）
     pub guest_perm_network_fetch: bool,
-    /// media:control - basic，始终允许；字段保留供 DB/API 兼容（游客）
-    pub guest_perm_media_control: bool,
-    /// component:theme - 游客授予路径恒 false
-    pub guest_perm_component_theme: bool,
-    /// shortcut:register - 游客授予路径恒 false
-    pub guest_perm_shortcut_register: bool,
     /// event:publish - 发布事件（游客）
     pub guest_perm_event_publish: bool,
-    /// scheduler:register - 游客授予路径恒 false
-    pub guest_perm_scheduler_register: bool,
-    /// speech:tts - 游客授予路径恒 false
-    pub guest_perm_speech_tts: bool,
-    /// speech:asr - 游客授予路径恒 false
-    pub guest_perm_speech_asr: bool,
     /// storage:write - 写入 Tapp 存储（游客）
     pub guest_perm_storage_write: bool,
-    /// federation:post - 发布联邦内容（游客；联邦写路由要求持久登录主体，配置无效）
-    pub guest_perm_federation_post: bool,
-    /// federation:channel - 频道治理（游客；同上，配置无效）
-    pub guest_perm_federation_channel: bool,
-    /// federation:room - 房间治理（游客；同上，配置无效）
-    pub guest_perm_federation_room: bool,
-    /// phantasi:commentWrite - 写 Phantasi 评论（游客；路由要求登录主体，实际恒为关闭）
-    pub guest_perm_phantasi_comment_write: bool,
 
     // AI 使用限额配置（非管理员生效；管理员无限制）
     /// 普通用户每日 AI 调用次数限制（所有 AI 权限共享）
@@ -745,42 +843,39 @@ pub struct DynamicConfig {
     pub proxy_url: Option<String>,
     /// 不使用代理的域名列表（逗号分隔，如 localhost,127.0.0.1,bilibili.com）
     pub proxy_bypass: Option<String>,
+    /// 出站 SSRF 防护允许的 fake-IP DNS 网段（IPv4/IPv6 CIDR）。
+    /// 仅供宿主受信任的 fake-IP 代理使用；默认空列表，不放行非公网 IP 字面量。
+    pub outbound_fake_ip_ranges: Vec<String>,
     /// Gemini API Base URL（用于使用第三方代理服务）
     pub gemini_base_url: Option<String>,
     /// GitHub API Base URL（用于使用 GitHub 镜像服务）
     pub github_api_base_url: Option<String>,
+
+    /// 博客设置 JSON。缺字段和脏数据由 `blog_settings_from_value` 收成默认。
+    #[serde(default = "default_blog_settings_value")]
+    pub blog_settings: serde_json::Value,
+}
+
+fn default_blog_settings_value() -> serde_json::Value {
+    myriad_blog::blog_settings_to_value(&myriad_blog::BlogSettings::default())
 }
 
 impl Default for DynamicConfig {
     fn default() -> Self {
         Self {
-            // 默认使用 OpenRouter（OpenAI 兼容，provider 记为 openai + OpenRouter base_url）
-            ai_provider: "openai".to_string(),
-            gemini_api_key: None,
-            gemini_model: "gemini-3.6-flash".to_string(),
-            openai_api_key: None,
-            openai_model: "minimax/minimax-m3".to_string(),
-            openai_base_url: "https://openrouter.ai/api/v1".to_string(),
-            openai_max_tokens: 2000,
-            // Lite 默认关。
-            lite_enabled: false,
-            lite_ai_provider: "openai".to_string(),
-            lite_gemini_api_key: None,
-            lite_gemini_model: "gemini-3.5-flash-lite".to_string(),
-            lite_openai_api_key: None,
-            lite_openai_model: "openai/gpt-oss-20b:free".to_string(),
-            lite_openai_base_url: "https://openrouter.ai/api/v1".to_string(),
-            // 留空：判断也用 Lite 的模型。
-            lite_judge_model: String::new(),
-            // Pro 模型默认配置
+            // 出厂走 OpenRouter。
+            ai_source: "openrouter".to_string(),
+            ai_model: "minimax/minimax-m3".to_string(),
+            // Lite 默认不用：模型留空；源跟 Standard。
+            lite_ai_source: String::new(),
+            lite_ai_model: String::new(),
+            // 留空：判断也用 Lite 的模型，回忆只按字面。
+            aux_judge_model: String::new(),
+            aux_embedding_model: String::new(),
+            aux_ai_source: String::new(),
             pro_enabled: false,
-            pro_ai_provider: "openai".to_string(),
-            pro_gemini_api_key: None,
-            pro_gemini_model: "gemini-3.1-pro-preview".to_string(),
-            pro_openai_api_key: None,
-            pro_openai_model: "anthropic/claude-opus-5".to_string(),
-            pro_openai_base_url: "https://openrouter.ai/api/v1".to_string(),
-            topic_style: "balanced".to_string(),
+            pro_ai_source: String::new(),
+            pro_ai_model: "anthropic/claude-opus-5.5".to_string(),
 
             github_enabled: None,
             github_token: None,
@@ -818,49 +913,35 @@ impl Default for DynamicConfig {
             psn_online_id: None,
             psn_npsso: None,
 
-            openweather_api_key: None,
-
-            // 语音默认：tencent 凭据 + speech_provider=tencent
-            tencent_secret_id: None,
-            tencent_secret_key: None,
-            tencent_region: Some("ap-guangzhou".to_string()),
-            speech_provider: "tencent".to_string(),
-            speech_reuse_text_credentials: true,
-            speech_openai_api_key: None,
-            speech_openai_base_url: "https://api.openai.com/v1".to_string(),
-            speech_openrouter_api_key: None,
             speech_stt_model: String::new(),
             speech_tts_model: String::new(),
             speech_tts_voice: String::new(),
             provider_openai_api_key: None,
-            provider_openai_base_url: "https://api.openai.com/v1".to_string(),
             provider_openrouter_api_key: None,
             provider_gemini_api_key: None,
             provider_tinyfish_api_key: None,
             provider_volcengine_api_key: None,
-            provider_volcengine_base_url: "https://ark.cn-beijing.volces.com/api/v3".to_string(),
             ai_vendor_sources: Vec::new(),
-            ai_source: String::new(),
-            lite_ai_source: String::new(),
-            pro_ai_source: String::new(),
-            ai_image_source: String::new(),
-            speech_source: String::new(),
-            agora_convo_enabled: false,
-            agora_app_id: String::new(),
-            agora_app_certificate: String::new(),
-            agora_customer_id: String::new(),
-            agora_customer_secret: None,
-            agora_api_base: String::new(),
+            ai_image_source: "openrouter".to_string(),
+            speech_source: "tencent".to_string(),
             qq_bot_enabled: false,
             qq_bot_app_id: String::new(),
             qq_bot_app_secret: None,
+            qq_bot_groups_enabled: false,
+            qq_bot_group_ids: String::new(),
             telegram_bot_enabled: false,
             telegram_bot_token: None,
             discord_bot_enabled: false,
             discord_bot_token: None,
+            discord_bot_hear_other_bots: false,
             feishu_bot_enabled: false,
             feishu_bot_app_id: String::new(),
             feishu_bot_app_secret: None,
+            onebot_bot_enabled: false,
+            onebot_bot_ws_url: String::new(),
+            onebot_bot_access_token: None,
+            onebot_bot_groups_enabled: false,
+            onebot_bot_group_ids: String::new(),
 
             ui_wallpaper_url: None,
             ui_wallpaper_blur: 3,
@@ -870,9 +951,6 @@ impl Default for DynamicConfig {
             ui_evocative_ripple: false,
             ui_evocative_fps: 30,
             ui_evocative_ripple_quality: 0.85,
-            ui_theme: None,
-            ui_primary_color: None,
-            ui_secondary_color: None,
 
             analytics_enabled: true,
 
@@ -908,18 +986,16 @@ impl Default for DynamicConfig {
             island_show_music: true,
             island_show_tapp: true,
 
-            // AI 图片生成配置
-            ai_image_provider: "openrouter".to_string(),
-            ai_image_model: "openai/gpt-image-2".to_string(),
-            ai_image_openai_api_key: None,
-            ai_image_openai_base_url: "https://api.openai.com/v1".to_string(),
-            ai_image_openrouter_api_key: None,
-            ai_image_volcengine_api_key: None,
-            ai_image_volcengine_base_url: "https://ark.cn-beijing.volces.com/api/v3".to_string(),
+            ai_image_model: "openai/gpt-image-2.5-sunburst".to_string(),
             merope_enabled: false,
             merope_speech_enabled: false,
+            merope_voice_mode: String::new(),
+            merope_voice_voice: String::new(),
             agent_rig_asset_id: None,
             see_through_hf_token: None,
+            see_through_space: None,
+            merope_persona_url: None,
+            merope_persona_token: None,
             // Tripo 3D（低模 Web 角色默认预算）
             tripo_enabled: false,
             tripo_api_key: None,
@@ -962,9 +1038,7 @@ impl Default for DynamicConfig {
             user_perm_ai_image: false,
             user_perm_ai_search: false,
             user_perm_3d_generate: false,
-            user_perm_report_write: false,
             user_perm_network_fetch: false,
-            user_perm_media_control: false,
             user_perm_component_theme: false,
             user_perm_shortcut_register: false,
             user_perm_event_publish: false,
@@ -983,21 +1057,9 @@ impl Default for DynamicConfig {
             guest_perm_ai_chat: false,
             guest_perm_ai_image: false,
             guest_perm_ai_search: false,
-            guest_perm_3d_generate: false,
-            guest_perm_report_write: false,
             guest_perm_network_fetch: false,
-            guest_perm_media_control: false,
-            guest_perm_component_theme: false,
-            guest_perm_shortcut_register: false,
             guest_perm_event_publish: false,
-            guest_perm_scheduler_register: false,
-            guest_perm_speech_tts: false,
-            guest_perm_speech_asr: false,
             guest_perm_storage_write: false,
-            guest_perm_federation_post: false,
-            guest_perm_federation_channel: false,
-            guest_perm_federation_room: false,
-            guest_perm_phantasi_comment_write: false,
 
             // AI 使用限额默认值
             // 普通用户: 每日 50 次调用, 20000 tokens, 5 秒冷却
@@ -1022,8 +1084,10 @@ impl Default for DynamicConfig {
             proxy_enabled: false, // 默认关闭代理
             proxy_url: None,
             proxy_bypass: None,
+            outbound_fake_ip_ranges: Vec::new(),
             gemini_base_url: None,     // 默认使用官方 API
             github_api_base_url: None, // 默认使用官方 API
+            blog_settings: default_blog_settings_value(),
         }
     }
 }
@@ -1049,7 +1113,7 @@ impl DynamicConfig {
 
     /// 开关开着却缺 Lite。主动开口会走短句兜底，心情微调不会跑。
     pub fn merope_needs_lite(&self) -> bool {
-        self.merope_switch_on() && self.pro_enabled && !self.lite_enabled
+        self.merope_switch_on() && self.pro_enabled && !self.lite_on()
     }
 
     /// 开关开着却缺 Pro。设定引导和开关生效都要这一档。
@@ -1060,6 +1124,73 @@ impl DynamicConfig {
     /// 人设开口朗读。人设未生效时一律关。
     pub fn merope_speech_enabled_resolved(&self) -> bool {
         self.merope_enabled_resolved() && self.merope_speech_enabled
+    }
+
+    /// 给配置页看的事实：实际生效的是哪一套，与选的不同时为什么——
+    /// `tts`、`omni`，或 `tts:lite_not_dashscope` 这样带原因。页面只显示，不自己推断。
+    pub fn merope_voice_mode_effective(&self) -> String {
+        let resolved = self.merope_voice_mode_resolved();
+        let why = match self.merope_voice_mode.trim() {
+            "omni" if resolved != "omni" => self.merope_omni_voice().err(),
+            "agora" if resolved != "agora" => Some("agora_unconfigured"),
+            _ => None,
+        };
+        match why {
+            Some(why) => format!("{resolved}:{why}"),
+            None => resolved.to_string(),
+        }
+    }
+
+    /// 保存时的选择：认得的三种之一，其余一律当朗读。
+    pub fn voice_mode_choice(value: &str) -> &'static str {
+        match value.trim() {
+            "omni" => "omni",
+            "agora" => "agora",
+            _ => "tts",
+        }
+    }
+
+    /// 她的声音实际是哪一整套：选了声网却没配好，或选了 Omni 却不满足，退回 `tts`。
+    pub fn merope_voice_mode_resolved(&self) -> &'static str {
+        match self.merope_voice_mode.trim() {
+            "omni" if self.merope_omni_voice().is_ok() => "omni",
+            "agora" | "" if crate::services::agora_convo::convo_configured(self) => "agora",
+            _ => "tts",
+        }
+    }
+
+    /// 她用 Omni 原声说话时的出站：Lite 档本身（同一个源、同一个模型），
+    /// 加上音色。不满足时是为什么，给配置页和日志看。
+    pub fn merope_omni_voice(&self) -> Result<OmniVoice, &'static str> {
+        if !self.merope_speech_enabled_resolved() {
+            return Err("speech_off");
+        }
+        if self.merope_voice_mode.trim() != "omni" {
+            return Err("mode_tts");
+        }
+        let lite = self
+            .resolve_strict_lite_ai_config()
+            .ok_or("lite_unconfigured")?;
+        if !Self::is_dashscope_base(&lite.base_url) {
+            return Err("lite_not_dashscope");
+        }
+        if !lite.model.to_ascii_lowercase().contains("omni") {
+            return Err("lite_not_omni");
+        }
+        let api_key = lite
+            .api_key
+            .filter(|key| !key.trim().is_empty())
+            .ok_or("lite_no_key")?;
+        Ok(OmniVoice {
+            base_url: lite.base_url.trim_end_matches('/').to_string(),
+            api_key,
+            model: lite.model,
+            voice: self.merope_voice_voice.trim().to_string(),
+        })
+    }
+
+    pub fn is_dashscope_base(url: &str) -> bool {
+        url.to_ascii_lowercase().contains("dashscope")
     }
 
     pub fn is_openrouter_base(url: &str) -> bool {
@@ -1074,73 +1205,16 @@ impl DynamicConfig {
         })
     }
 
-    fn first_nonempty_url<'a>(candidates: impl IntoIterator<Item = &'a str>) -> String {
-        candidates
-            .into_iter()
-            .map(str::trim)
-            .find(|s| !s.is_empty())
-            .unwrap_or("")
-            .to_string()
-    }
-
     pub fn shared_openrouter_api_key(&self) -> Option<String> {
-        Self::first_nonempty_key([
-            self.provider_openrouter_api_key.clone(),
-            self.speech_openrouter_api_key.clone(),
-            self.ai_image_openrouter_api_key.clone(),
-            Self::is_openrouter_base(&self.openai_base_url)
-                .then(|| self.openai_api_key.clone())
-                .flatten(),
-            Self::is_openrouter_base(&self.lite_openai_base_url)
-                .then(|| self.lite_openai_api_key.clone())
-                .flatten(),
-            Self::is_openrouter_base(&self.pro_openai_base_url)
-                .then(|| self.pro_openai_api_key.clone())
-                .flatten(),
-        ])
+        Self::first_nonempty_key([self.provider_openrouter_api_key.clone()])
     }
 
     pub fn shared_openai_api_key(&self) -> Option<String> {
-        Self::first_nonempty_key([
-            self.provider_openai_api_key.clone(),
-            self.speech_openai_api_key.clone(),
-            self.ai_image_openai_api_key.clone(),
-            (!Self::is_openrouter_base(&self.openai_base_url))
-                .then(|| self.openai_api_key.clone())
-                .flatten(),
-            (!Self::is_openrouter_base(&self.lite_openai_base_url))
-                .then(|| self.lite_openai_api_key.clone())
-                .flatten(),
-            (!Self::is_openrouter_base(&self.pro_openai_base_url))
-                .then(|| self.pro_openai_api_key.clone())
-                .flatten(),
-        ])
-    }
-
-    pub fn shared_openai_base_url(&self) -> String {
-        let from_shared = self.provider_openai_base_url.trim();
-        if !from_shared.is_empty() && !Self::is_openrouter_base(from_shared) {
-            return from_shared.to_string();
-        }
-        for url in [
-            self.speech_openai_base_url.as_str(),
-            self.ai_image_openai_base_url.as_str(),
-            self.openai_base_url.as_str(),
-        ] {
-            if !url.trim().is_empty() && !Self::is_openrouter_base(url) {
-                return url.trim().to_string();
-            }
-        }
-        "https://api.openai.com/v1".to_string()
+        Self::first_nonempty_key([self.provider_openai_api_key.clone()])
     }
 
     pub fn shared_gemini_api_key(&self) -> Option<String> {
-        Self::first_nonempty_key([
-            self.provider_gemini_api_key.clone(),
-            self.gemini_api_key.clone(),
-            self.lite_gemini_api_key.clone(),
-            self.pro_gemini_api_key.clone(),
-        ])
+        Self::first_nonempty_key([self.provider_gemini_api_key.clone()])
     }
 
     pub fn shared_tinyfish_api_key(&self) -> Option<String> {
@@ -1154,45 +1228,20 @@ impl DynamicConfig {
 
     /// Google Search grounding 只能走 Gemini。
     ///
-    /// key 用共享 Gemini 库；模型优先当前 Standard 若本身就是 Gemini，
-    /// 否则借各档 `gemini_model`，再落到 grounding 默认型号。
+    /// key 用共享 Gemini 库；模型取第一档本身就在 Gemini 上的（Standard、
+    /// Lite、Pro），都不是就用 grounding 默认型号。
     pub fn resolve_gemini_grounding(&self) -> Option<(String, String)> {
         let api_key = self.shared_gemini_api_key()?;
-        let resolved = self.resolve_ai_config(ModelTier::Standard);
-        let model = if resolved.provider == "gemini" && !resolved.model.trim().is_empty() {
-            resolved.model
-        } else {
-            let borrowed = Self::first_nonempty_url([
-                self.gemini_model.as_str(),
-                self.lite_gemini_model.as_str(),
-                self.pro_gemini_model.as_str(),
-            ]);
-            if borrowed.is_empty() {
-                "gemini-3.6-flash".to_string()
-            } else {
-                borrowed
-            }
-        };
+        let model = [ModelTier::Standard, ModelTier::Lite, ModelTier::Pro]
+            .into_iter()
+            .map(|tier| self.resolve_ai_config(tier))
+            .find(|resolved| resolved.provider == "gemini" && !resolved.model.trim().is_empty())
+            .map_or_else(|| "gemini-3.8-flash".to_string(), |resolved| resolved.model);
         Some((api_key, model))
     }
 
     pub fn shared_volcengine_api_key(&self) -> Option<String> {
-        Self::first_nonempty_key([
-            self.provider_volcengine_api_key.clone(),
-            self.ai_image_volcengine_api_key.clone(),
-        ])
-    }
-
-    pub fn shared_volcengine_base_url(&self) -> String {
-        let url = Self::first_nonempty_url([
-            self.provider_volcengine_base_url.as_str(),
-            self.ai_image_volcengine_base_url.as_str(),
-        ]);
-        if url.is_empty() {
-            "https://ark.cn-beijing.volces.com/api/v3".to_string()
-        } else {
-            url
-        }
+        Self::first_nonempty_key([self.provider_volcengine_api_key.clone()])
     }
 
     fn shared_api_key_by_ref(&self, key_ref: &str) -> Option<String> {
@@ -1205,36 +1254,9 @@ impl DynamicConfig {
         }
     }
 
-    fn canonical_source_shared_key_ref(source: &AiVendorSource) -> Option<&'static str> {
-        let kind = source.kind.trim().to_ascii_lowercase();
-        let base_url = source.base_url.trim().trim_end_matches('/');
-        match kind.as_str() {
-            "openai" if base_url.is_empty() || base_url == "https://api.openai.com/v1" => {
-                Some("openai")
-            }
-            "openai_compatible" if base_url == "https://api.openai.com/v1" => Some("openai"),
-            "openrouter" if base_url.is_empty() || base_url == "https://openrouter.ai/api/v1" => {
-                Some("openrouter")
-            }
-            "gemini"
-                if base_url.is_empty()
-                    || base_url == "https://generativelanguage.googleapis.com" =>
-            {
-                Some("gemini")
-            }
-            "volcengine"
-                if base_url.is_empty()
-                    || base_url == "https://ark.cn-beijing.volces.com/api/v3" =>
-            {
-                Some("volcengine")
-            }
-            _ => None,
-        }
-    }
-
     /// Resolve a source credential without exposing it outside the backend.
-    /// Missing mode is the legacy shape: prefer the source key, then borrow only
-    /// from a matching vendor on its canonical endpoint.
+    /// A source without a mode resolves to nothing: every writer settles it
+    /// (`AiVendorSource::settle_credential_mode`).
     pub fn resolve_source_credential(&self, source: &AiVendorSource) -> ResolvedAiCredential {
         match source.credential_mode.trim() {
             "own" => ResolvedAiCredential {
@@ -1269,24 +1291,6 @@ impl DynamicConfig {
                 api_key: None,
                 origin: AiCredentialOrigin::None,
             },
-            "" => {
-                if let Some(api_key) = Self::nonempty_opt(source.api_key.as_ref()) {
-                    return ResolvedAiCredential {
-                        api_key: Some(api_key),
-                        origin: AiCredentialOrigin::Own,
-                    };
-                }
-                let Some(key_ref) = Self::canonical_source_shared_key_ref(source) else {
-                    return ResolvedAiCredential {
-                        api_key: None,
-                        origin: AiCredentialOrigin::None,
-                    };
-                };
-                ResolvedAiCredential {
-                    api_key: self.shared_api_key_by_ref(key_ref),
-                    origin: AiCredentialOrigin::Shared(key_ref.to_string()),
-                }
-            }
             _ => ResolvedAiCredential {
                 api_key: None,
                 origin: AiCredentialOrigin::Invalid,
@@ -1324,7 +1328,7 @@ impl DynamicConfig {
                 preset: "openai".to_string(),
                 credential_mode: "shared".to_string(),
                 shared_key_ref: Some("openai".to_string()),
-                base_url: self.shared_openai_base_url(),
+                base_url: OPENAI_API_BASE.to_string(),
                 ..AiVendorSource::default()
             });
         }
@@ -1350,84 +1354,19 @@ impl DynamicConfig {
                 preset: "volcengine".to_string(),
                 credential_mode: "shared".to_string(),
                 shared_key_ref: Some("volcengine".to_string()),
-                base_url: self.shared_volcengine_base_url(),
-                ..AiVendorSource::default()
-            });
-        }
-        let tencent_id = Self::nonempty_opt(self.tencent_secret_id.as_ref());
-        let tencent_key = Self::nonempty_opt(self.tencent_secret_key.as_ref());
-        if tencent_id.is_some() || tencent_key.is_some() {
-            sources.push(AiVendorSource {
-                slug: "tencent".to_string(),
-                kind: "tencent".to_string(),
-                display_name: "Tencent Cloud".to_string(),
-                enabled: true,
-                preset: "tencent".to_string(),
-                secret_id: tencent_id,
-                secret_key: tencent_key,
-                region: self.tencent_region.clone(),
+                base_url: VOLCENGINE_API_BASE.to_string(),
                 ..AiVendorSource::default()
             });
         }
         sources
-    }
-
-    fn synthesize_agora_source(&self) -> Option<AiVendorSource> {
-        let app_id = Self::nonempty_opt(Some(&self.agora_app_id));
-        let certificate = Self::nonempty_opt(Some(&self.agora_app_certificate));
-        let customer_id = Self::nonempty_opt(Some(&self.agora_customer_id));
-        let customer_secret = Self::nonempty_opt(self.agora_customer_secret.as_ref());
-        if app_id.is_none()
-            && certificate.is_none()
-            && customer_id.is_none()
-            && customer_secret.is_none()
-        {
-            return None;
-        }
-        Some(AiVendorSource {
-            slug: "agora".to_string(),
-            kind: "agora".to_string(),
-            display_name: "Shengwang / Agora".to_string(),
-            enabled: self.agora_convo_enabled,
-            preset: "agora".to_string(),
-            api_key: certificate,
-            secret_id: customer_id,
-            secret_key: customer_secret,
-            app_id,
-            base_url: if self.agora_api_base.trim().is_empty() {
-                "https://api.agora.io/cn".to_string()
-            } else {
-                self.agora_api_base.trim().to_string()
-            },
-            ..AiVendorSource::default()
-        })
     }
 
     pub fn effective_vendor_sources(&self) -> Vec<AiVendorSource> {
-        let mut sources = if self.ai_vendor_sources.is_empty() {
+        if self.ai_vendor_sources.is_empty() {
             self.synthesize_vendor_sources()
         } else {
             self.ai_vendor_sources.clone()
-        };
-        for source in &mut sources {
-            if source.credential_mode.trim().is_empty() {
-                if Self::nonempty_opt(source.api_key.as_ref()).is_some() {
-                    source.credential_mode = "own".to_string();
-                } else if let Some(key_ref) = Self::canonical_source_shared_key_ref(source) {
-                    source.credential_mode = "shared".to_string();
-                    source.shared_key_ref = Some(key_ref.to_string());
-                } else {
-                    source.credential_mode = "none".to_string();
-                    source.shared_key_ref = None;
-                }
-            }
         }
-        if !sources.iter().any(AiVendorSource::is_agora) {
-            if let Some(agora) = self.synthesize_agora_source() {
-                sources.push(agora);
-            }
-        }
-        sources
     }
 
     pub fn find_vendor_source(&self, slug: &str) -> Option<AiVendorSource> {
@@ -1438,16 +1377,6 @@ impl DynamicConfig {
         self.effective_vendor_sources()
             .into_iter()
             .find(|source| source.slug == slug)
-    }
-
-    fn inferred_text_source_slug(&self, provider: &str, base_url: &str) -> String {
-        if provider == "gemini" {
-            "gemini".to_string()
-        } else if Self::is_openrouter_base(base_url) {
-            "openrouter".to_string()
-        } else {
-            "openai".to_string()
-        }
     }
 
     pub fn resolve_from_vendor_source(
@@ -1492,7 +1421,7 @@ impl DynamicConfig {
                 credential_origin: credential.origin,
                 model: model.to_string(),
                 base_url: if source.base_url.trim().is_empty() {
-                    self.shared_openai_base_url()
+                    OPENAI_API_BASE.to_string()
                 } else {
                     source.base_url.trim().to_string()
                 },
@@ -1516,172 +1445,227 @@ impl DynamicConfig {
         }
     }
 
-    fn resolve_openai_compatible(&self, model: &str, selected_base: &str) -> ResolvedAiConfig {
-        if Self::is_openrouter_base(selected_base) {
-            ResolvedAiConfig {
-                provider: "openai".to_string(),
-                api_format: "openai".to_string(),
-                api_key: self.shared_openrouter_api_key(),
-                credential_origin: AiCredentialOrigin::Shared("openrouter".to_string()),
+    /// `model` on a built-in source that has no vendor source row: the
+    /// shared key of that vendor. Any other slug (a source since deleted)
+    /// resolves to nothing usable rather than to someone else's endpoint.
+    fn resolve_builtin_source(&self, slug: &str, model: &str) -> ResolvedAiConfig {
+        let shared =
+            |provider: &str, api_format: &str, api_key, key_ref: &str, base_url| ResolvedAiConfig {
+                provider: provider.to_string(),
+                api_format: api_format.to_string(),
+                api_key,
+                credential_origin: AiCredentialOrigin::Shared(key_ref.to_string()),
                 model: model.to_string(),
-                base_url: "https://openrouter.ai/api/v1".to_string(),
+                base_url,
                 source_enabled: true,
                 requires_explicit_endpoint: false,
-            }
-        } else {
-            ResolvedAiConfig {
+            };
+        match slug {
+            "openrouter" => shared(
+                "openai",
+                "openai",
+                self.shared_openrouter_api_key(),
+                "openrouter",
+                "https://openrouter.ai/api/v1".to_string(),
+            ),
+            "openai" => shared(
+                "openai",
+                "openai",
+                self.shared_openai_api_key(),
+                "openai",
+                OPENAI_API_BASE.to_string(),
+            ),
+            "gemini" => shared(
+                "gemini",
+                "gemini",
+                self.shared_gemini_api_key(),
+                "gemini",
+                String::new(),
+            ),
+            _ => ResolvedAiConfig {
                 provider: "openai".to_string(),
                 api_format: "openai".to_string(),
-                api_key: self.shared_openai_api_key(),
-                credential_origin: AiCredentialOrigin::Shared("openai".to_string()),
+                api_key: None,
+                credential_origin: AiCredentialOrigin::Invalid,
                 model: model.to_string(),
-                base_url: self.shared_openai_base_url(),
-                source_enabled: true,
-                requires_explicit_endpoint: false,
-            }
+                base_url: String::new(),
+                source_enabled: false,
+                requires_explicit_endpoint: true,
+            },
         }
     }
 
-    /// Resolve Lite only when its own model is explicit. Shared provider
+    /// The source a tier runs on: its own; else, for Lite and Pro,
+    /// Standard's; else the factory OpenRouter.
+    pub fn tier_source(&self, tier: ModelTier) -> String {
+        let own = match tier {
+            ModelTier::Standard => &self.ai_source,
+            ModelTier::Lite => &self.lite_ai_source,
+            ModelTier::Pro => &self.pro_ai_source,
+        }
+        .trim();
+        if !own.is_empty() {
+            own.to_string()
+        } else if tier == ModelTier::Standard {
+            "openrouter".to_string()
+        } else {
+            self.tier_source(ModelTier::Standard)
+        }
+    }
+
+    /// The source images are made on: as chosen, else the factory OpenRouter.
+    pub fn image_source(&self) -> String {
+        Self::slug_or(&self.ai_image_source, "openrouter")
+    }
+
+    /// The source speech runs on: as chosen, else the factory Tencent Cloud.
+    pub fn speech_source_slug(&self) -> String {
+        Self::slug_or(&self.speech_source, "tencent")
+    }
+
+    /// `chosen` trimmed, or `factory` when it is blank.
+    fn slug_or(chosen: &str, factory: &str) -> String {
+        let chosen = chosen.trim();
+        if chosen.is_empty() { factory } else { chosen }.to_string()
+    }
+
+    /// Lite is in use when its own model is filled in; there is no switch.
+    pub fn lite_on(&self) -> bool {
+        !self.lite_ai_model.trim().is_empty()
+    }
+
+    /// Resolve Lite only when its own model is filled in. Shared provider
     /// credentials remain valid, but Standard's model is never inherited.
     pub fn resolve_strict_lite_ai_config(&self) -> Option<ResolvedAiConfig> {
-        if !self.lite_enabled {
-            return None;
-        }
-        let configured_model = if self.lite_ai_provider == "gemini" {
-            self.lite_gemini_model.trim()
-        } else {
-            self.lite_openai_model.trim()
-        };
-        if configured_model.is_empty() {
-            return None;
-        }
-        Some(self.resolve_ai_config(ModelTier::Lite))
+        self.lite_on()
+            .then(|| self.resolve_ai_config(ModelTier::Lite))
     }
 
-    /// Lite for small typed judgments: the same provider and credentials,
-    /// with `lite_judge_model` when set. Speaking stays on Lite's own model.
+    /// Small typed judgments: `aux_judge_model` on the judgment and
+    /// embedding source when both are set and that source can be used,
+    /// whether Lite is on or not; otherwise Lite's own model on Lite's own
+    /// source (a model name is never sent to a source it is not for).
+    /// Speaking stays on Lite's own model, and so do these judgments when the
+    /// judgment model only answers decisions (it writes no text).
     pub fn resolve_lite_judge_ai_config(&self) -> Option<ResolvedAiConfig> {
-        let mut resolved = self.resolve_strict_lite_ai_config()?;
-        let judge = self.lite_judge_model.trim();
-        if !judge.is_empty() {
-            resolved.model = judge.to_string();
+        let judge = self.aux_judge_model.trim();
+        // Asked and not told: it may be a decisions model, which chat would
+        // only fail; Lite answers until its source says.
+        if judge.is_empty() || is_decisions_model(judge) || model_unsaid(judge) {
+            return self.resolve_strict_lite_ai_config();
         }
-        Some(resolved)
+        self.place_judge(judge)
+    }
+
+    /// The judgment model when it answers decisions (TypeSafe Jev), placed
+    /// as any judgment model is; `None` for a chat model or none.
+    pub fn resolve_decisions_ai_config(&self) -> Option<ResolvedAiConfig> {
+        let judge = self.aux_judge_model.trim();
+        if !is_decisions_model(judge) {
+            return None;
+        }
+        self.place_judge(judge)
+            .filter(|resolved| resolved.model == judge)
+    }
+
+    /// The judgment model on the source it runs on, whatever kind it is;
+    /// `None` when none is set.
+    pub fn resolve_judge_model_source(&self) -> Option<ResolvedAiConfig> {
+        let judge = self.aux_judge_model.trim();
+        if judge.is_empty() {
+            return None;
+        }
+        self.place_judge(judge)
+            .filter(|resolved| resolved.model == judge)
+    }
+
+    fn place_judge(&self, judge: &str) -> Option<ResolvedAiConfig> {
+        match self.resolve_strict_lite_ai_config() {
+            // Never chosen: on Lite's source, as before.
+            Some(lite) if !self.aux_chosen() => Some(ResolvedAiConfig {
+                model: judge.to_string(),
+                ..lite
+            }),
+            lite => self.on_aux_source(judge).or(lite),
+        }
+    }
+
+    /// The embedding model, when one is set, on the judgment and embedding
+    /// source, whether Lite is on or not; `None` (recall by words alone)
+    /// when either is missing or that source cannot be used.
+    pub fn resolve_lite_embedding_ai_config(&self) -> Option<ResolvedAiConfig> {
+        let model = self.aux_embedding_model.trim();
+        if model.is_empty() {
+            return None;
+        }
+        if !self.aux_chosen()
+            && let Some(lite) = self.resolve_strict_lite_ai_config()
+        {
+            // Never chosen: on Lite's source, as before.
+            return Some(ResolvedAiConfig {
+                model: model.to_string(),
+                ..lite
+            });
+        }
+        self.on_aux_source(model)
+    }
+
+    fn aux_chosen(&self) -> bool {
+        !self.aux_ai_source.trim().is_empty()
+    }
+
+    /// The judgment and embedding source: as chosen, or, never chosen,
+    /// Lite's source of now.
+    pub fn aux_source_slug(&self) -> String {
+        let chosen = self.aux_ai_source.trim();
+        if chosen.is_empty() {
+            self.tier_source(ModelTier::Lite)
+        } else {
+            chosen.to_string()
+        }
+    }
+
+    /// `model` on the judgment and embedding source, when that source is
+    /// there and can be used (on, with its key).
+    fn on_aux_source(&self, model: &str) -> Option<ResolvedAiConfig> {
+        let resolved = self.resolve_on_source(&self.aux_source_slug(), model);
+        resolved.text_ready().then_some(resolved)
     }
 
     /// 这一档要的模型没配、实际会落到 Standard 上吗？
     ///
-    /// 开关打开但模型字段留空时，`resolve_tier` 会取 Standard 的模型。配置上
-    /// 看是「Lite 已启用」，跑的却是 Standard——账单和延迟都按 Standard 走，
-    /// 而日志里记的是 Lite。这个函数只负责认出这件事，喊出来是调用方的事。
+    /// 只有 Pro 会：开关开着、模型留空时，Pro 的活整个交给 Standard（源和
+    /// 模型都是 Standard 的）。配置上看是「Pro 已启用」，账单和延迟却按
+    /// Standard 走。这个函数只负责认出这件事，喊出来是调用方的事。
     ///
-    /// 关掉的档不算回退：那是明确的选择，不是没说清楚。
+    /// 关掉的 Pro 不算回退：那是明确的选择。Lite 没有开关，模型留空就是
+    /// 不用，所以从不回退。
     pub fn tier_falls_back_to_standard(&self, tier: ModelTier) -> bool {
-        let (enabled, provider, gemini_model, openai_model) = match tier {
-            ModelTier::Lite => (
-                self.lite_enabled,
-                &self.lite_ai_provider,
-                &self.lite_gemini_model,
-                &self.lite_openai_model,
-            ),
-            ModelTier::Pro => (
-                self.pro_enabled,
-                &self.pro_ai_provider,
-                &self.pro_gemini_model,
-                &self.pro_openai_model,
-            ),
-            ModelTier::Standard => return false,
-        };
-        if !enabled {
-            return false;
-        }
-        let configured = if provider == "gemini" {
-            gemini_model.trim()
-        } else {
-            openai_model.trim()
-        };
-        configured.is_empty()
+        tier == ModelTier::Pro && self.pro_enabled && self.pro_ai_model.trim().is_empty()
     }
 
-    /// 按档解析 AI 配置。档关闭时走 Standard；档开着但模型留空时
-    /// `resolve_tier` 用 Standard 的模型。与 `resolve_strict_lite_ai_config` 不同。
-    ///
-    /// [`Self::tier_falls_back_to_standard`] 只认出「开着但模型留空」。关掉的档它返回 false。
+    /// 按档解析 AI 配置：这一档的源加这一档的模型。Lite 没填模型、Pro 关着
+    /// 或没填模型时，解析成 Standard。与 `resolve_strict_lite_ai_config` 不同。
     pub fn resolve_ai_config(&self, tier: ModelTier) -> ResolvedAiConfig {
-        if tier == ModelTier::Lite && self.lite_enabled {
-            return self.resolve_tier(
-                &self.lite_ai_source,
-                &self.lite_ai_provider,
-                &self.lite_gemini_model,
-                &self.lite_openai_model,
-                &self.lite_openai_base_url,
-            );
-        }
-        if tier == ModelTier::Pro && self.pro_enabled {
-            return self.resolve_tier(
-                &self.pro_ai_source,
-                &self.pro_ai_provider,
-                &self.pro_gemini_model,
-                &self.pro_openai_model,
-                &self.pro_openai_base_url,
-            );
-        }
-
-        self.resolve_tier(
-            &self.ai_source,
-            &self.ai_provider,
-            &self.gemini_model,
-            &self.openai_model,
-            &self.openai_base_url,
-        )
+        let model = match tier {
+            ModelTier::Lite if self.lite_on() => self.lite_ai_model.trim(),
+            ModelTier::Pro if self.pro_enabled && !self.pro_ai_model.trim().is_empty() => {
+                self.pro_ai_model.trim()
+            }
+            _ => {
+                return self
+                    .resolve_on_source(&self.tier_source(ModelTier::Standard), &self.ai_model);
+            }
+        };
+        self.resolve_on_source(&self.tier_source(tier), model)
     }
 
-    fn resolve_tier(
-        &self,
-        source_slug: &str,
-        provider: &str,
-        gemini_model: &str,
-        openai_model: &str,
-        openai_base_url: &str,
-    ) -> ResolvedAiConfig {
-        let base = if openai_base_url.trim().is_empty() {
-            self.openai_base_url.as_str()
-        } else {
-            openai_base_url
-        };
-        let slug = if source_slug.trim().is_empty() {
-            self.inferred_text_source_slug(provider, base)
-        } else {
-            source_slug.trim().to_string()
-        };
-        let model = if provider == "gemini" {
-            if gemini_model.trim().is_empty() {
-                self.gemini_model.clone()
-            } else {
-                gemini_model.to_string()
-            }
-        } else if openai_model.trim().is_empty() {
-            self.openai_model.clone()
-        } else {
-            openai_model.to_string()
-        };
-        if let Some(source) = self.find_vendor_source(&slug) {
-            return self.resolve_from_vendor_source(&source, &model);
-        }
-        if provider == "openai" {
-            self.resolve_openai_compatible(&model, base)
-        } else {
-            ResolvedAiConfig {
-                provider: "gemini".to_string(),
-                api_format: "gemini".to_string(),
-                api_key: self.shared_gemini_api_key(),
-                credential_origin: AiCredentialOrigin::Shared("gemini".to_string()),
-                model,
-                base_url: String::new(),
-                source_enabled: true,
-                requires_explicit_endpoint: false,
-            }
+    /// `model` on the source named `slug`: its vendor source row, or a
+    /// built-in vendor's shared key.
+    pub fn resolve_on_source(&self, slug: &str, model: &str) -> ResolvedAiConfig {
+        match self.find_vendor_source(slug) {
+            Some(source) => self.resolve_from_vendor_source(&source, model),
+            None => self.resolve_builtin_source(slug.trim(), model),
         }
     }
 }
@@ -1771,7 +1755,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_official_vendor_source_keeps_using_its_shared_key() {
+    fn an_unsettled_source_settles_to_what_it_always_resolved_to() {
         let source: AiVendorSource = serde_json::from_value(serde_json::json!({
             "slug": "openai-work",
             "kind": "openai",
@@ -1784,16 +1768,19 @@ mod tests {
         .expect("legacy official source");
         let config = DynamicConfig {
             provider_openai_api_key: Some("shared-openai-key".to_string()),
-            ai_vendor_sources: vec![source.clone()],
             ..DynamicConfig::default()
         };
-
-        let resolved = config.resolve_from_vendor_source(&source, "gpt-x");
-
+        // Unsettled, it resolves to nothing: every writer settles first.
+        assert_eq!(
+            config.resolve_source_credential(&source).origin,
+            AiCredentialOrigin::Invalid
+        );
+        let mut settled = source;
+        settled.settle_credential_mode();
+        assert_eq!(settled.credential_mode, "shared");
+        assert_eq!(settled.shared_key_ref.as_deref(), Some("openai"));
+        let resolved = config.resolve_from_vendor_source(&settled, "gpt-x");
         assert_eq!(resolved.api_key.as_deref(), Some("shared-openai-key"));
-        let normalized = config.effective_vendor_sources();
-        assert_eq!(normalized[0].credential_mode, "shared");
-        assert_eq!(normalized[0].shared_key_ref.as_deref(), Some("openai"));
     }
 
     #[test]
@@ -1803,11 +1790,12 @@ mod tests {
             provider_openrouter_api_key: Some("shared-openrouter-key".to_string()),
             ..DynamicConfig::default()
         };
-        let custom = AiVendorSource {
+        let mut custom = AiVendorSource {
             kind: "custom".to_string(),
             base_url: "https://gateway.example/v1".to_string(),
             ..AiVendorSource::default()
         };
+        custom.settle_credential_mode();
         assert_eq!(
             config.resolve_source_credential(&custom),
             ResolvedAiCredential {
@@ -1816,16 +1804,17 @@ mod tests {
             }
         );
 
-        let customized_openai = AiVendorSource {
+        let mut customized_openai = AiVendorSource {
             kind: "openai".to_string(),
             preset: "openai".to_string(),
             base_url: "https://proxy.example/v1".to_string(),
             ..AiVendorSource::default()
         };
+        customized_openai.settle_credential_mode();
         assert_eq!(
             config.resolve_source_credential(&customized_openai).api_key,
             None,
-            "legacy inference must not send the OpenAI key to a custom endpoint"
+            "settling never sends the OpenAI key to a custom endpoint"
         );
 
         let explicitly_shared = AiVendorSource {
@@ -1883,7 +1872,7 @@ mod tests {
         };
         let mut config = DynamicConfig {
             ai_source: source.slug.clone(),
-            openai_model: "model".to_string(),
+            ai_model: "model".to_string(),
             ai_vendor_sources: vec![source],
             ..DynamicConfig::default()
         };
@@ -1915,10 +1904,7 @@ mod tests {
 
     #[test]
     fn custom_text_sources_require_an_explicit_endpoint() {
-        let config = DynamicConfig {
-            provider_openai_base_url: "https://shared-openai.example/v1".to_string(),
-            ..DynamicConfig::default()
-        };
+        let config = DynamicConfig::default();
         let source = AiVendorSource {
             kind: "custom".to_string(),
             enabled: true,
@@ -1952,7 +1938,7 @@ mod tests {
             ..source
         };
         let resolved = config.resolve_from_vendor_source(&official, "model");
-        assert_eq!(resolved.base_url, "https://shared-openai.example/v1");
+        assert_eq!(resolved.base_url, OPENAI_API_BASE, "the official one");
         assert!(resolved.text_ready());
     }
 
@@ -1960,53 +1946,45 @@ mod tests {
     #[test]
     fn an_enabled_tier_with_no_model_of_its_own_is_a_fallback() {
         let mut config = DynamicConfig::default();
-        config.openai_model = "standard-model".into();
-        // 出厂默认给 Lite / Pro 各配了自己的模型，回退只在字段被清空后发生。
-        config.lite_openai_model = String::new();
-        config.pro_openai_model = String::new();
+        config.ai_model = "standard-model".into();
+        // 出厂默认给 Pro 配了自己的模型，回退只在字段被清空后发生。
+        config.pro_ai_model = String::new();
 
         // 关着不算回退：那是明确的选择。
-        assert!(!config.tier_falls_back_to_standard(ModelTier::Lite));
         assert!(!config.tier_falls_back_to_standard(ModelTier::Pro));
 
-        // 开着但模型留空 —— 配置上写着 Lite，跑的是 Standard。
-        config.lite_enabled = true;
-        assert!(config.tier_falls_back_to_standard(ModelTier::Lite));
-        assert_eq!(
-            config.resolve_ai_config(ModelTier::Lite).model,
-            "standard-model",
-            "这正是那句警告要说的事实"
-        );
+        // Lite 没有开关：模型留空就是不用，不算回退。
+        assert!(!config.lite_on());
+        assert!(!config.tier_falls_back_to_standard(ModelTier::Lite));
 
-        // 填上自己的模型就不再是回退。
-        config.lite_openai_model = "lite-model".into();
+        // 填上自己的模型就用上了。
+        config.lite_ai_model = "lite-model".into();
+        assert!(config.lite_on());
         assert!(!config.tier_falls_back_to_standard(ModelTier::Lite));
         assert_eq!(
             config.resolve_ai_config(ModelTier::Lite).model,
             "lite-model"
         );
 
-        // Pro 同一套形状。
+        // Pro 开着但模型留空 —— 配置上写着 Pro，跑的是 Standard。
         config.pro_enabled = true;
         assert!(config.tier_falls_back_to_standard(ModelTier::Pro));
-        config.pro_openai_model = "pro-model".into();
+        config.pro_ai_model = "pro-model".into();
         assert!(!config.tier_falls_back_to_standard(ModelTier::Pro));
 
         // Standard 是回退的目的地，它自己不会回退。
         assert!(!config.tier_falls_back_to_standard(ModelTier::Standard));
     }
 
-    /// 严格 Lite 拒绝的，正好就是会静默回退的那一档。
+    /// Lite 没有开关：默认不用，填了模型才用。
     #[test]
-    fn strict_lite_refuses_exactly_what_would_have_fallen_back() {
+    fn lite_is_on_exactly_when_its_own_model_is_filled() {
         let mut config = DynamicConfig::default();
-        config.lite_enabled = true;
-        config.lite_openai_model = String::new();
-        assert!(config.tier_falls_back_to_standard(ModelTier::Lite));
+        assert!(!config.lite_on());
         assert!(config.resolve_strict_lite_ai_config().is_none());
 
-        config.lite_openai_model = "lite-model".into();
-        assert!(!config.tier_falls_back_to_standard(ModelTier::Lite));
+        config.lite_ai_model = " lite-model ".into();
+        assert!(config.lite_on());
         assert!(config.resolve_strict_lite_ai_config().is_some());
     }
 
@@ -2027,13 +2005,10 @@ mod tests {
     }
 
     #[test]
-    fn shared_provider_keys_win_over_legacy_fields() {
+    fn shared_keys_are_the_vaults() {
         let config = DynamicConfig {
             provider_openrouter_api_key: Some("vault-or".to_string()),
-            openai_api_key: Some("legacy-or".to_string()),
-            openai_base_url: "https://openrouter.ai/api/v1".to_string(),
             provider_openai_api_key: Some("vault-oa".to_string()),
-            ai_image_openai_api_key: Some("image-oa".to_string()),
             ..DynamicConfig::default()
         };
         assert_eq!(
@@ -2047,77 +2022,80 @@ mod tests {
     }
 
     #[test]
-    fn resolves_lite_with_the_same_provider_contract_as_pro() {
+    fn a_tier_is_its_source_and_its_model() {
         let config = DynamicConfig {
-            lite_enabled: true,
-            lite_ai_provider: "openai".to_string(),
-            lite_openai_api_key: Some("lite-key".to_string()),
-            lite_openai_model: "cheap/model".to_string(),
+            ai_source: "openai".to_string(),
+            ai_model: "std/model".to_string(),
+            provider_openai_api_key: Some("oa-key".to_string()),
+            provider_openrouter_api_key: Some("or-key".to_string()),
+            lite_ai_model: "lite/model".to_string(),
+            pro_enabled: true,
+            pro_ai_source: "openrouter".to_string(),
+            pro_ai_model: "pro/model".to_string(),
             ..DynamicConfig::default()
         };
-        let resolved = config.resolve_ai_config(ModelTier::Lite);
-        assert_eq!(resolved.provider, "openai");
-        assert_eq!(resolved.api_key.as_deref(), Some("lite-key"));
-        assert_eq!(resolved.model, "cheap/model");
-        assert!(resolved.base_url.contains("openrouter.ai"));
+        let standard = config.resolve_ai_config(ModelTier::Standard);
+        assert_eq!(standard.api_key.as_deref(), Some("oa-key"));
+        assert_eq!(standard.base_url, OPENAI_API_BASE);
+        assert_eq!(standard.model, "std/model");
+        // Lite without a source of its own runs on Standard's.
+        assert_eq!(config.tier_source(ModelTier::Lite), "openai");
+        let lite = config.resolve_ai_config(ModelTier::Lite);
+        assert_eq!(lite.api_key.as_deref(), Some("oa-key"));
+        assert_eq!(lite.model, "lite/model");
+        let pro = config.resolve_ai_config(ModelTier::Pro);
+        assert_eq!(pro.api_key.as_deref(), Some("or-key"));
+        assert!(pro.base_url.contains("openrouter.ai"));
+        assert_eq!(pro.model, "pro/model");
+        // Pro on with no model: all of Standard, never Standard's model on
+        // Pro's source.
+        let blank_pro = DynamicConfig {
+            pro_ai_model: " ".to_string(),
+            ..config.clone()
+        };
+        let fallback = blank_pro.resolve_ai_config(ModelTier::Pro);
+        assert_eq!(fallback.base_url, OPENAI_API_BASE);
+        assert_eq!(fallback.model, "std/model");
+        // Lite with no model: Standard (only for callers that allow it).
+        let blank_lite = DynamicConfig {
+            lite_ai_model: String::new(),
+            ..config
+        };
+        assert_eq!(
+            blank_lite.resolve_ai_config(ModelTier::Lite).model,
+            "std/model"
+        );
     }
 
     #[test]
-    fn lite_falls_back_to_standard_when_disabled() {
+    fn a_source_since_deleted_resolves_to_nothing_usable() {
         let config = DynamicConfig {
-            lite_enabled: false,
-            lite_openai_api_key: Some("lite-key".to_string()),
-            lite_openai_model: "cheap/model".to_string(),
-            openai_api_key: Some("std-key".to_string()),
-            openai_model: "std/model".to_string(),
+            ai_source: "deleted".to_string(),
+            provider_openrouter_api_key: Some("or-key".to_string()),
             ..DynamicConfig::default()
         };
-        let resolved = config.resolve_ai_config(ModelTier::Lite);
-        assert_eq!(resolved.api_key.as_deref(), Some("std-key"));
-        assert_eq!(resolved.model, "std/model");
-    }
-
-    #[test]
-    fn lite_reuses_standard_credentials_when_enabled_and_empty() {
-        let config = DynamicConfig {
-            lite_enabled: true,
-            lite_ai_provider: "openai".to_string(),
-            lite_openai_api_key: None,
-            lite_openai_model: String::new(),
-            lite_openai_base_url: String::new(),
-            openai_api_key: Some("std-key".to_string()),
-            openai_model: "std/model".to_string(),
-            openai_base_url: "https://api.openai.com/v1".to_string(),
-            ..DynamicConfig::default()
+        let resolved = config.resolve_ai_config(ModelTier::Standard);
+        assert!(!resolved.text_ready());
+        assert_eq!(resolved.api_key, None);
+        // A blank Standard source is the factory OpenRouter.
+        let blank = DynamicConfig {
+            ai_source: String::new(),
+            ..config
         };
-        let resolved = config.resolve_ai_config(ModelTier::Lite);
-        assert_eq!(resolved.api_key.as_deref(), Some("std-key"));
-        assert_eq!(resolved.model, "std/model");
-        assert_eq!(resolved.base_url, "https://api.openai.com/v1");
+        assert!(blank.resolve_ai_config(ModelTier::Standard).text_ready());
     }
 
     #[test]
     fn strict_lite_resolution_never_inherits_the_standard_model() {
-        let disabled = DynamicConfig {
-            lite_enabled: false,
-            openai_model: "std/model".to_string(),
-            ..DynamicConfig::default()
-        };
-        assert!(disabled.resolve_strict_lite_ai_config().is_none());
-
         let empty = DynamicConfig {
-            lite_enabled: true,
-            lite_ai_provider: "openai".to_string(),
-            lite_openai_model: String::new(),
-            openai_model: "std/model".to_string(),
+            lite_ai_model: String::new(),
+            ai_model: "std/model".to_string(),
             ..DynamicConfig::default()
         };
         assert!(empty.resolve_strict_lite_ai_config().is_none());
 
         let configured = DynamicConfig {
-            lite_enabled: true,
-            lite_ai_provider: "openai".to_string(),
-            lite_openai_model: "lite/model".to_string(),
+            lite_ai_model: "lite/model".to_string(),
             ..DynamicConfig::default()
         };
         assert_eq!(
@@ -2129,12 +2107,43 @@ mod tests {
     }
 
     #[test]
+    fn a_decisions_judgment_model_judges_acting_and_text_judgments_stay_on_lite() {
+        let mut config = DynamicConfig {
+            lite_ai_model: "qwen/qwen3.8-omni-flash".to_string(),
+            aux_judge_model: "openai/gpt-6-luna".to_string(),
+            ..DynamicConfig::default()
+        };
+        assert!(
+            config.resolve_decisions_ai_config().is_none(),
+            "a chat judgment model writes its answers"
+        );
+        config.aux_judge_model = " typesafe/jev-1.13 ".to_string();
+        assert_eq!(
+            config.resolve_decisions_ai_config().map(|r| r.model),
+            Some("typesafe/jev-1.13".to_string()),
+            "never chosen: on Lite's source, as any judgment model is"
+        );
+        assert_eq!(
+            config.resolve_lite_judge_ai_config().map(|r| r.model),
+            Some("qwen/qwen3.8-omni-flash".to_string()),
+            "judgments that write text stay on Lite's own model"
+        );
+        // A decisions model is known by what its source says, not its name.
+        config.aux_judge_model = "acme/decide-test-1".to_string();
+        assert!(config.resolve_decisions_ai_config().is_none());
+        remember_model_kind("acme/decide-test-1", true);
+        assert_eq!(
+            config.resolve_decisions_ai_config().map(|r| r.model),
+            Some("acme/decide-test-1".to_string())
+        );
+        remember_model_kind("acme/chat-test-1", false);
+        assert!(!is_decisions_model(" acme/chat-test-1 "));
+    }
+
+    #[test]
     fn judgments_use_the_judge_model_on_the_same_lite_credentials() {
         let lite = DynamicConfig {
-            lite_enabled: true,
-            lite_ai_provider: "openai".to_string(),
-            lite_openai_model: "google/gemini-3.8-flash".to_string(),
-            lite_openai_base_url: "https://openrouter.ai/api/v1".to_string(),
+            lite_ai_model: "google/gemini-3.8-flash".to_string(),
             ..DynamicConfig::default()
         };
         assert_eq!(
@@ -2143,7 +2152,7 @@ mod tests {
             "blank: judgments use Lite's own model"
         );
         let split = DynamicConfig {
-            lite_judge_model: "  openai/gpt-6-luna ".to_string(),
+            aux_judge_model: "  openai/gpt-6-luna ".to_string(),
             ..lite.clone()
         };
         let judge = split.resolve_lite_judge_ai_config().unwrap();
@@ -2153,13 +2162,150 @@ mod tests {
         assert_eq!(judge.base_url, speak.base_url, "same provider");
         assert_eq!(judge.api_format, speak.api_format);
         let off = DynamicConfig {
-            lite_enabled: false,
+            lite_ai_model: String::new(),
             ..split
         };
         assert!(
             off.resolve_lite_judge_ai_config().is_none(),
-            "no Lite, no judge"
+            "no Lite and no source of their own, no judge"
         );
+    }
+
+    #[test]
+    fn embeddings_are_off_until_a_model_is_named_on_lite() {
+        let lite = DynamicConfig {
+            lite_ai_model: "google/gemini-3.8-flash".to_string(),
+            ..DynamicConfig::default()
+        };
+        assert!(lite.resolve_lite_embedding_ai_config().is_none());
+        let on = DynamicConfig {
+            aux_embedding_model: " perplexity/pplx-embed-v1-0.6b ".to_string(),
+            ..lite.clone()
+        };
+        let embedding = on.resolve_lite_embedding_ai_config().unwrap();
+        assert_eq!(embedding.model, "perplexity/pplx-embed-v1-0.6b");
+        assert_eq!(
+            embedding.base_url,
+            on.resolve_strict_lite_ai_config().unwrap().base_url
+        );
+        let off = DynamicConfig {
+            lite_ai_model: String::new(),
+            ..on
+        };
+        assert!(off.resolve_lite_embedding_ai_config().is_none());
+    }
+
+    #[test]
+    fn judgments_and_embeddings_stay_on_their_own_source_when_lite_moves() {
+        let dashscope = AiVendorSource {
+            slug: "dashscope".into(),
+            kind: "openai_compatible".into(),
+            enabled: true,
+            credential_mode: "own".into(),
+            api_key: Some("ds-key".into()),
+            base_url: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1".into(),
+            ..AiVendorSource::default()
+        };
+        let openrouter = AiVendorSource {
+            slug: "openrouter".into(),
+            kind: "openrouter".into(),
+            enabled: true,
+            credential_mode: "own".into(),
+            api_key: Some("or-key".into()),
+            base_url: "https://openrouter.ai/api/v1".into(),
+            ..AiVendorSource::default()
+        };
+        let moved = DynamicConfig {
+            lite_ai_model: "qwen3.8-omni-flash".to_string(),
+            lite_ai_source: "dashscope".to_string(),
+            aux_judge_model: "openai/gpt-6-luna".to_string(),
+            aux_embedding_model: "perplexity/pplx-embed-v1-0.6b".to_string(),
+            ai_vendor_sources: vec![dashscope, openrouter],
+            ..DynamicConfig::default()
+        };
+        // Never chosen: Lite's source of now, as before.
+        assert_eq!(moved.aux_source_slug(), "dashscope");
+        let follows = moved.resolve_lite_judge_ai_config().unwrap();
+        assert!(follows.base_url.contains("dashscope"));
+        // Their own source: Lite moved, they did not.
+        let own = DynamicConfig {
+            aux_ai_source: "openrouter".to_string(),
+            ..moved.clone()
+        };
+        let judge = own.resolve_lite_judge_ai_config().unwrap();
+        assert!(judge.base_url.contains("openrouter"), "{}", judge.base_url);
+        assert_eq!(judge.model, "openai/gpt-6-luna");
+        let embedding = own.resolve_lite_embedding_ai_config().unwrap();
+        assert!(embedding.base_url.contains("openrouter"));
+        assert_eq!(embedding.model, "perplexity/pplx-embed-v1-0.6b");
+        // Their source turned off or gone: judgments on Lite's own model
+        // (never its name for the other provider), no embeddings.
+        let mut off_source = own.clone();
+        off_source.ai_vendor_sources[1].enabled = false;
+        let fallback = off_source.resolve_lite_judge_ai_config().unwrap();
+        assert_eq!(fallback.model, "qwen3.8-omni-flash");
+        assert!(fallback.base_url.contains("dashscope"));
+        assert!(off_source.resolve_lite_embedding_ai_config().is_none());
+        let gone = DynamicConfig {
+            aux_ai_source: "deleted".to_string(),
+            ..own.clone()
+        };
+        assert_eq!(
+            gone.resolve_lite_judge_ai_config().unwrap().model,
+            "qwen3.8-omni-flash"
+        );
+        // Speaking stays on Lite; a blank judge model is Lite's own.
+        assert!(
+            own.resolve_strict_lite_ai_config()
+                .unwrap()
+                .base_url
+                .contains("dashscope")
+        );
+        let blank = DynamicConfig {
+            aux_judge_model: String::new(),
+            ..own.clone()
+        };
+        assert_eq!(
+            blank.resolve_lite_judge_ai_config().unwrap().model,
+            "qwen3.8-omni-flash"
+        );
+        // Their own option, not Lite's: with Lite off they still run on
+        // their source; only a judge model left blank (Lite's own) stops.
+        let off = DynamicConfig {
+            lite_ai_model: String::new(),
+            ..own
+        };
+        let judge = off.resolve_lite_judge_ai_config().unwrap();
+        assert!(judge.base_url.contains("openrouter"));
+        assert_eq!(judge.model, "openai/gpt-6-luna");
+        assert!(
+            off.resolve_lite_embedding_ai_config()
+                .unwrap()
+                .base_url
+                .contains("openrouter")
+        );
+        let blank_off = DynamicConfig {
+            aux_judge_model: String::new(),
+            ..off.clone()
+        };
+        assert!(blank_off.resolve_lite_judge_ai_config().is_none());
+        // Never chosen with Lite off: the source the page shows, Lite's.
+        let never_off = DynamicConfig {
+            aux_ai_source: String::new(),
+            ..off.clone()
+        };
+        assert!(
+            never_off
+                .resolve_lite_judge_ai_config()
+                .unwrap()
+                .base_url
+                .contains("dashscope")
+        );
+        // Their source unusable and no Lite to fall back to: nothing.
+        let mut nothing = off.clone();
+        nothing.ai_vendor_sources[1].enabled = false;
+        assert!(nothing.resolve_lite_judge_ai_config().is_none());
+        assert!(nothing.resolve_lite_embedding_ai_config().is_none());
     }
 
     #[test]
@@ -2168,8 +2314,7 @@ mod tests {
         assert!(!missing.text_ai_available());
 
         let vault_only = DynamicConfig {
-            ai_provider: "openai".to_string(),
-            openai_base_url: "https://api.openai.com/v1".to_string(),
+            ai_source: "openai".to_string(),
             provider_openai_api_key: Some("vault-oa".to_string()),
             ..DynamicConfig::default()
         };
@@ -2177,13 +2322,14 @@ mod tests {
 
         let keyless_custom = DynamicConfig {
             ai_source: "local".to_string(),
-            openai_model: "local-model".to_string(),
+            ai_model: "local-model".to_string(),
             ai_vendor_sources: vec![AiVendorSource {
                 slug: "local".to_string(),
                 kind: "custom".to_string(),
                 display_name: "Local".to_string(),
                 enabled: true,
                 api_format: String::new(),
+                credential_mode: "none".to_string(),
                 base_url: "http://127.0.0.1:11434/v1".to_string(),
                 ..AiVendorSource::default()
             }],
@@ -2193,7 +2339,7 @@ mod tests {
 
         let invalid_format = DynamicConfig {
             ai_source: "invalid".to_string(),
-            openai_model: "model".to_string(),
+            ai_model: "model".to_string(),
             ai_vendor_sources: vec![AiVendorSource {
                 slug: "invalid".to_string(),
                 kind: "custom".to_string(),
@@ -2211,18 +2357,24 @@ mod tests {
     #[test]
     fn gemini_grounding_uses_shared_key_even_when_text_tier_is_openai() {
         let config = DynamicConfig {
-            ai_provider: "openai".to_string(),
-            openai_base_url: "https://api.openai.com/v1".to_string(),
-            gemini_api_key: None,
+            ai_source: "openai".to_string(),
             provider_gemini_api_key: Some("vault-gm".to_string()),
-            gemini_model: String::new(),
-            lite_gemini_model: "gemini-lite".to_string(),
+            lite_ai_source: "gemini".to_string(),
+            lite_ai_model: "gemini-lite".to_string(),
             ..DynamicConfig::default()
         };
         let (key, model) = config.resolve_gemini_grounding().expect("shared gemini");
         assert_eq!(key, "vault-gm");
-        assert_eq!(model, "gemini-lite");
+        assert_eq!(model, "gemini-lite", "the first tier on Gemini");
         assert!(!config.text_ai_available());
+        let none_on_gemini = DynamicConfig {
+            lite_ai_model: String::new(),
+            ..config
+        };
+        assert_eq!(
+            none_on_gemini.resolve_gemini_grounding().unwrap().1,
+            "gemini-3.8-flash"
+        );
     }
 
     #[test]

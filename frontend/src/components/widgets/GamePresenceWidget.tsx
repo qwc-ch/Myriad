@@ -1,18 +1,18 @@
 import type { CSSProperties } from 'react'
 import type { WidgetComponentProps } from '../widgetGridTypes'
+import { LuPause, LuPlay } from '@lib/icons'
 import {
   AnimatePresenceShim as AnimatePresence,
   motionShim as motion,
 } from '@lib/motionShim'
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useI18n } from '../../contexts/I18nContext'
-import { useVisibilityInterval } from '../../hooks/animation'
 import { useAnimationLevel } from '../../hooks/useAnimationLevel'
 import { useWidgetSize } from '../../hooks/useWidgetSize'
 import { armWidgetSettingsHost } from '../../lib/widgetSettingsHost'
 import { ApiError, apiService } from '../../services/api'
+import { formatUserFacingError } from '../../utils/formatUserFacingError'
 import { useThemeMode } from '../../utils/themeSubscriber'
-import { userFacingError } from '../../utils/userFacingError'
 import {
   sanitizeWidgetFontUrl,
   uploadWidgetFont,
@@ -20,6 +20,7 @@ import {
   widgetFontFamilyName,
 } from '../../utils/widgetFonts'
 import { GlowBackground } from './shared/GlowBackground'
+import { useWidgetRotation } from './shared/useWidgetRotation'
 import { WidgetLongPressHint } from './shared/WidgetLongPressHint'
 import {
   WidgetSettingsChoice,
@@ -251,7 +252,7 @@ const GamePresenceSettingsModal = memo(() => {
       const url = await uploadWidgetFont(file)
       setDraftFontUrl(url)
     } catch (error) {
-      setFontError(userFacingError(error, tw.customFontFailed))
+      setFontError(await formatUserFacingError(error, tw.customFontFailed))
     } finally {
       setFontBusy(false)
       if (fontInputRef.current) fontInputRef.current.value = ''
@@ -560,7 +561,9 @@ const GamePresenceWidget = memo(
           if (isInitial) setLoading(false)
           if (!hasData) {
             setData(null)
-            setError(userFacingError(error, tw.fetchFailed))
+            const message = await formatUserFacingError(error, tw.fetchFailed)
+            if (cancelled) return
+            setError(message)
             scheduleRetry()
           }
         }
@@ -601,9 +604,22 @@ const GamePresenceWidget = memo(
       setFocusIndex(0)
     }, [accountId, game, showcaseLen])
 
-    useVisibilityInterval(
-      () => setFocusIndex((prev) => (prev + 1) % showcaseLen),
-      { delay: 4000, enabled: !isPreview && anim.loop && showcaseLen > 1 },
+    // 头像条就是页码：点头像、横拖卡面或头像条、滚轮都能换角色。
+    const rotation = useWidgetRotation({
+      count: showcaseLen,
+      interactive: !isPreview && !isEditMode,
+      delay: 4000,
+      autoplay: !isPreview && anim.loop && showcaseLen > 1,
+      verticalWheel: true,
+      onStep: (delta) =>
+        setFocusIndex((prev) => (prev + delta + showcaseLen) % showcaseLen),
+    })
+    const shellRef = useCallback(
+      (node: HTMLDivElement | null) => {
+        setRefs(node)
+        rotation.rootRef(node)
+      },
+      [setRefs, rotation.rootRef],
     )
 
     const persist = useCallback(
@@ -852,35 +868,62 @@ const GamePresenceWidget = memo(
 
             {showcase.length > 0 ? (
               <>
-                <div
-                  ref={queueRef}
-                  className="scrollbar-hide w-full flex items-center gap-2 overflow-x-auto px-1.5 py-1.5 shrink-0"
-                >
-                  {showcase.map((s, i) => (
+                <div className="flex items-center gap-2 shrink-0 min-w-0">
+                  <div
+                    ref={queueRef}
+                    // 滚动容器的 touch-action 要设在条上，才能把横滑交给角色轮换。
+                    className={`scrollbar-hide min-w-0 flex-1 flex items-center gap-2 overflow-x-auto px-1.5 py-1.5 ${rotation.rootClassName}`}
+                  >
+                    {showcase.map((s, i) => (
+                      <button
+                        key={`${s.name}-${i}`}
+                        type="button"
+                        title={s.level != null ? `${s.name} · Lv.${s.level}` : s.name}
+                        aria-label={s.name}
+                        aria-pressed={i === focusIndex}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          setFocusIndex(i)
+                          rotation.hold()
+                        }}
+                        className="rounded-full transition-all duration-300 shrink-0"
+                        style={{
+                          opacity: i === focusIndex ? 1 : 0.45,
+                          transform: i === focusIndex ? 'scale(1.1)' : 'scale(1)',
+                        }}
+                      >
+                        {roundAvatar(
+                          s,
+                          30,
+                          i === focusIndex
+                            ? theme.primary
+                            : rarityRing(s.rarity, theme.border),
+                          i === focusIndex ? 2 : 1.5,
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                  {/* 自动轮换要能一直停住（WCAG 2.2.2），不只是悬停时暂停。 */}
+                  {!isPreview && !isEditMode && anim.loop && showcaseLen > 1 ? (
                     <button
-                      key={`${s.name}-${i}`}
                       type="button"
-                      title={s.level != null ? `${s.name} · Lv.${s.level}` : s.name}
+                      data-rotation-ignore=""
+                      aria-label={rotation.stopped ? t.widgetGrid.resumeRotation : t.widgetGrid.pauseRotation}
+                      aria-pressed={rotation.stopped}
+                      title={rotation.stopped ? t.widgetGrid.resumeRotation : t.widgetGrid.pauseRotation}
+                      className="flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-full text-gray-500 outline-none transition-colors hover:bg-black/5 hover:text-gray-700 focus-visible:ring-2 focus-visible:ring-[var(--cfg-accent)] aria-pressed:bg-black/5 dark:text-white/60 dark:hover:bg-white/10 dark:hover:text-white/90 dark:aria-pressed:bg-white/10"
                       onClick={(e) => {
                         e.stopPropagation()
-                        setFocusIndex(i)
-                      }}
-                      className="rounded-full transition-all duration-300 shrink-0"
-                      style={{
-                        opacity: i === focusIndex ? 1 : 0.45,
-                        transform: i === focusIndex ? 'scale(1.1)' : 'scale(1)',
+                        rotation.toggleStopped()
                       }}
                     >
-                      {roundAvatar(
-                        s,
-                        30,
-                        i === focusIndex
-                          ? theme.primary
-                          : rarityRing(s.rarity, theme.border),
-                        i === focusIndex ? 2 : 1.5,
+                      {rotation.stopped ? (
+                        <LuPlay className="h-3 w-3" aria-hidden />
+                      ) : (
+                        <LuPause className="h-3 w-3" aria-hidden />
                       )}
                     </button>
-                  ))}
+                  ) : null}
                 </div>
 
                 <div className="mt-2 flex items-center gap-4 shrink-0 overflow-hidden">
@@ -952,11 +995,20 @@ const GamePresenceWidget = memo(
       meta,
       theme,
       focusIndex,
+      isPreview,
+      anim.loop,
+      t.widgetGrid,
+      showcaseLen,
+      rotation.hold,
+      rotation.stopped,
+      rotation.toggleStopped,
+      rotation.rootClassName,
     ])
 
     return (
       <WidgetShell
-        containerRef={setRefs}
+        containerRef={shellRef}
+        rootProps={rotation.rootProps}
         scale={scale}
         background={
           <GlowBackground
@@ -967,8 +1019,8 @@ const GamePresenceWidget = memo(
             size="md"
           />
         }
-        contentClassName={`flex flex-col ${!isEditMode && hasAccount ? 'cursor-pointer' : ''}`}
-        className={`select-none ${meta.fontClass}`}
+        contentClassName={`flex flex-col ${rotation.active ? 'cursor-grab active:cursor-grabbing' : !isEditMode && hasAccount ? 'cursor-pointer' : ''}`}
+        className={`select-none ${meta.fontClass} ${rotation.rootClassName}`}
         style={
           customFamily
             ? ({

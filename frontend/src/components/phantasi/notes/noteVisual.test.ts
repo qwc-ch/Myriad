@@ -167,9 +167,9 @@ describe('行内解析对齐后端', () => {
     assert.equal(visualHtmlToMarkdown(html), md)
   })
 
-  it('硬换行是两个空格，软换行只是空格', () => {
+  it('硬换行是两个空格，软换行留在文字里显示成空格', () => {
     assert.match(markdownToVisualHtml('甲  \n乙'), /甲<br>乙/)
-    assert.match(markdownToVisualHtml('甲\n乙'), /<p>甲 乙<\/p>/)
+    assert.match(markdownToVisualHtml('甲\n乙'), /<p>甲\n乙<\/p>/)
     assert.equal(visualHtmlToMarkdown('<p>甲<br>乙</p>'), '甲  \n乙')
   })
 })
@@ -253,16 +253,16 @@ describe('图片显示地址', () => {
     setVisualImageResolver((src) => (src.startsWith('/media/') ? `http://api${src}` : src))
     try {
       const html = markdownToVisualHtml(
-        '![封面](/media/federation/1/a.jpg) 和 ![外](https://x.y/p.png)',
+        '![封面](/media/assets/3f2a1b4c-5d6e-7f80-91a2-b3c4d5e6f708/a.jpg) 和 ![外](https://x.y/p.png)',
       )
       assert.match(
         html,
-        /<img src="http:\/\/api\/media\/federation\/1\/a\.jpg" data-src="\/media\/federation\/1\/a\.jpg" alt="封面">/,
+        /<img src="http:\/\/api\/media\/assets\/3f2a1b4c-5d6e-7f80-91a2-b3c4d5e6f708\/a\.jpg" data-src="\/media\/assets\/3f2a1b4c-5d6e-7f80-91a2-b3c4d5e6f708\/a\.jpg" alt="封面">/,
       )
       assert.match(html, /<img src="https:\/\/x\.y\/p\.png" alt="外">/)
       assert.equal(
         visualHtmlToMarkdown(html),
-        '![封面](/media/federation/1/a.jpg) 和 ![外](https://x.y/p.png)',
+        '![封面](/media/assets/3f2a1b4c-5d6e-7f80-91a2-b3c4d5e6f708/a.jpg) 和 ![外](https://x.y/p.png)',
       )
     } finally {
       setVisualImageResolver((src) => src)
@@ -568,7 +568,7 @@ describe('结构转换保留正文', () => {
   })
   it('引用保留标题、空段与列表', () => {
     const md = '> # 标题\n>\n> - 一\n> - 二\n>\n> 尾段'
-    assert.equal(stable(md), md.replaceAll('\n>\n', '\n> \n'))
+    assert.equal(stable(md), md)
   })
   it('有序列表保留非一的起始序号', () => {
     assert.equal(stable('9. 九\n10. 十'), '9. 九\n10. 十')
@@ -586,6 +586,35 @@ describe('代码边界与未知语法', () => {
     const md = '`` `a` ``'
     assert.match(markdownToVisualHtml(md), /<code>`a`<\/code>/)
     assert.equal(visualHtmlToMarkdown(markdownToVisualHtml(md)), md)
+  })
+  it('代码块里回车插的 <br> 读回换行，不留成字也不把两行粘起来', () => {
+    // 富文本层里在代码块末尾回车再打字，Chrome 留下的就是这个形状。
+    const typed = '<pre data-lang="rust"><code>fn a() {\n    1\n}<br>fn b() {}</code></pre>'
+    const md = '```rust\nfn a() {\n    1\n}\nfn b() {}\n```'
+    assert.equal(visualHtmlToMarkdown(typed), md)
+    assert.equal(visualHtmlToMarkdown(markdownToVisualHtml(md)), md)
+    assert.equal(visualHtmlToMarkdown('<pre><code>第一杯<br>第三杯\n第二杯</code></pre>'), '```\n第一杯\n第三杯\n第二杯\n```')
+    // 只撑高度的末尾 <br>、按行包的 <div>、没有 <code> 的工具栏 <pre> 都一样。
+    assert.equal(visualHtmlToMarkdown('<pre><code><br></code></pre>'), '```\n\n```')
+    assert.equal(visualHtmlToMarkdown('<pre><code>a<br>b<br></code></pre>'), '```\na\nb\n```')
+    assert.equal(visualHtmlToMarkdown('<pre><code>a<div>b</div><div><br></div><div>c</div></code></pre>'), '```\na\nb\n\nc\n```')
+    assert.equal(visualHtmlToMarkdown('<pre>x &lt;br&gt; y<br>z</pre>'), '```\nx <br> y\nz\n```')
+  })
+  it('增量序列化遇到代码块里的 <br> 也读回换行', async () => {
+    const { createVisualMarkdownSerializer } = await import('./noteVisual')
+    const { createRequire } = await import('node:module')
+    const require = createRequire(import.meta.url)
+    const { JSDOM } = require(require.resolve('jsdom', { paths: [require.resolve('isomorphic-dompurify')] }))
+    const dom = new JSDOM(`<div id="editor">${markdownToVisualHtml('段\n\n~~~\n第一杯\n第二杯\n~~~')}</div>`)
+    const root = dom.window.document.getElementById('editor')
+    const serialize = createVisualMarkdownSerializer()
+    assert.equal(serialize(root), '段\n\n```\n第一杯\n第二杯\n```')
+    const first = root.querySelector('code').firstChild
+    first.splitText('第一杯'.length)
+    first.after(dom.window.document.createElement('br'), '第三杯')
+    assert.equal(serialize(root), '段\n\n```\n第一杯\n第三杯\n第二杯\n```')
+    serialize.dispose()
+    dom.window.close()
   })
   it('不支持的 HTML 以原文保留', () => {
     const md = '<details>\n<summary>标题</summary>\n正文\n</details>'
@@ -693,6 +722,60 @@ it('the DOM serializer keeps the existing Markdown contract for rich inline and 
     root.innerHTML = markdownToVisualHtml(md)
     assert.equal(serialize(root), visualHtmlToMarkdown(root.innerHTML), md)
   }
+  serialize.dispose()
+  dom.window.close()
+})
+
+it('+ 列表和软换行原样往返，不被压成一行', async () => {
+  const { createVisualMarkdownSerializer } = await import('./noteVisual')
+  const { createRequire } = await import('node:module')
+  const require = createRequire(import.meta.url)
+  const { JSDOM } = require(require.resolve('jsdom', { paths: [require.resolve('isomorphic-dompurify')] }))
+  const dom = new JSDOM('<main></main>')
+  const root = dom.window.document.querySelector('main')
+  const serialize = createVisualMarkdownSerializer()
+  for (const md of [
+    '+ 甲\n+ 乙',
+    '* 甲\n* 乙\n  + 子',
+    '+ [x] 做完\n+ [ ] 没做',
+    '一\n二 **粗**\n三',
+    '> 一\n>\n> 二\n> 三',
+    '尾随两个空格是硬换行  \n下一行',
+  ]) {
+    const html = markdownToVisualHtml(md)
+    assert.equal(visualHtmlToMarkdown(html), md, md)
+    root.innerHTML = html
+    assert.equal(serialize(root), md, md)
+  }
+  assert.match(markdownToVisualHtml('+ 甲\n+ 乙'), /<ul data-marker="\+"><li>甲<\/li><li>乙<\/li><\/ul>/)
+  serialize.dispose()
+  dom.window.close()
+})
+
+it('空正文第一行是根下裸文本，回车后浏览器给第二行建块，两段都要写回', async () => {
+  const { createVisualMarkdownSerializer } = await import('./noteVisual')
+  const { createRequire } = await import('node:module')
+  const require = createRequire(import.meta.url)
+  const { JSDOM } = require(require.resolve('jsdom', { paths: [require.resolve('isomorphic-dompurify')] }))
+  const dom = new JSDOM('<main></main>')
+  const root = dom.window.document.querySelector('main')
+  const serialize = createVisualMarkdownSerializer()
+  // 前四条是 Chrome 真实按键后的 innerHTML：英文直敲、中文输入法组字、连按两次回车、
+  // 回到第一行行尾再回车。
+  for (const [html, md] of [
+    ['First AAA<div>Second BBB</div>', 'First AAA\n\nSecond BBB'],
+    ['第一段<div>第二段</div>', '第一段\n\n第二段'],
+    ['A<div><br></div><div>B</div>', 'A\n\nB'],
+    ['A<div>M<br><div>B</div></div>', 'A\n\nM\n\nB'],
+    ['First <strong>AAA</strong><div>Second BBB</div><div>Third</div>', 'First **AAA**\n\nSecond BBB\n\nThird'],
+    ['<p>甲</p>尾巴', '甲\n\n尾巴'],
+    ['<p>甲</p>\n<p>乙</p>', '甲\n\n乙'],
+  ] as const) {
+    assert.equal(visualHtmlToMarkdown(html), md, html)
+    root.innerHTML = html
+    assert.equal(serialize(root), md, html)
+  }
+  assert.equal(visualHtmlToMarkdown('<blockquote>引子<p>正文</p></blockquote>'), '> 引子\n>\n> 正文')
   serialize.dispose()
   dom.window.close()
 })

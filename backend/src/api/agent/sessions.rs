@@ -1,6 +1,7 @@
 //! Agent API — sessions
 use super::*;
 use crate::error::HttpError;
+pub(crate) use crate::services::agent::sessions::*;
 use myriad_error::AppError;
 
 fn session_store_http(context: &'static str, error: impl std::fmt::Display) -> HttpError {
@@ -8,36 +9,13 @@ fn session_store_http(context: &'static str, error: impl std::fmt::Display) -> H
     HttpError(AppError::internal(format!("Failed to {context}")))
 }
 
-fn session_store_failed(context: &'static str, error: impl std::fmt::Display) -> String {
-    tracing::error!(%error, context, "agent session store failed");
-    format!("Failed to {context}")
-}
-
-fn session_mode(context: Option<&Value>) -> crate::services::agent::AgentInteractionMode {
-    match context
-        .and_then(|value| value.get("mode"))
-        .and_then(Value::as_str)
-    {
-        Some("chat") => crate::services::agent::AgentInteractionMode::Chat,
-        _ => crate::services::agent::AgentInteractionMode::Work,
-    }
-}
-
-fn session_context(mode: crate::services::agent::AgentInteractionMode) -> Value {
-    json!({ "mode": mode.as_str() })
-}
-
-// 会话管理 API
-
-/// 创建会话
-/// POST /api/agent/sessions
 pub async fn create_session(
     State(db): State<DatabaseConnection>,
     Extension(claims): Extension<Claims>,
 ) -> Result<Json<Value>, HttpError> {
     let user_id = parse_user_id(&claims)?;
     let session_id = format!("ses_{}", uuid::Uuid::new_v4().simple());
-    let now = Utc::now().fixed_offset();
+    let now = crate::clock::now().fixed_offset();
 
     let session = agent_sessions::ActiveModel {
         id: Set(session_id.clone()),
@@ -122,6 +100,8 @@ pub async fn list_sessions(
     let sessions = agent_sessions::Entity::find()
         .filter(agent_sessions::Column::UserId.eq(user_id))
         .filter(agent_sessions::Column::Archived.eq(false))
+        // A group's conversation is not one of theirs to open and continue.
+        .filter(private_sessions())
         .order_by_desc(agent_sessions::Column::LastActiveAt)
         .paginate(&db, limit)
         .fetch_page(page_index)
@@ -143,6 +123,40 @@ pub async fn list_sessions(
         .collect();
 
     Ok(Json(json!({ "sessions": sessions_json })))
+}
+
+/// The panel conversation last talked in, for the panel to take up again
+/// when it is opened anew (`{ "session": null }` when there is none to).
+/// GET /api/agent/panel-chat
+pub async fn panel_chat(
+    State(db): State<DatabaseConnection>,
+    Extension(claims): Extension<Claims>,
+) -> Result<Json<Value>, HttpError> {
+    let user_id = parse_user_id(&claims)?;
+    let Some(id) = crate::services::agent::panel_work::current(&db, user_id).await else {
+        return Ok(Json(json!({ "session": null })));
+    };
+    let session = agent_sessions::Entity::find_by_id(&id)
+        .filter(agent_sessions::Column::UserId.eq(user_id))
+        .filter(agent_sessions::Column::Archived.eq(false))
+        .filter(private_sessions())
+        .one(&db)
+        .await
+        .map_err(|error| session_store_http("find session", error))?
+        .filter(|session| {
+            session_mode(session.context.as_ref())
+                == crate::services::agent::AgentInteractionMode::Chat
+        });
+    Ok(Json(json!({
+        "session": session.map(|s| json!({
+            "id": s.id,
+            "title": s.title,
+            "messageCount": s.message_count,
+            "lastActiveAt": s.last_active_at.to_rfc3339(),
+            "createdAt": s.created_at.to_rfc3339(),
+            "mode": "chat",
+        })),
+    })))
 }
 
 /// 获取会话消息
@@ -193,7 +207,42 @@ pub async fn get_session_messages(
         })
         .collect();
 
-    Ok(Json(json!({ "messages": messages_json })))
+    // Her cards before the site owner, where the chat stood when each came
+    // (the lines that are a card or carry one), for the page to put among
+    // the messages by time.
+    let mut body = json!({ "messages": messages_json });
+    if crate::services::site_owner::site_owner_user_id(&db).await == Ok(user_id)
+        && let Ok(cards) =
+            crate::services::agent::merope::cards::lines_in(&db, user_id, &session_id).await
+    {
+        body["cards"] = cards.into();
+    }
+    Ok(Json(body))
+}
+
+/// Has her forget one line of a conversation (D6-g): the line, what it
+/// taught her, and, in the site owner's private talk while her log syncs,
+/// the same on every end (a forget of its row in her log).
+/// DELETE /api/agent/sessions/:id/messages/:message_id
+pub async fn forget_session_message(
+    State(db): State<DatabaseConnection>,
+    Extension(claims): Extension<Claims>,
+    Path((session_id, message_id)): Path<(String, i32)>,
+) -> Result<Json<Value>, HttpError> {
+    let user_id = parse_user_id(&claims)?;
+    let gone =
+        crate::services::agent::memory::manage::forget_line(&db, user_id, &session_id, message_id)
+            .await
+            .map_err(|error| session_store_http("forget message", error))?;
+    let Some(gone) = gone else {
+        return Err(HttpError::from((
+            StatusCode::NOT_FOUND,
+            Json(AppError::public_json("Message not found")),
+        )));
+    };
+    // What went with it, for the panel to take away too.
+    let lines: Vec<i32> = gone.iter().map(|line| line.id).collect();
+    Ok(Json(json!({ "forgotten": lines })))
 }
 
 /// 归档会话
@@ -378,263 +427,6 @@ pub async fn generate_session_title(
 }
 
 /// Durable user-message writes abort the turn; callers must not ignore Err.
-pub(crate) fn require_user_message_persisted<T, E>(result: Result<T, E>) -> Result<T, E> {
-    result
-}
-
-/// 标题降级：截取第一条用户消息
-pub(crate) fn fallback_title(messages: &[agent_messages::Model]) -> String {
-    messages
-        .iter()
-        .find(|m| m.role == "user")
-        .map(|m| {
-            let s: String = m.content.chars().take(47).collect();
-            if m.content.chars().count() > 50 {
-                format!("{}...", s)
-            } else {
-                s
-            }
-        })
-        .unwrap_or_else(|| "New conversation".to_string())
-}
-
-/// 会话消息持久化辅助函数
-pub(crate) async fn persist_user_message(
-    db: &DatabaseConnection,
-    session_id: &str,
-    content: &str,
-) -> Result<(), String> {
-    let now = Utc::now().fixed_offset();
-    let msg = agent_messages::ActiveModel {
-        id: sea_orm::ActiveValue::NotSet,
-        session_id: Set(session_id.to_string()),
-        task_id: Set(None),
-        role: Set("user".to_string()),
-        content: Set(content.to_string()),
-        metadata: Set(None),
-        created_at: Set(now),
-    };
-    let inserted = agent_messages::Entity::insert(msg)
-        .exec(db)
-        .await
-        .map_err(|error| session_store_failed("save user message", error))?;
-    bind_message_media(db, session_id, inserted.last_insert_id, content, None).await;
-    Ok(())
-}
-
-/// Protect media a stored message shows. History is read long after the run,
-/// so its images must not look unreferenced in the media library. Bound as
-/// the session owner: a message cannot pin someone else's media, and guests
-/// bind nothing. Never fails the message write: dead links are skipped and
-/// a binding error is only logged.
-async fn bind_message_media(
-    db: &DatabaseConnection,
-    session_id: &str,
-    message_id: i32,
-    content: &str,
-    metadata: Option<&Value>,
-) {
-    use crate::services::media::{Authority, Citations, Consumer, MediaActor, Unresolved, bind};
-    use sea_orm::TransactionTrait;
-    let owner = agent_sessions::Entity::find_by_id(session_id)
-        .one(db)
-        .await
-        .ok()
-        .flatten()
-        .map(|session| session.user_id);
-    let actor = owner.and_then(|id| MediaActor::user(id).ok());
-    let authority = actor
-        .as_ref()
-        .map_or(Authority::Anonymous, Authority::Actor);
-    let origins = crate::services::media::upgrade::configured_origins().await;
-    let mut citations = Citations::fields(&origins, None, content);
-    if let Some(metadata) = metadata {
-        for citation in Citations::strings(&origins, metadata, |i| format!("meta:{i}")).iter() {
-            citations.push_path(citation.slot.clone(), citation.path.clone());
-        }
-    }
-    let result = async {
-        let txn = db.begin().await?;
-        bind(
-            &txn,
-            &Consumer::agent_message(message_id),
-            &citations,
-            authority,
-            Unresolved::Skip,
-        )
-        .await?;
-        txn.commit().await?;
-        Ok::<_, crate::services::media::MediaError>(())
-    }
-    .await;
-    if let Err(error) = result {
-        tracing::warn!(%error, message_id, "agent message media references not recorded");
-    }
-}
-
-pub(crate) async fn persist_assistant_message(
-    db: &DatabaseConnection,
-    session_id: &str,
-    task_id: Option<&str>,
-    content: &str,
-    metadata: Option<Value>,
-) -> Result<(), String> {
-    let now = Utc::now().fixed_offset();
-    let cited_metadata = metadata.clone();
-    let msg = agent_messages::ActiveModel {
-        id: sea_orm::ActiveValue::NotSet,
-        session_id: Set(session_id.to_string()),
-        task_id: Set(task_id.map(|s| s.to_string())),
-        role: Set("assistant".to_string()),
-        content: Set(content.to_string()),
-        metadata: Set(metadata),
-        created_at: Set(now),
-    };
-    let inserted = agent_messages::Entity::insert(msg)
-        .exec(db)
-        .await
-        .map_err(|error| session_store_failed("save assistant message", error))?;
-    bind_message_media(
-        db,
-        session_id,
-        inserted.last_insert_id,
-        content,
-        cited_metadata.as_ref(),
-    )
-    .await;
-
-    // 更新会话消息计数和最后活跃时间
-    if let Ok(Some(session)) = agent_sessions::Entity::find_by_id(session_id).one(db).await {
-        let mut active: agent_sessions::ActiveModel = session.into();
-        active.last_active_at = Set(now);
-        if let Ok(count) = agent_messages::Entity::find()
-            .filter(agent_messages::Column::SessionId.eq(session_id))
-            .count(db)
-            .await
-        {
-            active.message_count = Set(count as i32);
-        }
-        let _ = active.update(db).await;
-    }
-
-    Ok(())
-}
-
-/// 加载会话历史消息作为对话上下文。
-///
-/// Chat (`for_chat`) 只保留对白；Work 仍可把任务元数据、确认卡和前端动作
-/// 追加进 planner 可见内容。
-/// Her spoken reply was cut off after it had been saved whole: the voice runs
-/// behind the text, so mark it as possibly not heard to the end.
-pub(crate) async fn mark_spoken_reply_cut_off(
-    db: &DatabaseConnection,
-    session_id: &str,
-    run_id: &str,
-) -> Result<bool, sea_orm::DbErr> {
-    let recent = agent_messages::Entity::find()
-        .filter(agent_messages::Column::SessionId.eq(session_id))
-        .filter(agent_messages::Column::Role.eq("assistant"))
-        .order_by_desc(agent_messages::Column::CreatedAt)
-        .paginate(db, 4)
-        .fetch_page(0)
-        .await?;
-    let Some(reply) = recent.into_iter().find(|message| {
-        message
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get("runId"))
-            .and_then(Value::as_str)
-            == Some(run_id)
-    }) else {
-        return Ok(false);
-    };
-    let mut metadata = reply.metadata.clone().unwrap_or_else(|| json!({}));
-    if let Some(object) = metadata.as_object_mut() {
-        object.insert(
-            crate::services::agent::chat_prompt::CUT_OFF_KEY.into(),
-            json!(crate::services::agent::chat_prompt::cut_off_kind(true)),
-        );
-    }
-    let mut active: agent_messages::ActiveModel = reply.into();
-    active.metadata = Set(Some(metadata));
-    active.update(db).await?;
-    Ok(true)
-}
-
-pub(crate) async fn load_session_history(
-    db: &DatabaseConnection,
-    session_id: &str,
-    max_messages: u64,
-    for_chat: bool,
-) -> Result<Vec<crate::services::agent::ConversationMessage>, sea_orm::DbErr> {
-    let messages = agent_messages::Entity::find()
-        .filter(agent_messages::Column::SessionId.eq(session_id))
-        .order_by_desc(agent_messages::Column::CreatedAt)
-        .paginate(db, max_messages)
-        .fetch_page(0)
-        .await?;
-
-    Ok(messages
-        .into_iter()
-        .rev()
-        .map(|message| {
-            crate::services::agent::chat_prompt::reconstruct_conversation_message(
-                message.role,
-                message.content,
-                Some(message.created_at.to_rfc3339()),
-                message.metadata.as_ref(),
-                for_chat,
-            )
-        })
-        .collect())
-}
-
-/// Return the session if id+user+mode match; otherwise insert a new row (None, missing, or mode mismatch).
-pub(crate) async fn ensure_session(
-    db: &DatabaseConnection,
-    session_id: Option<&str>,
-    user_id: i32,
-    mode: crate::services::agent::AgentInteractionMode,
-) -> Result<String, String> {
-    if let Some(sid) = session_id {
-        if let Some(session) = agent_sessions::Entity::find_by_id(sid)
-            .filter(agent_sessions::Column::UserId.eq(user_id))
-            .one(db)
-            .await
-            .map_err(|error| session_store_failed("find session", error))?
-        {
-            if session_mode(session.context.as_ref()) == mode {
-                return Ok(sid.to_string());
-            }
-            tracing::info!(
-                session_id = sid,
-                requested_mode = mode.as_str(),
-                stored_mode = session_mode(session.context.as_ref()).as_str(),
-                "[Agent API] Session mode mismatch; creating an isolated session"
-            );
-        }
-    }
-
-    // 自动创建新会话
-    let new_id = format!("ses_{}", uuid::Uuid::new_v4().simple());
-    let now = Utc::now().fixed_offset();
-    let session = agent_sessions::ActiveModel {
-        id: Set(new_id.clone()),
-        user_id: Set(user_id),
-        title: Set(None),
-        context: Set(Some(session_context(mode))),
-        message_count: Set(0),
-        archived: Set(false),
-        created_at: Set(now),
-        last_active_at: Set(now),
-    };
-    agent_sessions::Entity::insert(session)
-        .exec(db)
-        .await
-        .map_err(|error| session_store_failed("create session", error))?;
-
-    Ok(new_id)
-}
 
 #[cfg(test)]
 mod mode_tests {
@@ -691,15 +483,20 @@ mod title_endpoint_tests {
 
     #[tokio::test]
     async fn title_endpoint_propagates_query_and_write_failures() {
-        let Ok(url) = std::env::var("MYRIAD_MEDIA_TEST_DATABASE_URL") else {
+        let Some(url) = crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"]) else {
             return;
         };
         let schema = format!("title_test_{}", uuid::Uuid::new_v4().simple());
         let admin = Database::connect(&url).await.unwrap();
+        let turn = crate::db::SCHEMA_WORK
+            .acquire()
+            .await
+            .expect("never closed");
         admin
             .execute_unprepared(&format!("CREATE SCHEMA {schema}"))
             .await
             .unwrap();
+        drop(turn);
         let mut options = ConnectOptions::new(url);
         options.set_schema_search_path(&schema).sqlx_logging(false);
         let db = Database::connect(options).await.unwrap();
@@ -716,7 +513,7 @@ mod title_endpoint_tests {
             500,
             "a missing messages table must not become an empty conversation"
         );
-        db.execute_unprepared("CREATE TABLE agent_messages (id SERIAL PRIMARY KEY, session_id TEXT NOT NULL, task_id TEXT, role TEXT NOT NULL, content TEXT NOT NULL, metadata JSONB, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())").await.unwrap();
+        db.execute_unprepared("CREATE TABLE agent_messages (id SERIAL PRIMARY KEY, session_id TEXT NOT NULL, task_id TEXT, role TEXT NOT NULL, content TEXT NOT NULL, metadata JSONB, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), origin TEXT, log_row TEXT)").await.unwrap();
         assert_eq!(
             generate_session_title(
                 State(db.clone()),
@@ -752,10 +549,15 @@ mod title_endpoint_tests {
                 .unwrap();
         assert_eq!(response["title"], "A title");
         db.close().await.unwrap();
+        let turn = crate::db::SCHEMA_WORK
+            .acquire()
+            .await
+            .expect("never closed");
         admin
             .execute_unprepared(&format!("DROP SCHEMA {schema} CASCADE"))
             .await
             .unwrap();
+        drop(turn);
         admin.close().await.unwrap();
     }
 }
@@ -801,7 +603,7 @@ mod message_media_tests {
 
     #[tokio::test]
     async fn stored_messages_protect_the_owners_media_only() {
-        let Ok(url) = std::env::var("MYRIAD_MEDIA_TEST_DATABASE_URL") else {
+        let Some(url) = crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"]) else {
             return;
         };
         let isolated = crate::db::IsolatedSchema::migrated(&url, "message_media").await;
@@ -829,5 +631,96 @@ mod message_media_tests {
             "a message cannot pin another user's media"
         );
         let _ = tokio::fs::remove_dir_all(service.store().root()).await;
+        isolated.drop().await;
+    }
+}
+
+#[cfg(test)]
+mod venue_tests {
+    use super::*;
+    use crate::services::agent::AgentInteractionMode;
+    use sea_orm::ConnectionTrait;
+
+    /// A group's session is the group's from the moment it exists; a private
+    /// request never continues it, and nothing private picks it up.
+    #[tokio::test]
+    async fn a_group_session_never_turns_private() {
+        let Some(url) = crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"]) else {
+            return;
+        };
+        let schema = crate::db::IsolatedSchema::migrated(&url, "session_venue").await;
+        let db = &schema.db;
+        db.execute_unprepared("INSERT INTO users (id, username) VALUES (21, 'owner')")
+            .await
+            .unwrap();
+        let private = ensure_session(db, None, 21, AgentInteractionMode::Chat)
+            .await
+            .unwrap();
+        let group = ensure_session_in(
+            db,
+            None,
+            21,
+            AgentInteractionMode::Chat,
+            Some("telegram:-100123"),
+        )
+        .await
+        .unwrap();
+        let stored = agent_sessions::Entity::find_by_id(&group)
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            session_venue(stored.context.as_ref()).as_deref(),
+            Some("telegram:-100123")
+        );
+        // The group keeps its session; a private request gets its own.
+        let again = ensure_session_in(
+            db,
+            Some(&group),
+            21,
+            AgentInteractionMode::Chat,
+            Some("telegram:-100123"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(again, group);
+        let from_web = ensure_session(db, Some(&group), 21, AgentInteractionMode::Chat)
+            .await
+            .unwrap();
+        assert_ne!(from_web, group);
+        let other_group = ensure_session_in(
+            db,
+            Some(&group),
+            21,
+            AgentInteractionMode::Chat,
+            Some("discord:22"),
+        )
+        .await
+        .unwrap();
+        assert_ne!(other_group, group);
+        // Newest is a group's; the private listing never shows or picks it.
+        db.execute_unprepared(&format!(
+            "UPDATE agent_sessions SET last_active_at = NOW() + interval '1 hour' WHERE id = '{group}'"
+        ))
+        .await
+        .unwrap();
+        let listed: Vec<String> = agent_sessions::Entity::find()
+            .filter(agent_sessions::Column::UserId.eq(21))
+            .filter(private_sessions())
+            .all(db)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|session| session.id)
+            .collect();
+        assert!(listed.contains(&private) && listed.contains(&from_web));
+        assert!(!listed.contains(&group) && !listed.contains(&other_group));
+        let (latest, _) = crate::services::agent::merope::api::store::latest_open_session(db, 21)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(latest, group);
+        schema.drop().await;
     }
 }

@@ -1,4 +1,4 @@
-import type { MeropeStateEventDetail } from '../features/merope/performanceEvents'
+import type { MeropeStateEventDetail } from '@myriad/figure/events'
 import { API_URL } from '../config'
 import apiService from './api'
 
@@ -53,6 +53,8 @@ export interface LiveSpeechEvent {
   performance?: unknown
   merope_state?: unknown
   intention_id?: string
+  /** Said in her own voice: the stream its sound is on, heard instead of `body`. */
+  voice?: string
 }
 
 export type NotificationStreamEvent =

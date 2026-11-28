@@ -1,6 +1,7 @@
+import type { NavIslandItemId } from '@lib/navIslandItems'
 import type { ModuleVisibilityKey } from '../utils/moduleVisibility'
 import type { NavLayout } from '../utils/navLayout'
-import { MyriadStoreIcon } from '@lib/brandIcons'
+import { NAV_ISLAND_ITEMS, NavIslandIcon } from '@lib/navIslandItems'
 
 import {
   memo,
@@ -33,7 +34,6 @@ import {
   subscribeNavLayout,
 } from '../utils/navLayout'
 import { createNavLayoutTransition } from './navLayoutTransition'
-import { navigateAfterStageLeave } from './stageLeaveGate'
 
 interface ModeMetrics {
   height?: number
@@ -51,6 +51,22 @@ interface PrimaryNavItem {
   moduleKey?: ModuleVisibilityKey
   // seo: <a> 直接 navigate；否则 <button> 走 handleNavToPage（可展开二级）。
   asAnchor?: boolean
+  // 后端整页（/blog），点击不进 SPA。
+  fullPage?: boolean
+}
+
+/**
+ * 主条目在主站里怎么跳。条目本身（顺序、地址、模块、图标）在 `shared/nav_island.json`。
+ * /tapp 是已装列表，商店在 /tapp/store，所以按前缀算选中。
+ */
+const PRIMARY_NAV_BEHAVIOR: Record<
+  NavIslandItemId,
+  Pick<PrimaryNavItem, 'asAnchor' | 'fullPage' | 'matchPrefix'>
+> = {
+  main: { asAnchor: true },
+  library: {},
+  phantasi: { fullPage: true },
+  tapp: { asAnchor: true, matchPrefix: true },
 }
 
 const MIN_ISLAND_HEIGHT = 48
@@ -71,73 +87,6 @@ const IconBack = (
     />
   </svg>
 )
-const IconHome = (
-  <svg
-    className="w-5 h-5"
-    fill="none"
-    stroke="currentColor"
-    viewBox="0 0 24 24"
-  >
-    <path
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      strokeWidth="2"
-      d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6"
-    />
-  </svg>
-)
-const IconLibrary = (
-  <svg
-    className="w-5 h-5"
-    fill="none"
-    stroke="currentColor"
-    viewBox="0 0 24 24"
-  >
-    <path
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      strokeWidth="2"
-      d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10"
-    />
-  </svg>
-)
-const IconPhantasi = (
-  <svg
-    className="w-5 h-5"
-    fill="none"
-    stroke="currentColor"
-    viewBox="0 0 24 24"
-  >
-    <path
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      strokeWidth="2"
-      d="M6 4h12a2 2 0 012 2v12a2 2 0 01-2 2H6a2 2 0 01-2-2V6a2 2 0 012-2z"
-    />
-    <path
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      strokeWidth="2"
-      d="M9 4v16M12 8h5M12 12h5"
-    />
-  </svg>
-)
-const IconReports = (
-  <svg
-    className="w-5 h-5"
-    fill="none"
-    stroke="currentColor"
-    viewBox="0 0 24 24"
-  >
-    <path
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      strokeWidth="2"
-      d="M7 12l3-3 3 3 4-4M8 21l4-4 4 4M3 4h18M4 4h16v12a1 1 0 01-1 1H5a1 1 0 01-1-1V4z"
-    />
-  </svg>
-)
-
 function getAnimationTiming(layout: NavLayout = getNavLayoutSnapshot()) {
   const isMobile = layout === 'mobile'
   return {
@@ -326,7 +275,12 @@ const NavIslandTooltip = memo(
           }),
     }
 
-    return createPortal(<div style={style}>{tooltip.text}</div>, document.body)
+    return createPortal(
+      <div className="nav-island-tooltip" style={style}>
+        {tooltip.text}
+      </div>,
+      document.body,
+    )
   },
 )
 
@@ -465,6 +419,10 @@ export function NavigationIsland() {
       // 中断 handleTransition，防止退出定时器在切路由后继续藏导航项。
       cancelAnimationFrame(exitRafRef.current)
       clearTimeout(exitTimerRef.current)
+      // 退场被打断时已打上 exit 的组会一直透明（返回钮只剩空位），一并清掉。
+      navContentRef.current
+        ?.querySelectorAll('.nav-group[data-animation]')
+        .forEach((group) => group.removeAttribute('data-animation'))
 
       const island = navContentRef.current?.closest(
         '.dynamic-island',
@@ -650,7 +608,7 @@ export function NavigationIsland() {
             }
           }, 150)
         }
-        if (!navigateAfterStageLeave(go)) go()
+        go()
       }
     },
     [location.pathname, secondaryNav, handleExpand, navigate, handlePrefetchPath],
@@ -889,65 +847,36 @@ export function NavigationIsland() {
   }, [applyModeMetrics])
 
   useEffect(() => {
-    if (currentRenderMode !== 'secondary') return
+    // 沉浸时岛已隐藏，Esc 归阅读器等前景层；否则一次 Esc 既关文章又收起二级导航。
+    if (currentRenderMode !== 'secondary' || immersiveMode) return
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !isAnimating) {
+      if (e.key === 'Escape' && !e.defaultPrevented && !isAnimating) {
         handleCollapse()
       }
     }
     document.addEventListener('keydown', handleKeyDown)
     return () => document.removeEventListener('keydown', handleKeyDown)
-  }, [currentRenderMode, isAnimating, handleCollapse])
+  }, [currentRenderMode, immersiveMode, isAnimating, handleCollapse])
 
   const primaryNavItems = useMemo<PrimaryNavItem[]>(
     () => {
-      const items: PrimaryNavItem[] = [
-        {
-          id: 'main',
-          path: '/',
-          icon: IconHome,
-          tooltip: t.nav.home,
-          ariaLabel: t.nav.backToHome,
-          asAnchor: true,
-        },
-        {
-          id: 'library',
-          path: '/library',
-          icon: IconLibrary,
-          tooltip: t.nav.library,
-          ariaLabel: t.nav.library,
-          moduleKey: 'library',
-        },
-        {
-          id: 'phantasi',
-          path: '/journal',
-          icon: IconPhantasi,
-          tooltip: t.nav.phantasiReading,
-          ariaLabel: t.nav.phantasiReading,
-          // 手帐是 /journal/* 单路由，默认落在 /journal/feeds 等子路径。
-          matchPrefix: true,
-          moduleKey: 'phantasi',
-        },
-        {
-          id: 'reports',
-          path: '/reports',
-          icon: IconReports,
-          tooltip: t.nav.reports,
-          ariaLabel: t.nav.reports,
-          moduleKey: 'reports',
-        },
-        {
-          id: 'tapp',
-          path: '/tapp',
-          icon: <MyriadStoreIcon className="w-5 h-5" />,
-          // /tapp 是已装列表，商店在 /tapp/store — tip 勿用 tappStore。
-          tooltip: t.nav.tapp,
-          ariaLabel: t.nav.openTapp,
-          matchPrefix: true,
-          asAnchor: true,
-          moduleKey: 'tapp',
-        },
-      ]
+      const items: PrimaryNavItem[] = NAV_ISLAND_ITEMS.map((item) => ({
+        id: item.id,
+        path: item.path,
+        // 换页名字和博客页上的同一个图标一样（styles/site-transition.css）：去博客、回主站时原地交接，
+        // 叠在滑动的选中底色上面。
+        icon: (
+          <NavIslandIcon
+            icon={item.icon}
+            className="w-5 h-5 nav-item__icon"
+            style={{ viewTransitionName: `myriad-nav-icon-${item.id}` }}
+          />
+        ),
+        tooltip: t.nav[item.tip],
+        ariaLabel: t.nav[item.label],
+        moduleKey: item.module ?? undefined,
+        ...PRIMARY_NAV_BEHAVIOR[item.id],
+      }))
 
       return items.filter((item) => {
         if (!item.moduleKey || !hasChecked) return true
@@ -1127,13 +1056,29 @@ export function NavigationIsland() {
                   : location.pathname === item.path
                 const className = `nav-item ${active ? 'active' : ''}`
                 const ariaCurrent = active ? 'page' : undefined
+                // 去博客的换页动效里，博客的选中底色从这里滑过去（styles/site-transition.css）。
+                const content = (
+                  <>
+                    {active ? <span className="nav-item__mark" aria-hidden="true" /> : null}
+                    {item.icon}
+                  </>
+                )
                 return (
                   <div
                     key={item.id}
                     className={`nav-group${i > 0 ? ' nav-group-spaced' : ''}`}
                     data-group={item.id}
                   >
-                    {item.asAnchor ? (
+                    {item.fullPage ? (
+                      <a
+                        href={item.path}
+                        className={className}
+                        data-tooltip={item.tooltip}
+                        aria-label={item.ariaLabel}
+                      >
+                        {content}
+                      </a>
+                    ) : item.asAnchor ? (
                       <a
                         href={item.path}
                         className={className}
@@ -1146,10 +1091,10 @@ export function NavigationIsland() {
                           e.preventDefault()
                           handlePrefetchPath(item.path)
                           const go = () => navigate(item.path)
-                          if (!navigateAfterStageLeave(go)) go()
+                          go()
                         }}
                       >
-                        {item.icon}
+                        {content}
                       </a>
                     ) : (
                       <button
@@ -1161,7 +1106,7 @@ export function NavigationIsland() {
                         onFocus={() => handlePrefetchPath(item.path)}
                         onClick={() => handleNavToPage(item.path)}
                       >
-                        {item.icon}
+                        {content}
                       </button>
                     )}
                   </div>

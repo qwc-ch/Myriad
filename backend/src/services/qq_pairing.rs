@@ -1,6 +1,8 @@
 //! QQ C2C pairing entry: classify inbound text, then shared pairing I/O.
 
-use myriad_agent_rules::channel::{InboundC2cText, PairingBindResult, PairingLookup};
+use myriad_agent_rules::channel::InboundC2cText;
+#[cfg(test)]
+use myriad_agent_rules::channel::PairingLookup;
 use sea_orm::{DatabaseConnection, DbErr};
 use tracing::warn;
 
@@ -123,6 +125,7 @@ mod tests {
             user_openid: "oid".into(),
             content: "帮我查天气".into(),
             images: Vec::new(),
+            ..Default::default()
         };
         let decision = ingest_c2c_text(&event, PairingLookup::Unpaired, false);
         match decision {

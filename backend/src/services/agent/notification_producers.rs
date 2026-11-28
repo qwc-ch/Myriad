@@ -119,7 +119,6 @@ impl NotificationManager {
         .with_event(
             NotificationEventKey::PhantasiNewItems,
             serde_json::json!({
-                "route": "/journal",
                 "source_id": source_id,
                 "source_name": source_name,
                 "new_count": new_count,
@@ -141,9 +140,8 @@ impl NotificationManager {
         if !crate::services::agent::merope::allow_existing_notify(user_id).await {
             return;
         }
-        // Exactly one click target: with Merope on the addressee lands in the
-        // conversation, otherwise the old deep link stands. Carrying both would
-        // leave `route` dead, since the panel resolves `action` first.
+        // With Merope on, the click opens her conversation. There is no journal
+        // page to open otherwise.
         let mut metadata = serde_json::json!({
             "source_id": source_id,
             "source_name": source_name,
@@ -154,8 +152,6 @@ impl NotificationManager {
             metadata["session_id"] = serde_json::json!(
                 crate::services::agent::merope::ingest::latest_session_id_for(user_id).await
             );
-        } else {
-            metadata["route"] = serde_json::json!("/journal");
         }
         let notification = Notification::new(
             user_id,
@@ -196,6 +192,168 @@ impl NotificationManager {
         )
         .with_event(event, metadata);
         self.notify(notification).await;
+    }
+
+    /// One source asked her to judge too often: she stopped judging what it
+    /// tells her for a while (`consciousness::judging`). Said to the
+    /// site's admins once each time it happens.
+    pub async fn notify_judging_paused(&self, source: &str, per_hour: usize, minutes: u64) {
+        for user_id in self.admin_user_ids().await {
+            let notification = Notification::new(
+                user_id,
+                NotificationType::SystemInfo,
+                NotificationPriority::High,
+                format!("She stopped judging events from {source} for {minutes} minutes"),
+                format!(
+                    "{source} asked her to judge more than {per_hour} events within an hour, \
+                     which usually means it is telling the same thing over and over. \
+                     What it sends meanwhile is let go unjudged."
+                ),
+            )
+            .with_event(
+                NotificationEventKey::SystemInfo,
+                serde_json::json!({
+                    "action": ACTION_OPEN_AGENT,
+                    "source": source,
+                    "status": "paused",
+                }),
+            );
+            self.notify(notification).await;
+        }
+    }
+
+    /// Nothing of her own life ran while she should be living on the site
+    /// (`alive::watch`), or she is living again: one notification of the
+    /// site owner's, changed in place, so one stop is told once and its end
+    /// is not another. Only times and counts: `status` and the seconds are
+    /// what the page words it from.
+    pub async fn notify_her_life(
+        &self,
+        owner: i32,
+        said: crate::services::agent::alive::watch::Said,
+    ) {
+        use crate::services::agent::alive::watch::Said;
+        let at = |seconds: i64| {
+            chrono::DateTime::from_timestamp(seconds, 0)
+                .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+                .unwrap_or_default()
+        };
+        let (priority, title, body, metadata) = match said {
+            Said::Stopped { from } => (
+                NotificationPriority::High,
+                "She has stopped living on the site".to_string(),
+                format!(
+                    "None of her own drivers has run since {}. She should be living here: \
+                     her switch is on and the site is her host.",
+                    at(from)
+                ),
+                serde_json::json!({
+                    "action": ACTION_OPEN_AGENT_MANAGE,
+                    "status": "her_life_stopped",
+                    "from": at(from),
+                }),
+            ),
+            Said::Back { from, since } => (
+                NotificationPriority::Normal,
+                "She is living on the site again".to_string(),
+                format!(
+                    "Her own drivers stopped at {} and have run without a gap since {}.",
+                    at(from),
+                    at(since)
+                ),
+                serde_json::json!({
+                    "action": ACTION_OPEN_AGENT_MANAGE,
+                    "status": "her_life_back",
+                    "from": at(from),
+                    "since": at(since),
+                    "stopped_secs": since - from,
+                }),
+            ),
+        };
+        let mut notification = Notification::new(
+            owner,
+            NotificationType::SystemInfo,
+            priority,
+            title,
+            body,
+        )
+        .with_event(NotificationEventKey::SystemInfo, metadata);
+        notification.id = format!("her_life_u{owner}");
+        self.upsert(notification).await;
+    }
+
+    /// A trouble short of her stopping began or ended (`alive::watch`): one
+    /// of her drivers stuck while the others run, or her model not
+    /// answering her. One notification a trouble, changed in place when it
+    /// ends. Times and counts only.
+    pub async fn notify_her_trouble(
+        &self,
+        owner: i32,
+        trouble: crate::services::agent::alive::watch::Trouble,
+        stalled: usize,
+    ) {
+        use crate::services::agent::alive::watch::{Trouble, Turn};
+        let at = |seconds: i64| {
+            chrono::DateTime::from_timestamp(seconds, 0)
+                .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+                .unwrap_or_default()
+        };
+        let (kind, turn) = match trouble {
+            Trouble::Stalled(turn) => ("drivers_stalled", turn),
+            Trouble::Unanswered(turn) => ("model_unanswered", turn),
+        };
+        let (priority, title, body, metadata) = match (kind, turn) {
+            ("drivers_stalled", Turn::Began { from }) => (
+                NotificationPriority::High,
+                "One of her drivers is stuck".to_string(),
+                format!(
+                    "{stalled} of her own drivers have not run since {}, while the rest of her life runs.",
+                    at(from)
+                ),
+                serde_json::json!({
+                    "action": ACTION_OPEN_AGENT_MANAGE,
+                    "status": "her_drivers_stalled",
+                    "from": at(from),
+                    "drivers": stalled,
+                }),
+            ),
+            (_, Turn::Began { from }) => (
+                NotificationPriority::High,
+                "Her model is not answering her".to_string(),
+                format!("Her calls to her model have had no answer since {}.", at(from)),
+                serde_json::json!({
+                    "action": ACTION_OPEN_AGENT_MANAGE,
+                    "status": "her_model_unanswered",
+                    "from": at(from),
+                }),
+            ),
+            (_, Turn::Ended { from, since }) => (
+                NotificationPriority::Normal,
+                if kind == "drivers_stalled" {
+                    "Her drivers run again".to_string()
+                } else {
+                    "Her model answers her again".to_string()
+                },
+                format!("It began at {} and has been gone since {}.", at(from), at(since)),
+                serde_json::json!({
+                    "action": ACTION_OPEN_AGENT_MANAGE,
+                    "status": if kind == "drivers_stalled" { "her_drivers_back" } else { "her_model_back" },
+                    "from": at(from),
+                    "since": at(since),
+                    "lasted_secs": since - from,
+                }),
+            ),
+        };
+        let mut notification = Notification::new(
+            owner,
+            NotificationType::SystemInfo,
+            priority,
+            title,
+            body,
+        )
+        .with_event(NotificationEventKey::SystemInfo, metadata);
+        notification.id = format!("her_{kind}_u{owner}");
+        self.upsert(notification).await;
     }
 
     /// Skill 自动淘汰 / AI 改进完成时通知管理员

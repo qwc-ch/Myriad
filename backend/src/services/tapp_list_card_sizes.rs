@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 
 const MAX_ENTRIES: usize = 256;
 const MAX_TAPP_ID_LEN: usize = 128;
@@ -167,8 +169,8 @@ pub async fn save(
     let result = db
         .execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            "UPDATE users SET tapp_list_card_sizes = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2",
-            [value.into(), user_id.into()],
+            "UPDATE users SET tapp_list_card_sizes = $1, updated_at = $3::timestamptz WHERE id = $2",
+            [value.into(), user_id.into(), crate::clock::now().into()],
         ))
         .await
         .map_err(|e| e.to_string())?;

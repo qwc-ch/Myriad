@@ -642,7 +642,7 @@ pub async fn get_base_url() -> String {
 
 /// ISO 8601 当前时间字符串
 pub fn now_iso8601() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    crate::clock::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
 /// 通用的数据库错误转换为 HTTP 500 响应
@@ -694,13 +694,13 @@ pub async fn insert_local_activity(
     object_type: Option<&str>,
     object_json: serde_json::Value,
 ) -> Result<i32, sea_orm::DbErr> {
-    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+    use sea_orm::{DatabaseBackend, Statement};
     let row = db
         .query_one_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
             r#"INSERT INTO federation_activities
                    (activity_id, user_id, activity_type, object_type, object_json, is_local, published_at)
-               VALUES ($1, $2, $3, $4, $5, true, NOW())
+               VALUES ($1, $2, $3, $4, $5, true, $6::timestamptz)
                RETURNING id"#,
             [
                 activity_id.into(),
@@ -708,6 +708,7 @@ pub async fn insert_local_activity(
                 activity_type.into(),
                 object_type.into(),
                 object_json.into(),
+                crate::clock::now().into(),
             ],
         ))
         .await?;
@@ -721,19 +722,20 @@ pub async fn enqueue_delivery(
     target_inbox: &str,
     status: &str,
 ) -> Result<(), sea_orm::DbErr> {
-    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+    use sea_orm::{DatabaseBackend, Statement};
     let domain = extract_domain(target_inbox).unwrap_or_default();
     db.execute_raw(Statement::from_sql_and_values(
         DatabaseBackend::Postgres,
         r#"INSERT INTO federation_delivery_queue
                (activity_id, target_inbox, target_domain, status, created_at)
-           VALUES ($1, $2, $3, $4, NOW())
+           VALUES ($1, $2, $3, $4, $5::timestamptz)
            ON CONFLICT (activity_id, target_inbox) DO NOTHING"#,
         [
             activity_db_id.into(),
             target_inbox.into(),
             domain.into(),
             status.into(),
+            crate::clock::now().into(),
         ],
     ))
     .await?;
@@ -1554,7 +1556,10 @@ mod tests {
         let body = src
             .split("pub(crate) async fn enqueue_delivery(")
             .nth(1)
-            .and_then(|rest| rest.split("pub(crate) async fn enqueue_delivery_queue").next())
+            .and_then(|rest| {
+                rest.split("pub(crate) async fn enqueue_delivery_queue")
+                    .next()
+            })
             .expect("enqueue_delivery");
         assert!(body.contains("returning_id"));
         assert!(!body.contains("unwrap_or(0)"));

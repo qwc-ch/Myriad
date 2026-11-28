@@ -13,7 +13,9 @@ use sea_orm::{
     FromQueryResult, QueryFilter, Statement, prelude::DateTimeWithTimeZone,
 };
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -405,12 +407,12 @@ pub async fn put_credential(
         r#"
 INSERT INTO tapp_storage
     (user_id, tapp_id, key, value, encrypted_value, binding_fingerprint, created_at, updated_at)
-VALUES ($1, $2, $3, '{"kind":"credential","version":1}'::jsonb, $4, $5, NOW(), NOW())
+VALUES ($1, $2, $3, '{"kind":"credential","version":1}'::jsonb, $4, $5, $6::timestamptz, $6::timestamptz)
 ON CONFLICT (user_id, tapp_id, key) DO UPDATE SET
     value = EXCLUDED.value,
     encrypted_value = EXCLUDED.encrypted_value,
     binding_fingerprint = EXCLUDED.binding_fingerprint,
-    updated_at = NOW()
+    updated_at = $6::timestamptz
 "#,
         vec![
             owner_id.into(),
@@ -418,6 +420,7 @@ ON CONFLICT (user_id, tapp_id, key) DO UPDATE SET
             storage_key(key).into(),
             encrypted.into(),
             binding_fingerprint.into(),
+            crate::clock::now().into(),
         ],
     ))
     .await
@@ -772,14 +775,20 @@ mod tests {
 
     #[tokio::test]
     async fn postgres_status_projection_reads_metadata_without_credential_payload() {
-        let Ok(url) = std::env::var("MYRIAD_TAPP_STORAGE_GUARD_DB") else {
+        let Some(url) = crate::db::test_url(&["MYRIAD_TAPP_STORAGE_GUARD_DB"]) else {
             eprintln!("skipping: set MYRIAD_TAPP_STORAGE_GUARD_DB for the PostgreSQL guard test");
             return;
         };
-        let db = sea_orm::Database::connect(&url)
-            .await
-            .expect("connect guard database");
+        // A migrated schema of its own in the test database: nothing is
+        // written to `public` there.
+        let schema = crate::db::IsolatedSchema::migrated(&url, "tapp_credentials_guard").await;
+        let db = schema.db.clone();
         let owner_id = 2_147_483_599_i32;
+        db.execute_unprepared(&format!(
+            "INSERT INTO users (id, username) VALUES ({owner_id}, 'guard')"
+        ))
+        .await
+        .expect("guard user");
         let tapp_id = "codex.credential.status.guard";
         let cleanup = || {
             Statement::from_sql_and_values(
@@ -814,5 +823,6 @@ VALUES
         );
 
         db.execute_raw(cleanup()).await.expect("remove guard rows");
+        schema.drop().await;
     }
 }

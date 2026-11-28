@@ -23,18 +23,18 @@ import type {
   UpdateRsshubInstanceRequest,
   UpdateSourceRequest,
 } from '../types/phantasi'
-import { parseFeedTopicCards } from '../components/phantasi/logic/feedTopicCards'
+import type { DataTopic } from './dataChangeEvents'
 import { API_URL } from '../config'
+// 直接从源头取，不经 userFacingError：那边带着整张错误码表，评论、伴读这些嵌入页只在出错时才要它。
+import { httpStatusMessage } from '../utils/httpStatus'
 import { KeyedWrites } from '../utils/keyedWrites'
 import { phantasiItemState } from '../utils/phantasiItemState'
-import { PhantasiRevisionChain } from '../utils/phantasiRevisionChain'
 import { phantasiSubject } from '../utils/phantasiSubject'
-import { PhantasiSyncConflictError } from '../utils/phantasiSyncConflict'
 import { requestCache } from '../utils/requestCache'
-import { httpStatusMessage, isUselessErrorText } from '../utils/userFacingError'
+import { isUselessErrorText } from '../utils/uselessErrorText'
 import { ApiError, apiService, parseApiErrorBody } from './api'
+import { announceDataChange, subscribeDataChanges } from './dataChangeEvents'
 import {
-  invalidatePhantasiBoardCache,
   invalidatePhantasiNoteDocsCache,
   invalidatePhantasiSourcesCache,
   invalidatePhantasiStatsCache,
@@ -69,9 +69,19 @@ const CACHE_TTL = {
  * Phantasi subject, and every item a read returns is reported to the shared
  * item state.
  */
+/**
+ * 读请求不带 method。写请求必须说清改了哪类数据（`changes`），成功后告诉别的页面
+ * （创作台的其他窗口）去重新取；不改数据的写（渲染预览、已读、订阅源）写 `null`。
+ */
+type ReadInit = Omit<RequestInit, 'method'> & { method?: 'GET' }
+type WriteInit = Omit<RequestInit, 'method'> & {
+  method: 'POST' | 'PUT' | 'PATCH' | 'DELETE'
+  changes: DataTopic | null
+}
+
 async function request<T>(
   endpoint: string,
-  options: RequestInit = {},
+  { changes, ...options }: (ReadInit & { changes?: never }) | WriteInit = {},
 ): Promise<T> {
   const subject = phantasiSubject.capture()
   const stateRevision = phantasiItemState.getSnapshot()
@@ -100,6 +110,7 @@ async function request<T>(
     ].filter(item => typeof item?.id === 'number')
     phantasiItemState.observeMany(items, stateRevision)
   }
+  if (changes) announceDataChange(changes)
   return data
 }
 
@@ -160,11 +171,6 @@ export function invalidateSourcesCache(): void {
   invalidatePhantasiSourcesCache()
 }
 
-/** Source/note mutations only; not read/star. */
-function invalidateBoardPageCache(): void {
-  invalidatePhantasiBoardCache()
-}
-
 export async function addSource(
   req: AddSourceRequest,
   attributionHeaders?: PhantasiAttributionHeaders,
@@ -175,11 +181,12 @@ export async function addSource(
     error?: string
   }>('/sources', {
     method: 'POST',
+    changes: null,
     body: JSON.stringify(req),
     headers: attributionHeaders,
   })
   invalidateSourcesCache()
-  invalidateBoardPageCache()
+  invalidatePhantasiNoteDocsCache()
   return data.source
 }
 
@@ -192,12 +199,13 @@ export async function updateSource(
     `/sources/${id}`,
     {
       method: 'PUT',
+      changes: null,
       body: JSON.stringify(req),
       headers: attributionHeaders,
     },
   )
   invalidateSourcesCache()
-  invalidateBoardPageCache()
+  invalidatePhantasiNoteDocsCache()
   return data.source
 }
 
@@ -207,10 +215,11 @@ export async function deleteSource(
 ): Promise<void> {
   await request(`/sources/${id}`, {
     method: 'DELETE',
+    changes: null,
     headers: attributionHeaders,
   })
   invalidateSourcesCache()
-  invalidateBoardPageCache()
+  invalidatePhantasiNoteDocsCache()
 }
 
 export async function refreshSource(
@@ -220,11 +229,11 @@ export async function refreshSource(
 ): Promise<number> {
   const data = await request<{ success: boolean; new_items: number }>(
     `/sources/${id}/refresh`,
-    { method: 'POST', headers: attributionHeaders },
+    { method: 'POST', changes: null, headers: attributionHeaders },
   )
   if (!options?.skipCache) {
     invalidateSourcesCache()
-    invalidateBoardPageCache()
+    invalidatePhantasiNoteDocsCache()
   }
   return data.new_items
 }
@@ -238,7 +247,7 @@ export async function refreshSources(
     ids.map((id) => refreshSource(id, attributionHeaders, { skipCache: true })),
   )
   invalidateSourcesCache()
-  invalidateBoardPageCache()
+  invalidatePhantasiNoteDocsCache()
   const failed = results.find(result => result.status === 'rejected')
   if (failed?.status === 'rejected') throw failed.reason
   return results.reduce((sum, result) => sum + (result.status === 'fulfilled' ? result.value : 0), 0)
@@ -262,6 +271,7 @@ export async function discoverSource(
     '/sources/discover',
     {
       method: 'POST',
+      changes: null,
       body: JSON.stringify({ url }),
       headers: attributionHeaders,
       signal: options?.signal,
@@ -281,12 +291,13 @@ export async function importOpml(
     skipped: number
   }>('/import-opml', {
     method: 'POST',
+    changes: null,
     body: JSON.stringify({ opml }),
     headers: attributionHeaders,
     signal: options?.signal,
   })
   invalidateSourcesCache()
-  invalidateBoardPageCache()
+  invalidatePhantasiNoteDocsCache()
   invalidateCategoriesCache()
   return { imported: data.imported, skipped: data.skipped }
 }
@@ -341,6 +352,18 @@ function invalidateCategoriesCache(): void {
   requestCache.delete(phantasiCacheKeys.categories)
 }
 
+/**
+ * 别的页面改了数据：先丢掉本页这一类的读缓存，再通知 `listener` 重新取，
+ * 不然重新取到的还是缓存里的旧数据。
+ */
+export function subscribePhantasiChanges(listener: (topic: DataTopic) => void): () => void {
+  return subscribeDataChanges((topic) => {
+    if (topic === 'notes') invalidatePhantasiNoteDocsCache()
+    else if (topic === 'categories') invalidateCategoriesCache()
+    listener(topic)
+  })
+}
+
 export async function createCategory(
   req: CreateCategoryRequest,
   attributionHeaders?: PhantasiAttributionHeaders,
@@ -349,6 +372,7 @@ export async function createCategory(
     '/categories',
     {
       method: 'POST',
+      changes: 'categories',
       body: JSON.stringify(req),
       headers: attributionHeaders,
     },
@@ -366,6 +390,7 @@ export async function updateCategory(
     `/categories/${id}`,
     {
       method: 'PUT',
+      changes: 'categories',
       body: JSON.stringify(req),
       headers: attributionHeaders,
     },
@@ -396,6 +421,7 @@ export async function addRsshubInstance(
     '/rsshub/instances',
     {
       method: 'POST',
+      changes: null,
       body: JSON.stringify(req),
       headers: attributionHeaders,
     },
@@ -412,6 +438,7 @@ export async function updateRsshubInstance(
     `/rsshub/instances/${id}`,
     {
       method: 'PUT',
+      changes: null,
       body: JSON.stringify(req),
       headers: attributionHeaders,
     },
@@ -425,6 +452,7 @@ export async function deleteCategory(
 ): Promise<void> {
   await request(`/categories/${id}`, {
     method: 'DELETE',
+    changes: 'categories',
     headers: attributionHeaders,
   })
   invalidateCategoriesCache()
@@ -480,98 +508,6 @@ export async function getItem(
   return item
 }
 
-export interface SubscriptionTopicCatalog {
-  topics: string[]
-  cards: string[]
-}
-
-export async function listSubscriptionTopicCatalog(
-  attributionHeaders?: PhantasiAttributionHeaders,
-  options?: { signal?: AbortSignal; forceRefresh?: boolean },
-): Promise<SubscriptionTopicCatalog> {
-  options?.signal?.throwIfAborted()
-  const fetchCatalog = async (signal?: AbortSignal) => {
-    const data = await request<{
-      success: boolean
-      topics?: unknown
-      cards?: unknown
-    }>('/topics', {
-      headers: attributionHeaders,
-      signal,
-    })
-    return {
-      topics: parseFeedTopicCards(data.topics),
-      cards: parseFeedTopicCards(data.cards),
-    }
-  }
-  if (attributionHeaders) return fetchCatalog(options?.signal)
-  if (options?.forceRefresh) requestCache.delete(phantasiCacheKeys.topicCatalog)
-  const catalog = await requestCache.fetch(
-    phantasiCacheKeys.topicCatalog,
-    fetchCatalog,
-    CACHE_TTL.CATEGORIES,
-    false,
-    options?.signal,
-  )
-  options?.signal?.throwIfAborted()
-  return catalog
-}
-
-export async function listSubscriptionTopics(
-  attributionHeaders?: PhantasiAttributionHeaders,
-): Promise<string[]> {
-  return (await listSubscriptionTopicCatalog(attributionHeaders)).topics
-}
-
-export async function setFeedTopicCards(
-  cards: string[],
-): Promise<string[]> {
-  const data = await request<{ success: boolean; cards?: unknown }>(
-    '/topics/cards',
-    { method: 'PUT', body: JSON.stringify({ cards }) },
-  )
-  requestCache.delete(phantasiCacheKeys.topicCatalog)
-  return parseFeedTopicCards(data.cards)
-}
-
-function rememberItemTopic(id: number, topic: string | null): string | null {
-  requestCache.delete(phantasiCacheKeys.item(id))
-  requestCache.delete(phantasiCacheKeys.topicCatalog)
-  invalidateSourcesCache()
-  invalidateBoardPageCache()
-  return topic
-}
-
-export async function setItemTopic(
-  id: number,
-  topic: string | null,
-  attributionHeaders?: PhantasiAttributionHeaders,
-): Promise<string | null> {
-  const data = await request<{ success: boolean; topic: string | null }>(
-    `/items/${id}/topic`,
-    {
-      method: 'PUT',
-      body: JSON.stringify({ topic }),
-      headers: attributionHeaders,
-    },
-  )
-  return rememberItemTopic(id, data.topic ?? null)
-}
-
-export async function suggestItemTopic(
-  id: number,
-  attributionHeaders?: PhantasiAttributionHeaders,
-): Promise<string | null> {
-  const data = await request<{ success: boolean; topic: string | null }>(
-    `/items/${id}/suggest-topic`,
-    {
-      method: 'POST',
-      headers: attributionHeaders,
-    },
-  )
-  return rememberItemTopic(id, data.topic ?? null)
-}
-
 export async function getNotesRssSettings(): Promise<{ enabled: boolean }> {
   const data = await request<{ success: boolean; enabled: boolean }>(
     '/notes/rss',
@@ -584,6 +520,7 @@ export async function setNotesRssEnabled(enabled: boolean): Promise<boolean> {
     '/notes/rss',
     {
       method: 'PUT',
+      changes: null,
       body: JSON.stringify({ enabled }),
     },
   )
@@ -598,12 +535,13 @@ export async function createNote(
     '/notes',
     {
       method: 'POST',
+      changes: 'notes',
       body: JSON.stringify(req),
       headers: attributionHeaders,
     },
   )
   invalidateSourcesCache()
-  invalidateBoardPageCache()
+  invalidatePhantasiNoteDocsCache()
   return { id: data.id, link: data.link }
 }
 
@@ -617,13 +555,14 @@ export async function updateNote(
     `/notes/${id}`,
     {
       method: 'PUT',
+      changes: 'notes',
       body: JSON.stringify(req),
       headers: attributionHeaders,
     },
   )
   invalidateItemCache(id)
   invalidateSourcesCache()
-  invalidateBoardPageCache()
+  invalidatePhantasiNoteDocsCache()
   return { id: data.id, link: data.link }
 }
 
@@ -633,11 +572,12 @@ export async function deleteNote(
 ): Promise<void> {
   await request(`/notes/${id}`, {
     method: 'DELETE',
+    changes: 'notes',
     headers: attributionHeaders,
   })
   invalidateItemCache(id)
   invalidateSourcesCache()
-  invalidateBoardPageCache()
+  invalidatePhantasiNoteDocsCache()
 }
 
 export async function listNoteDocs(
@@ -657,6 +597,7 @@ export async function createNoteDoc(
     '/notes/docs',
     {
       method: 'POST',
+      changes: 'notes',
       body: JSON.stringify(req),
     },
   )
@@ -705,6 +646,7 @@ export async function updateNoteDoc(
     `/notes/docs/${id}`,
     {
       method: 'PUT',
+      changes: 'notes',
       body: JSON.stringify(req),
     },
   )
@@ -713,7 +655,7 @@ export async function updateNoteDoc(
 }
 
 export async function deleteNoteDoc(id: number): Promise<void> {
-  await request(`/notes/docs/${id}`, { method: 'DELETE' })
+  await request(`/notes/docs/${id}`, { method: 'DELETE', changes: 'notes' })
   invalidatePhantasiNoteDocsCache()
 }
 
@@ -724,11 +666,10 @@ export async function updateNoteDocTopic(
 ): Promise<PhantasiNoteDoc> {
   const data = await request<{ success: boolean; doc: PhantasiNoteDoc }>(
     `/notes/docs/${id}/topic`,
-    { method: 'PUT', body: JSON.stringify(req) },
+    { method: 'PUT', changes: 'notes', body: JSON.stringify(req) },
   ).finally(invalidatePhantasiNoteDocsCache)
   if (data.doc.item_id != null) invalidateItemCache(data.doc.item_id)
   invalidateSourcesCache()
-  invalidateBoardPageCache()
   return data.doc
 }
 
@@ -743,11 +684,12 @@ export async function publishNoteDoc(
     doc: PhantasiNoteDoc
   }>(`/notes/docs/${id}/publish`, {
     method: 'POST',
+    changes: 'notes',
     body: JSON.stringify(req),
   })
   if (data.id) invalidateItemCache(data.id)
   invalidateSourcesCache()
-  invalidateBoardPageCache()
+  invalidatePhantasiNoteDocsCache()
   return { id: data.id, link: data.link, doc: data.doc }
 }
 
@@ -759,6 +701,7 @@ export async function scheduleNoteDoc(
     `/notes/docs/${id}/schedule`,
     {
       method: 'POST',
+      changes: 'notes',
       body: JSON.stringify(req),
     },
   )
@@ -774,6 +717,7 @@ export async function unscheduleNoteDoc(
     `/notes/docs/${id}/unschedule`,
     {
       method: 'POST',
+      changes: 'notes',
       body: JSON.stringify(req),
     },
   )
@@ -799,6 +743,7 @@ export async function addNoteAuthor(
     `/notes/docs/${docId}/authors`,
     {
       method: 'POST',
+      changes: 'notes',
       body: JSON.stringify({ user_id: userId }),
     },
   )
@@ -811,7 +756,7 @@ export async function removeNoteAuthor(
 ): Promise<PhantasiNoteAuthor[]> {
   const data = await request<{ success: boolean; authors: PhantasiNoteAuthor[] }>(
     `/notes/docs/${docId}/authors/${userId}`,
-    { method: 'DELETE' },
+    { method: 'DELETE', changes: 'notes' },
   )
   return data.authors
 }
@@ -829,6 +774,7 @@ export async function previewNote(
     '/notes/preview',
     {
       method: 'POST',
+      changes: null,
       body: JSON.stringify({ content_md: contentMd }),
       signal,
     },
@@ -840,7 +786,6 @@ function invalidateItemCache(id: number): void {
   requestCache.delete(phantasiCacheKeys.item(id))
 }
 
-let localRevisions = new PhantasiRevisionChain()
 let itemWrites = new KeyedWrites()
 let writesGeneration = -1
 function currentWrites() {
@@ -848,7 +793,6 @@ function currentWrites() {
   if (subject.generation !== writesGeneration) {
     writesGeneration = subject.generation
     itemWrites = new KeyedWrites()
-    localRevisions = new PhantasiRevisionChain()
   }
   return { subject, writes: itemWrites }
 }
@@ -866,11 +810,11 @@ export async function markRead(
   attributionHeaders?: PhantasiAttributionHeaders,
 ): Promise<void> {
   return writeItem(itemId, async () => {
-  const saved = await request<{ previous_revision?: number; revision?: number }>(`/items/${itemId}/read`, {
+  await request(`/items/${itemId}/read`, {
     method: 'POST',
+    changes: null,
     headers: attributionHeaders,
   })
-  localRevisions.record(itemId, saved.previous_revision, saved.revision)
   phantasiItemState.commit(itemId, { is_read: true })
   invalidateItemCache(itemId)
   invalidateStatsCache()
@@ -882,11 +826,11 @@ export async function markUnread(
   attributionHeaders?: PhantasiAttributionHeaders,
 ): Promise<void> {
   return writeItem(itemId, async () => {
-  const saved = await request<{ previous_revision?: number; revision?: number }>(`/items/${itemId}/unread`, {
+  await request(`/items/${itemId}/unread`, {
     method: 'POST',
+    changes: null,
     headers: attributionHeaders,
   })
-  localRevisions.record(itemId, saved.previous_revision, saved.revision)
   phantasiItemState.commit(itemId, { is_read: false })
   invalidateItemCache(itemId)
   invalidateStatsCache()
@@ -898,11 +842,11 @@ export async function starItem(
   attributionHeaders?: PhantasiAttributionHeaders,
 ): Promise<void> {
   return writeItem(itemId, async () => {
-  const saved = await request<{ previous_revision?: number; revision?: number }>(`/items/${itemId}/star`, {
+  await request(`/items/${itemId}/star`, {
     method: 'POST',
+    changes: null,
     headers: attributionHeaders,
   })
-  localRevisions.record(itemId, saved.previous_revision, saved.revision)
   invalidateStatsCache()
   phantasiItemState.commit(itemId, { is_starred: true })
   invalidateItemCache(itemId)
@@ -914,11 +858,11 @@ export async function unstarItem(
   attributionHeaders?: PhantasiAttributionHeaders,
 ): Promise<void> {
   return writeItem(itemId, async () => {
-  const saved = await request<{ previous_revision?: number; revision?: number }>(`/items/${itemId}/unstar`, {
+  await request(`/items/${itemId}/unstar`, {
     method: 'POST',
+    changes: null,
     headers: attributionHeaders,
   })
-  localRevisions.record(itemId, saved.previous_revision, saved.revision)
   invalidateStatsCache()
   phantasiItemState.commit(itemId, { is_starred: false })
   invalidateItemCache(itemId)
@@ -941,12 +885,12 @@ export async function markAllRead(
     '/mark-all-read',
     {
       method: 'POST',
+      changes: null,
       body: JSON.stringify(options),
       headers: attributionHeaders,
     },
   )
   for (const change of data.changes ?? []) {
-    localRevisions.record(change.item_id, change.previous_revision, change.revision)
     phantasiItemState.commit(change.item_id, { is_read: true })
     invalidateItemCache(change.item_id)
   }
@@ -981,135 +925,6 @@ export async function getStats(
   )
   options?.signal?.throwIfAborted()
   return stats
-}
-
-interface PhantasiSyncStateItem {
-  expected_revision?: number
-  item_id: number
-  is_read?: boolean
-  is_starred?: boolean
-  /** 0–100 */
-  read_progress?: number
-  /** epoch ms */
-  updated_at: number
-}
-
-interface PhantasiSyncStatesResponse {
-  revisions?: Record<number, number>
-  confirmed?: number[]
-  failed?: number[]
-  synced: number
-  conflicts: Array<{
-    item_id: number
-    server_revision?: number
-    server_updated_at: number
-    client_updated_at: number
-  }>
-}
-
-export async function syncReadingStates(
-  states: PhantasiSyncStateItem[],
-  attributionHeaders?: PhantasiAttributionHeaders,
-): Promise<PhantasiSyncStatesResponse> {
-  const subject = phantasiSubject.capture()
-  const ids = new Set<number>()
-  for (const state of states) {
-    if (!Number.isInteger(state.item_id) || state.item_id <= 0 || ids.has(state.item_id)) {
-      throw new Error('Invalid or duplicate article ID in sync batch')
-    }
-    if (state.expected_revision !== undefined && (!Number.isSafeInteger(state.expected_revision) || state.expected_revision < 0)) {
-      throw new Error('Invalid state revision')
-    }
-    ids.add(state.item_id)
-  }
-  if (states.length === 0) {
-    return { synced: 0, conflicts: [] }
-  }
-  // Keep transactions bounded; validate the entire input above before the first write.
-  const merged: PhantasiSyncStatesResponse = { synced: 0, conflicts: [] }
-  for (let offset = 0; offset < states.length; offset += 100) {
-    phantasiSubject.assert(subject)
-    let result: PhantasiSyncStatesResponse
-    try {
-      result = await request<PhantasiSyncStatesResponse>('/sync-states', {
-        method: 'POST',
-        signal: subject.signal,
-        headers: { 'Content-Type': 'application/json', ...attributionHeaders },
-        body: JSON.stringify({ states: states.slice(offset, offset + 100) }),
-      })
-      phantasiSubject.assert(subject)
-    } catch (error) {
-      phantasiSubject.assert(subject)
-      if (error instanceof Error && error.name === 'AbortError') throw error
-      if (offset === 0) throw error
-      // Earlier batches committed. Keep their confirmations and leave the rest retryable.
-      merged.failed = [...(merged.failed ?? []), ...states.slice(offset).map(state => state.item_id)]
-      return merged
-    }
-    merged.synced += result.synced
-    merged.conflicts.push(...result.conflicts)
-    if (result.confirmed) merged.confirmed = [...(merged.confirmed ?? []), ...result.confirmed]
-    if (result.failed) merged.failed = [...(merged.failed ?? []), ...result.failed]
-    if (result.revisions) merged.revisions = { ...merged.revisions, ...result.revisions }
-  }
-  phantasiSubject.assert(subject)
-  return merged
-}
-
-export async function updateReadProgress(
-  itemId: number,
-  progress: number,
-  opts?: { isRead?: boolean; expectedRevision?: number; observedAt?: number; attributionHeaders?: PhantasiAttributionHeaders },
-): Promise<number | undefined> {
-  return writeItem(itemId, async () => {
-  const clamped = Math.max(0, Math.min(100, Math.round(progress)))
-  const result = await syncReadingStates(
-    [
-      {
-        item_id: itemId,
-        read_progress: clamped,
-        expected_revision: localRevisions.advance(itemId, opts?.expectedRevision),
-        is_read: opts?.isRead,
-        updated_at: opts?.observedAt ?? Date.now(),
-      },
-    ],
-    opts?.attributionHeaders,
-  )
-  const conflict = result.conflicts.find(value => value.item_id === itemId)
-  if (conflict) throw new PhantasiSyncConflictError(itemId, conflict.server_revision)
-  if (result.synced !== 1 || result.conflicts.length > 0 || (result.failed?.length ?? 0) > 0 || (result.confirmed !== undefined && !result.confirmed.includes(itemId))) {
-    throw new Error('Reading progress was not saved')
-  }
-  if (typeof opts?.isRead === 'boolean') {
-    phantasiItemState.commit(itemId, { is_read: opts.isRead })
-  }
-  invalidateItemCache(itemId)
-  return result.revisions?.[itemId]
-  })
-}
-
-export function createPhantasiWebSocket(
-  onMessage: (notification: any) => void,
-  onError?: (error: Event) => void,
-): WebSocket {
-  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-  const ws = new WebSocket(`${protocol}//${window.location.host}/api/phantasi/ws`)
-
-  ws.onmessage = (event) => {
-    try {
-      const data = JSON.parse(event.data)
-      onMessage(data)
-    } catch (e) {
-      console.error('Failed to parse WebSocket message:', e)
-    }
-  }
-
-  ws.onerror = (error) => {
-    console.error('WebSocket error:', error)
-    onError?.(error)
-  }
-
-  return ws
 }
 
 interface CommentsResponse {
@@ -1200,6 +1015,7 @@ export async function createComment(
 ): Promise<{ success: boolean; comment: CommentItem; error?: string }> {
   return request(`/items/${itemId}/comments`, {
     method: 'POST',
+    changes: 'comments',
     body: JSON.stringify(req),
     headers: attributionHeaders,
   })
@@ -1212,6 +1028,7 @@ export async function updateComment(
 ): Promise<{ success: boolean; comment: CommentItem; error?: string }> {
   return request(`/comments/${commentId}`, {
     method: 'PUT',
+    changes: 'comments',
     body: JSON.stringify(req),
     headers: attributionHeaders,
   })
@@ -1223,6 +1040,7 @@ export async function deleteComment(
 ): Promise<{ success: boolean; error?: string }> {
   return request(`/comments/${commentId}`, {
     method: 'DELETE',
+    changes: 'comments',
     headers: attributionHeaders,
   })
 }
@@ -1254,6 +1072,7 @@ export async function createReply(
 ): Promise<{ success: boolean; comment: CommentItem; error?: string }> {
   return request(`/items/${itemId}/comments`, {
     method: 'POST',
+    changes: 'comments',
     body: JSON.stringify({
       selected_text: '',
       comment,
@@ -1274,6 +1093,7 @@ export async function applySourceApplication(
 ): Promise<{ success: boolean; application: { id: number; status: string } }> {
   return request('/applications', {
     method: 'POST',
+    changes: 'reviews',
     body: JSON.stringify(req),
   })
 }
@@ -1301,6 +1121,7 @@ export async function approveSourceApplication(
 }> {
   return request(`/applications/${id}/approve`, {
     method: 'POST',
+    changes: 'reviews',
     body: JSON.stringify(req ?? {}),
   })
 }
@@ -1311,6 +1132,7 @@ export async function rejectSourceApplication(
 ): Promise<{ success: boolean; application: PhantasiSourceApplication }> {
   return request(`/applications/${id}/reject`, {
     method: 'POST',
+    changes: 'reviews',
     body: JSON.stringify(req ?? {}),
   })
 }
@@ -1318,7 +1140,7 @@ export async function rejectSourceApplication(
 export async function deleteSourceApplication(
   id: number,
 ): Promise<{ success: boolean }> {
-  return request(`/applications/${id}`, { method: 'DELETE' })
+  return request(`/applications/${id}`, { method: 'DELETE', changes: 'reviews' })
 }
 
 export type NoteEditorDefaultView = 'write' | 'visual' | 'preview'
@@ -1343,7 +1165,7 @@ export async function getNoteEditorPreference(signal?: AbortSignal): Promise<Not
   return data.default_view
 }
 export async function saveNoteEditorPreference(defaultView: NoteEditorDefaultView): Promise<void> {
-  await request('/notes/editor-preference', { method: 'PUT', body: JSON.stringify({ default_view: defaultView }) })
+  await request('/notes/editor-preference', { method: 'PUT', changes: null, body: JSON.stringify({ default_view: defaultView }) })
 }
 export async function getNoteHistory(id: number, signal?: AbortSignal): Promise<NoteHistorySummary[]> {
   const data = await request<{ history: NoteHistorySummary[] }>(`/notes/docs/${id}/history`, { signal })
@@ -1355,7 +1177,7 @@ export async function getNoteHistoryEntry(id: number, version: number, signal?: 
 }
 export async function restoreNoteHistory(id: number, version: number, revision: number, clientRequestId: string, current: NoteHistoryEntry['snapshot']): Promise<PhantasiNoteDoc> {
   const data = await request<{ doc: PhantasiNoteDoc }>(`/notes/docs/${id}/history/${version}/restore`, {
-    method: 'POST', body: JSON.stringify({ revision, client_request_id: clientRequestId, current }),
+    method: 'POST', changes: 'notes', body: JSON.stringify({ revision, client_request_id: clientRequestId, current }),
   })
   invalidatePhantasiNoteDocsCache()
   return data.doc

@@ -5,7 +5,7 @@
 
 use super::HandlerContext;
 use crate::GLOBAL_DYNAMIC_CONFIG;
-use crate::models::entities::{tapp_storage, tapps};
+use crate::models::entities::tapp_storage;
 use crate::services::agent::resource_create_pure::{
     AGENT_BOOKMARKS_TAPP_ID, AGENT_NOTES_TAPP_ID, AGENT_REMINDERS_TAPP_ID, AGENT_REPORTS_TAPP_ID,
     agent_page_require_core_source, extract_html_title, extract_note_content, extract_string_tags,
@@ -15,7 +15,6 @@ use crate::services::agent::resource_create_pure::{
     reminder_repeat_or_default, render_report_content, require_nonempty_code,
     resolve_bookmark_title, truncate_json_for_prompt,
 };
-use crate::services::data_paths::paths;
 use crate::services::permission_service::{TappPermissionService, UserRole};
 use crate::services::tapp_install::select_install_approved_permissions;
 use crate::services::tapp_package_read::{installed_core_entry, installed_page_entry};
@@ -91,15 +90,15 @@ async fn persist_agent_tapp(
     // The same install core as any direct install: validation, conflict
     // check, canonical owner and staged activation instead of writing the
     // live directory and inserting the row by hand.
-    crate::api::tapp_store::install_generated(
+    crate::services::tapp_packages::install_generated(
         ctx.db,
         ctx.user_id,
         typed_manifest,
         HashMap::from([(core_entry, code.to_string()), (page_entry, page_source)]),
     )
     .await
-    .map_err(|error| error.0.to_string())?;
-    Ok(Utc::now())
+    .map_err(|error| error.to_string())?;
+    Ok(crate::clock::now())
 }
 
 async fn execute_tapp_generate(
@@ -153,7 +152,7 @@ Return valid JSON only:
 }}"#
     );
 
-    let result = analyzer.analyze(&prompt).await.map_err(|e| {
+    let result = analyzer.text(&prompt).await.map_err(|e| {
         tracing::error!(error = %e, "Tapp generation failed");
         "Tapp generation failed".to_string()
     })?;
@@ -276,7 +275,7 @@ async fn execute_report_create(
         .and_then(|v| v.as_str())
         .unwrap_or("markdown");
 
-    let now = Utc::now();
+    let now = crate::clock::now();
     let content = render_report_content(
         title,
         format,
@@ -306,10 +305,11 @@ async fn execute_report_create(
         updated_at: Set(now.into()),
         ..Default::default()
     };
-    new_record
+    let stored = new_record
         .insert(ctx.db)
         .await
         .map_err(|error| persist_resource_error("report", error))?;
+    crate::services::tapp_storage::record_storage_media(ctx.db, stored.id, Some(ctx.user_id)).await;
 
     tracing::info!(report_id = %report_id, title = %title, "[ReportCreate] Report persisted");
 
@@ -348,7 +348,7 @@ async fn execute_reminder_create(
         .ok_or("Missing datetime")?;
     let repeat = reminder_repeat_or_default(params.get("repeat").and_then(|v| v.as_str()));
 
-    let now = Utc::now();
+    let now = crate::clock::now();
     let reminder_id = format_reminder_id(now.timestamp_millis());
 
     let reminder_data = json!({
@@ -369,10 +369,11 @@ async fn execute_reminder_create(
         updated_at: Set(now.into()),
         ..Default::default()
     };
-    new_record
+    let stored = new_record
         .insert(ctx.db)
         .await
         .map_err(|error| persist_resource_error("reminder", error))?;
+    crate::services::tapp_storage::record_storage_media(ctx.db, stored.id, Some(ctx.user_id)).await;
 
     Ok(json!({
         "success": true,
@@ -401,7 +402,7 @@ async fn execute_note_create(
     let title = params.get("title").and_then(|v| v.as_str());
     let tags = extract_string_tags(params, "tags");
 
-    let now = Utc::now();
+    let now = crate::clock::now();
     let note_id = format_note_id(now.timestamp_millis());
     let auto_title = note_auto_title(title, &content, 30);
 
@@ -423,10 +424,11 @@ async fn execute_note_create(
         updated_at: Set(now.into()),
         ..Default::default()
     };
-    new_record
+    let stored = new_record
         .insert(ctx.db)
         .await
         .map_err(|error| persist_resource_error("note", error))?;
+    crate::services::tapp_storage::record_storage_media(ctx.db, stored.id, Some(ctx.user_id)).await;
 
     Ok(json!({
         "success": true,
@@ -458,7 +460,7 @@ async fn execute_bookmark_save(
     let description = params.get("description").and_then(|v| v.as_str());
     let tags = extract_string_tags(params, "tags");
 
-    let now = Utc::now();
+    let now = crate::clock::now();
     let bookmark_id = format_bookmark_id(now.timestamp_millis());
 
     // 尝试获取网页标题（SSRF：outbound_security 公网 DNS 钉扎、禁止重定向）
@@ -514,10 +516,11 @@ async fn execute_bookmark_save(
         updated_at: Set(now.into()),
         ..Default::default()
     };
-    new_record
+    let stored = new_record
         .insert(ctx.db)
         .await
         .map_err(|error| persist_resource_error("bookmark", error))?;
+    crate::services::tapp_storage::record_storage_media(ctx.db, stored.id, Some(ctx.user_id)).await;
 
     Ok(json!({
         "success": true,

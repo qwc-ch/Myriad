@@ -1,30 +1,26 @@
+import type { CSSProperties } from 'react'
 import {
   AnimatePresenceShim as AnimatePresence,
   motionShim as motion,
 } from '@lib/motionShim'
 import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { useI18n } from '../../../../contexts/I18nContext'
-import { useLoopAnimation } from '../../../../hooks/animation'
+import {
+  pairPageCount,
+  REPORT_PAIR_DWELL_MS,
+  useReportDetailPage,
+} from '../reportPaging'
+import '../ambient.css'
 
 export const MusicStatsWidget = memo(
   ({
     data,
     allowLoop = true,
-    triggerKey,
   }: {
     data?: any
     allowLoop?: boolean
-    triggerKey?: unknown
   }) => {
     const { t } = useI18n()
-
-    const { isAnimating } = useLoopAnimation({
-      duration: 5000,
-      trigger: triggerKey,
-      enabled: allowLoop,
-    })
-
-    const canAnimate = allowLoop && isAnimating
 
     const moodKeywords = useMemo(
       () => data?.mood_keywords || [],
@@ -42,7 +38,7 @@ export const MusicStatsWidget = memo(
 
     const formatNumber = (num: number) => {
       if (num >= 10000)
-        return `${(num / 10000).toFixed(1)}${t.reportsPage.tenThousandSuffix}`
+        return `${(num / 10000).toFixed(1)}${t.reportCard.tenThousandSuffix}`
       if (num >= 1000) return `${(num / 1000).toFixed(1)}k`
       return num.toString()
     }
@@ -114,32 +110,25 @@ export const MusicStatsWidget = memo(
         <div className="relative h-full w-full p-3">
           <div className="absolute inset-0 pointer-events-none">
             {bubbles.map((bubble, i) => (
+              // 外层只管入场和悬停放大；外观与上下浮动在内层，用 CSS 一直浮（见 ambient.css）。
               <motion.div
                 key={bubble.tag}
-                className="absolute flex items-center justify-center rounded-full font-bold pointer-events-auto cursor-default"
-                style={{
-                  left: `${bubble.x}%`,
-                  top: `${bubble.y}%`,
-                  width: `${bubble.size}px`,
-                  height: `${bubble.size}px`,
-                  marginLeft: `-${bubble.size / 2}px`,
-                  marginTop: `-${bubble.size / 2}px`,
-                  background: `radial-gradient(120% 120% at 30% 30%, rgba(255,255,255,0.6) 0%, ${bubble.color}20 20%, ${bubble.color}60 100%)`,
-                  border: `1px solid rgba(255,255,255,0.3)`,
-                  color: bubble.color,
-                  fontSize: `${Math.min(Math.max(10, bubble.size / 4), 16)}px`,
-                  textShadow: `0 1px 1px rgba(255,255,255,0.8)`,
-                  zIndex: 10,
-                  willChange: 'transform',
-                  transform: 'translateZ(0)',
-                  backfaceVisibility: 'hidden',
-                }}
+                className="report-mood-bubble absolute rounded-full font-bold pointer-events-auto cursor-default"
+                style={
+                  {
+                    'left': `${bubble.x}%`,
+                    'top': `${bubble.y}%`,
+                    'width': `${bubble.size}px`,
+                    'height': `${bubble.size}px`,
+                    'marginLeft': `-${bubble.size / 2}px`,
+                    'marginTop': `-${bubble.size / 2}px`,
+                    'fontSize': `${Math.min(Math.max(10, bubble.size / 4), 16)}px`,
+                    'zIndex': 10,
+                    '--bubble-color': bubble.color,
+                  } as CSSProperties
+                }
                 initial={{ scale: 0, opacity: 0 }}
-                animate={{
-                  scale: 1,
-                  opacity: 1,
-                  y: [0, -8, 0, 8, 0],
-                }}
+                animate={{ scale: 1, opacity: 1 }}
                 transition={{
                   scale: {
                     type: 'spring',
@@ -148,12 +137,6 @@ export const MusicStatsWidget = memo(
                     delay: i * 0.1,
                   },
                   opacity: { duration: 0.6, delay: i * 0.1 },
-                  y: {
-                    duration: bubble.floatDuration,
-                    repeat: canAnimate ? Infinity : 0,
-                    ease: 'easeInOut',
-                    delay: bubble.floatDelay,
-                  },
                 }}
                 whileHover={{
                   scale: 1.15,
@@ -161,10 +144,20 @@ export const MusicStatsWidget = memo(
                   transition: { duration: 0.3, ease: 'easeOut' },
                 }}
               >
-                <div className="absolute top-[15%] left-[15%] w-[20%] h-[10%] bg-white/30 rounded-full transform -rotate-45" />
-                <span className="relative z-10 mix-blend-multiply dark:mix-blend-normal">
-                  {bubble.tag}
-                </span>
+                <div
+                  className={`report-mood-bubble__body${allowLoop ? ' is-floating' : ''}`}
+                  style={
+                    {
+                      '--float-duration': `${bubble.floatDuration}s`,
+                      '--float-delay': `${bubble.floatDelay}s`,
+                    } as CSSProperties
+                  }
+                >
+                  <div className="absolute top-[15%] left-[15%] w-[20%] h-[10%] bg-white/30 dark:bg-white/15 rounded-full transform -rotate-45" />
+                  <span className="relative z-10 mix-blend-multiply dark:mix-blend-normal">
+                    {bubble.tag}
+                  </span>
+                </div>
               </motion.div>
             ))}
           </div>
@@ -193,7 +186,7 @@ export const MusicStatsWidget = memo(
                   {formatNumber(followerCount)}
                 </span>
                 <span className="text-[9px] tracking-wide mt-0.5 italic font-semibold text-gray-600 dark:text-gray-400 font-georgia">
-                  {t.reportsPage.fans}
+                  {t.reportCard.fans}
                 </span>
               </div>
               <div className="w-px h-5 bg-gray-300 dark:bg-white/20" />
@@ -202,7 +195,7 @@ export const MusicStatsWidget = memo(
                   {formatNumber(playlistCount)}
                 </span>
                 <span className="text-[9px] tracking-wide mt-0.5 italic font-semibold text-gray-600 dark:text-gray-400 font-georgia">
-                  {t.reportsPage.lists}
+                  {t.reportCard.lists}
                 </span>
               </div>
             </motion.div>
@@ -251,11 +244,17 @@ export const NeteaseWidget = memo(
       () => processedData?.library_items || [],
       [processedData?.library_items],
     )
-    const [currentItemIndex, setCurrentItemIndex] = useState(0)
+    // 一页两首。首页由报告卡按页码给；嵌在别处时自己轮换。
+    const paged = useReportDetailPage(
+      pairPageCount(libraryItems.length),
+      REPORT_PAIR_DWELL_MS,
+    )
+    const [ownItemIndex, setCurrentItemIndex] = useState(0)
     const prevShowOverviewRef = useRef(showOverview)
 
     useEffect(() => {
       if (
+        paged === null &&
         prevShowOverviewRef.current &&
         !showOverview &&
         libraryItems.length > 0
@@ -263,10 +262,10 @@ export const NeteaseWidget = memo(
         setCurrentItemIndex((prev) => (prev + 2) % libraryItems.length)
       }
       prevShowOverviewRef.current = showOverview
-    }, [showOverview, libraryItems.length])
+    }, [paged, showOverview, libraryItems.length])
 
     useEffect(() => {
-      if (!showOverview && libraryItems.length > 0) {
+      if (paged === null && !showOverview && libraryItems.length > 0) {
         let cancelled = false
         let timeoutId: number | null = null
         const tick = () => {
@@ -292,7 +291,8 @@ export const NeteaseWidget = memo(
           document.removeEventListener('visibilitychange', onVisibility)
         }
       }
-    }, [showOverview, libraryItems.length])
+    }, [paged, showOverview, libraryItems.length])
+    const currentItemIndex = paged === null ? ownItemIndex : paged * 2
 
     const currentItems = useMemo(
       () =>
@@ -330,7 +330,6 @@ export const NeteaseWidget = memo(
             <MusicStatsWidget
               data={processedData}
               allowLoop={allowLoop}
-              triggerKey={showOverview}
             />
           </motion.div>
         ) : (

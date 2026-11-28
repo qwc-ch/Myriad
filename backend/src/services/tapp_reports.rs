@@ -62,11 +62,19 @@ impl std::error::Error for ReportCatalogError {}
 
 /// Full report content has one wire representation. SDK projections derive their fields from it.
 pub fn platform_report_payload(report: &platform_reports::Model) -> Value {
+    // Reports written since 10-21 keep the platform data only in the
+    // `metadata` column; `content.metadata` stays the SDK's shape for both.
+    let mut content = report.report.clone();
+    if let Some(obj) = content.as_object_mut() {
+        if !obj.contains_key("metadata") {
+            obj.insert("metadata".to_string(), report.metadata.clone());
+        }
+    }
     json!({
         "id": report.id,
         "platform": report.platform,
         "type": "platform",
-        "content": report.report,
+        "content": content,
         "createdAt": report.created_at.to_string()
     })
 }
@@ -235,7 +243,7 @@ pub async fn create_tapp_report(
     metadata: Option<Value>,
 ) -> Result<CreatedTappReport, TappReportCrudError> {
     validate_report_type(report_type)?;
-    let now = chrono::Utc::now().fixed_offset();
+    let now = crate::clock::now().fixed_offset();
     let report_id = format!("report_{report_type}_{}", Uuid::new_v4());
     let storage_key = report_storage_key(&report_id);
     let created_at = now.to_rfc3339();
@@ -262,10 +270,11 @@ pub async fn create_tapp_report(
         updated_at: Set(now),
     };
 
-    storage.insert(db).await.map_err(|error| {
+    let stored = storage.insert(db).await.map_err(|error| {
         tracing::error!(%error, "[TAPP] Failed to create report");
         TappReportCrudError::CreateFailed
     })?;
+    crate::services::tapp_storage::record_storage_media(db, stored.id, Some(user_id)).await;
 
     Ok(CreatedTappReport {
         id: report_id,
@@ -339,7 +348,7 @@ pub async fn update_tapp_report(
         .map_err(|_| TappReportCrudError::Database)?
         .ok_or(TappReportCrudError::NotFound)?;
 
-    let now = chrono::Utc::now().fixed_offset();
+    let now = crate::clock::now().fixed_offset();
     let mut report_data = item.value.clone();
     if let Some(title) = title {
         report_data["title"] = json!(title);
@@ -355,10 +364,11 @@ pub async fn update_tapp_report(
     let mut active: tapp_storage::ActiveModel = item.into();
     active.value = Set(report_data.clone());
     active.updated_at = Set(now);
-    active
+    let stored = active
         .update(db)
         .await
         .map_err(|_| TappReportCrudError::UpdateFailed)?;
+    crate::services::tapp_storage::record_storage_media(db, stored.id, Some(user_id)).await;
     Ok(report_data)
 }
 
@@ -398,11 +408,10 @@ mod tests {
         report_storage_key, validate_report_type,
     };
     use crate::models::entities::platform_reports;
-    use chrono::Utc;
     use serde_json::json;
 
     fn sample_report() -> platform_reports::Model {
-        let now = Utc::now().naive_utc();
+        let now = crate::clock::now().naive_utc();
         platform_reports::Model {
             id: 7,
             user_id: 1,
@@ -429,6 +438,12 @@ mod tests {
         assert_eq!(payload["content"]["card_visuals"]["accent"], "#f00");
         assert_eq!(payload["content"]["summary"], "Played a lot");
         assert_eq!(payload["type"], "platform");
+        // The data dump comes from the column when the report JSON has none.
+        assert_eq!(payload["content"]["metadata"]["source"], "test");
+        let mut legacy = sample_report();
+        legacy.report["metadata"] = json!({ "source": "inline" });
+        let payload = platform_report_payload(&legacy);
+        assert_eq!(payload["content"]["metadata"]["source"], "inline");
     }
 
     #[test]
@@ -436,7 +451,7 @@ mod tests {
         let item = platform_report_list_item(&super::PlatformReportSummary {
             id: 7,
             platform: "steam".into(),
-            created_at: Utc::now().naive_utc(),
+            created_at: crate::clock::now().naive_utc(),
             summary: "Played a lot".into(),
         });
         assert_eq!(item["id"], 7);

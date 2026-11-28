@@ -3,6 +3,8 @@
 //! 按类别组织所有能力定义
 
 mod ai;
+mod blog;
+mod device;
 mod external;
 mod model3d;
 mod phantasi;
@@ -19,6 +21,7 @@ use super::CapabilityRegistry;
 pub fn register_all(registry: &mut CapabilityRegistry) {
     platform::register(registry);
     phantasi::register(registry);
+    blog::register(registry);
     ai::register(registry);
     model3d::register(registry);
     tapp::register(registry);
@@ -27,4 +30,5 @@ pub fn register_all(registry: &mut CapabilityRegistry) {
     seo::register(registry);
     external::register(registry);
     ui::register(registry);
+    device::register(registry);
 }

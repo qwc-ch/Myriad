@@ -21,10 +21,12 @@ pub mod tapp_scheduled_tasks;
 pub mod tapp_task_executions;
 
 // Phantasi 阅读系统实体
+pub mod local_music_playlist_tracks;
+pub mod local_music_playlists;
+pub mod local_music_tracks;
 pub mod media_assets;
-pub mod media_migration_jobs;
 pub mod media_references;
-pub mod media_url_aliases;
+pub mod merope_stickers;
 pub mod phantasi_annotations;
 pub mod phantasi_categories;
 pub mod phantasi_comments;

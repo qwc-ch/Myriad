@@ -13,7 +13,7 @@
   },
   "platform:write": {
     "what": "Ermöglicht das Schreiben oder Aktualisieren von Plattformdateneinträgen.",
-    "chain": "1) Die App ruft Schreib-APIs auf.\n2) Daten landen im Plattformspeicher der Site.\n3) Berichte und Bibliotheksansichten, die davon abhängen, können sich ändern.",
+    "chain": "1) Die App ruft Schreib-APIs auf.\n2) Daten landen im Plattformspeicher der Site.\n3) Berichtskarten, Berichtsbühne und Bibliotheksansichten, die davon abhängen, können sich ändern.",
     "frontend": "Import/Sync in der App; spätere Anzeigen auf der Site.",
     "notes": "Hohe Wirkung — fehlerhafte Schreibvorgänge können Statistiken verfälschen."
   },
@@ -63,18 +63,18 @@
     "what": "Ermöglicht Tripo, 3D-Modelle zu erzeugen, zu riggen oder umzubinden (Bild/Multiview → GLB).",
     "chain": "1) Die App lädt ein Referenzbild oder Modell hoch.\n2) Der Host ruft Tripo auf; der API-Schlüssel gelangt nie in die Sandbox.\n3) Ein gespeichertes GLB liefert eine asset_id; Tapp.model3d.getUrl lädt es in der Sandbox.",
     "frontend": "3D-Erzeugung/Vorschau in der App; Site-Einstellungen „Labor“.",
-    "notes": "Verbraucht Site-Tripo-Guthaben; standardmäßig nicht delegiert. Vorhandene GLBs lesen braucht diese Berechtigung nicht."
+    "notes": "Verbraucht Site-Tripo-Guthaben; standardmäßig nicht delegiert und nie an Gäste delegierbar. Vorhandene GLBs lesen braucht diese Berechtigung nicht."
   },
   "report:read": {
     "what": "Ermöglicht das Lesen vorhandener erzeugter Berichte.",
     "chain": "1) Die App fordert Berichtsinhalt an.\n2) Liest aus dem Berichtsspeicher.\n3) Rendert in der App.",
-    "frontend": "Berichtsmodul; Berichtansichten in der App.",
+    "frontend": "Berichtskarten auf der Startseite und Berichtsbühne; Berichtansichten in der App.",
     "notes": "Erstellt selbst keine Berichte."
   },
   "report:write": {
     "what": "Ermöglicht das Anlegen, Aktualisieren oder Löschen von Berichten.",
-    "chain": "1) Die App schreibt über Berichts-APIs.\n2) Berichtsliste/-inhalt ändert sich.\n3) Die Berichtsseite aktualisiert sich.",
-    "frontend": "Berichtsliste und Detail.",
+    "chain": "1) Die App schreibt über Berichts-APIs.\n2) Berichtsliste/-inhalt ändert sich.\n3) Berichtskarten auf der Startseite und die Bühne aktualisieren sich.",
+    "frontend": "Berichtskarten auf der Startseite und Berichtsbühne.",
     "notes": "Kann für Nutzer sichtbare Berichte löschen — sensibel."
   },
   "storage:read": {
@@ -120,10 +120,10 @@
     "notes": "Nur deklarierte Links funktionieren; sandbox window.open bleibt deaktiviert. Deklarierte Hosts bei der Installation prüfen."
   },
   "network:fetch": {
-    "what": "Ermöglicht deklaratives HTTP und das Laden entfernter Medien/Bilder.",
-    "chain": "1) Die App deklariert Endpunkte oder Remote-Assets.\n2) Der Host prüft/proxied den Netzzugriff.\n3) Die Antwort kehrt in die Sandbox zurück.",
-    "frontend": "Externe Daten, Cover, Medien in der App.",
-    "notes": "Unterliegt Proxy-/CORS-/Sicherheitsrichtlinie; ausgehendes Risiko."
+    "what": "Erlaubt deklarierte serverseitige HTTP-APIs. Entfernte Bilder und Medien brauchen stattdessen media:remote.",
+    "chain": "1) Die App deklariert HTTP-APIs im Manifest.\n2) Der Server prüft und sendet die Anfrage.\n3) Die Antwort geht an die Sandbox zurück.",
+    "frontend": "Externe Daten, die die App über den Host abruft.",
+    "notes": "Ausgehende Anfragen des Servers im Namen der betrachtenden Person; öffnet die Sandbox-CSP nicht für Bilder."
   },
   "media:control": {
     "what": "Ermöglicht die Steuerung der Wiedergabe (Play, Pause, Skip usw.).",
@@ -142,6 +142,12 @@
     "chain": "1) Die App startet Audio.\n2) Nur erlaubte Quellen spielen.\n3) Keine beliebige Remote-Steuerung.",
     "frontend": "SFX / Audioclips in der App.",
     "notes": "Anders als media:control — fokussiert auf Quellen in der Sandbox."
+  },
+  "media:remote": {
+    "what": "Erlaubt der Sandbox, entfernte Bilder, Audio und Video zu laden – aber nur von den Hosts, die in remoteMedia des Manifests stehen und bei der Installation genehmigt wurden.",
+    "chain": "1) Die Tapp deklariert Hosts in remoteMedia.\n2) Wer installiert, genehmigt jeden Host.\n3) Die Sandbox-CSP lässt nur diese Hosts zu; alles andere bleibt blockiert.",
+    "frontend": "Spiel-Avatare, Cover und andere CDN-Bilder in der Tapp, auch für Gäste und Mitglieder sichtbar.",
+    "notes": "Eine Tapp kann über Bild-URLs an diese Hosts senden, was sie über die betrachtende Person liest. Genehmige nur vertrauenswürdige CDNs, nie den eigenen Server des Autors. Basic-Stufe, gilt für alle Rollen; network:fetch erlaubt keine entfernten Bilder mehr."
   },
   "component:theme": {
     "what": "Ermöglicht das Registrieren eigener Designstile für die Site.",

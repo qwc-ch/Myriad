@@ -83,6 +83,61 @@ pub struct RequestContext {
     /// out of `custom_data` by the server; never serialized, so never stored.
     #[serde(skip)]
     pub images: Vec<crate::services::analyzer::ImageInput>,
+    /// A private IM chat, where she may hand work off (see `delegate`). Set
+    /// only by the server for channel turns; never serialized.
+    #[serde(skip)]
+    pub channel_chat: Option<ChannelChat>,
+    /// The web panel's one conversation, where she hands work off too (see
+    /// `panel_work`): what she sees of its pieces. Server-set only.
+    #[serde(skip)]
+    pub panel_work: Option<ChannelChat>,
+    /// In a group, nobody addressed her: she chose to chime in, and why.
+    /// Server-set only; never serialized.
+    #[serde(skip)]
+    pub chime: Option<String>,
+    /// In a group, who spoke to her, as the group knows them. Server-set only.
+    #[serde(skip)]
+    pub speaker: Option<String>,
+    /// Her saying something first in a group: the input stands in for words
+    /// no one said, so nothing is noted as theirs. Server-set only.
+    #[serde(skip)]
+    pub nobody_said: bool,
+    /// Said on a native child: the device whose link it came in on. That
+    /// link reports the device's presence itself. Server-set only.
+    #[serde(skip)]
+    pub on_device: Option<String>,
+    /// A piece she handed off (see `run::ProcessContext::handed_off`).
+    /// Server-set only.
+    #[serde(skip)]
+    pub handed_off: bool,
+    /// Run with nobody there to answer, as the person it is for (their
+    /// instruction come due, `merope::memory_nodes::intents_run`): a
+    /// confirmation is given only where unattended Work may run on its own,
+    /// anything higher is refused, and a run that stops to ask ends there.
+    /// Server-set only; kept with the run, so a resumed run is still it.
+    #[serde(default)]
+    pub unattended: bool,
+    /// The runtime grants this run may use at most, met with what is
+    /// granted at each call: an instruction's grants as it was given. Not an
+    /// autonomy cap (no autonomy grant is asked for). Server-set only.
+    #[serde(default)]
+    pub instruction_cap: Option<Vec<String>>,
+}
+
+/// A private IM chat turn: she talks as herself and may hand work off.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChannelChat {
+    /// What she handed off in this conversation lately, a line a piece
+    /// (`#N「…」` and how it stands), in the order she handed them off.
+    pub works: Vec<String>,
+    /// How many of those wait for their answer now.
+    pub waiting: usize,
+    /// What they wrote came while she was not on the site (D3): when, as a
+    /// fact she reads with it.
+    pub came_while_away: Option<String>,
+    /// The chat app it is in (`ChannelPlatform::slug`), where her log says
+    /// the talk is.
+    pub platform: String,
 }
 
 /// 对话消息
@@ -458,6 +513,10 @@ pub struct UserQuestion {
     pub default_value: Option<String>,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Structured content of a confirmation (which capability, what it changes) for a client
+    /// to render in the reader's language. `question` / `context` stay the plain fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<Value>,
 }
 
 impl UserQuestion {
@@ -710,7 +769,7 @@ impl Recipe {
             steps: Vec::new(),
             expected_output: OutputFormat::Text,
             estimated_duration_ms: 0,
-            created_at: chrono::Utc::now(),
+            created_at: crate::clock::now(),
             metadata: HashMap::new(),
             page_context: None,
             conversation_context: None,
@@ -731,7 +790,7 @@ impl TaskState {
             status: TaskStatus::Pending,
             current_step: 0,
             step_results: HashMap::new(),
-            started_at: chrono::Utc::now(),
+            started_at: crate::clock::now(),
             completed_at: None,
             error: None,
             progress: 0,
@@ -946,10 +1005,11 @@ impl UserQuestion {
             options: None,
             required,
             default_value: None,
-            created_at: chrono::Utc::now(),
+            created_at: crate::clock::now(),
             expires_at: Some(
-                chrono::Utc::now() + chrono::Duration::minutes(DEFAULT_QUESTION_TTL_MINUTES),
+                crate::clock::now() + chrono::Duration::minutes(DEFAULT_QUESTION_TTL_MINUTES),
             ),
+            detail: None,
         }
     }
 
@@ -974,10 +1034,11 @@ impl UserQuestion {
             ]),
             required: true,
             default_value: None,
-            created_at: chrono::Utc::now(),
+            created_at: crate::clock::now(),
             expires_at: Some(
-                chrono::Utc::now() + chrono::Duration::minutes(DEFAULT_QUESTION_TTL_MINUTES),
+                crate::clock::now() + chrono::Duration::minutes(DEFAULT_QUESTION_TTL_MINUTES),
             ),
+            detail: None,
         }
     }
 }
@@ -996,14 +1057,15 @@ mod question_ttl_tests {
             options: None,
             required: true,
             default_value: None,
-            created_at: chrono::Utc::now() - chrono::Duration::minutes(5),
+            created_at: crate::clock::now() - chrono::Duration::minutes(5),
             expires_at: None,
+            detail: None,
         };
-        assert!(!q.is_expired(chrono::Utc::now()));
+        assert!(!q.is_expired(crate::clock::now()));
         q.ensure_expires_at();
         assert!(q.expires_at.is_some());
         let exp = q.expires_at.unwrap();
-        assert!(exp > chrono::Utc::now());
+        assert!(exp > crate::clock::now());
         assert_eq!(
             (exp - q.created_at).num_minutes(),
             DEFAULT_QUESTION_TTL_MINUTES
@@ -1020,11 +1082,12 @@ mod question_ttl_tests {
             options: None,
             required: false,
             default_value: None,
-            created_at: chrono::Utc::now()
+            created_at: crate::clock::now()
                 - chrono::Duration::minutes(DEFAULT_QUESTION_TTL_MINUTES + 1),
             expires_at: None,
+            detail: None,
         };
-        assert!(q.is_expired(chrono::Utc::now()));
+        assert!(q.is_expired(crate::clock::now()));
     }
 }
 
@@ -1064,7 +1127,7 @@ pub enum AgentProgressEvent {
         #[serde(rename = "totalSteps")]
         total_steps: u32,
         /// 各步骤的描述（用于前端展示执行计划）
-        #[serde(rename = "stepDescriptions", skip_serializing_if = "Vec::is_empty")]
+        #[serde(rename = "stepDescriptions", default, skip_serializing_if = "Vec::is_empty")]
         step_descriptions: Vec<String>,
     },
     /// 步骤开始
@@ -1077,6 +1140,13 @@ pub enum AgentProgressEvent {
         total_steps: u32,
         #[serde(rename = "capabilityName")]
         capability_name: String,
+        /// Lets a client show the capability's name in the reader's language.
+        #[serde(
+            rename = "capabilityId",
+            default,
+            skip_serializing_if = "String::is_empty"
+        )]
+        capability_id: String,
         description: String,
     },
     /// 步骤完成
@@ -1094,7 +1164,7 @@ pub enum AgentProgressEvent {
         #[serde(rename = "imageUrl", skip_serializing_if = "Option::is_none")]
         image_url: Option<String>,
         /// 本步要立刻执行的前端动作（不要等整份 recipe 结束）
-        #[serde(rename = "frontendActions", skip_serializing_if = "Vec::is_empty")]
+        #[serde(rename = "frontendActions", default, skip_serializing_if = "Vec::is_empty")]
         frontend_actions: Vec<Value>,
     },
     /// 进度更新
@@ -1135,6 +1205,9 @@ pub enum AgentProgressEvent {
         /// 默认值（供前端预填）
         #[serde(rename = "defaultValue", skip_serializing_if = "Option::is_none")]
         default_value: Option<String>,
+        /// See `UserQuestion::detail`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<Value>,
     },
     /// 会话已创建/确认（通知前端 session_id）
     SessionCreated {
@@ -1150,6 +1223,9 @@ pub enum AgentProgressEvent {
         /// 是否为最后一个 token
         done: bool,
     },
+    /// She is typing her next message, in a chat typed a message at a time
+    /// (see `merope::chat_typing`): the next text is a message of its own.
+    Typing,
     /// 模型思考链流式 token（reasoning_content / thought parts）
     ///
     /// 和 SummaryToken 分开：思考过程进气泡的过程区，不能写进正文。
@@ -1169,7 +1245,12 @@ pub enum AgentProgressEvent {
         outfit_id: Option<String>,
     },
     /// Chat 流式路径发出的播放器控制（`ChatMusicAction::as_str()`）。
-    MusicControl { action: String },
+    /// `share` 带上她要放的那首歌（她自己听过的记录里的那一首）。
+    MusicControl {
+        action: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        song: Option<Value>,
+    },
     /// 错误
     Error {
         #[serde(rename = "taskId", skip_serializing_if = "Option::is_none")]
@@ -1204,5 +1285,37 @@ mod interaction_mode_tests {
         assert_eq!(encoded, serde_json::json!("chat"));
         let decoded: AgentInteractionMode = serde_json::from_value(encoded).unwrap();
         assert_eq!(decoded, AgentInteractionMode::Chat);
+    }
+}
+
+#[cfg(test)]
+mod progress_event_round_trip {
+    use super::*;
+
+    /// A run is rehydrated from its stored events. A field skipped when empty must read
+    /// back as empty, or every Work run (whose plan list is empty) fails to load.
+    #[test]
+    fn events_with_empty_fields_read_back() {
+        let events = vec![
+            AgentProgressEvent::TaskCreated {
+                task_id: "t".into(),
+                message: String::new(),
+                total_steps: 0,
+                step_descriptions: vec![],
+            },
+            AgentProgressEvent::StepStarted {
+                step_id: "s".into(),
+                step_index: 0,
+                total_steps: 1,
+                capability_name: "Edit blog note".into(),
+                capability_id: String::new(),
+                description: String::new(),
+            },
+        ];
+        for event in events {
+            let stored = serde_json::to_value(&event).unwrap();
+            serde_json::from_value::<AgentProgressEvent>(stored.clone())
+                .unwrap_or_else(|error| panic!("{stored} does not read back: {error}"));
+        }
     }
 }

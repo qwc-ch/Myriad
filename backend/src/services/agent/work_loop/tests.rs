@@ -4,7 +4,7 @@ use sea_orm::{ConnectionTrait, DatabaseBackend, Schema, Statement};
 pub(super) fn checkpoint() -> Checkpoint {
     let request = UserRequest {
         raw_input: "Compare the time in Tokyo and UTC".into(),
-        timestamp: chrono::Utc::now(),
+        timestamp: crate::clock::now(),
         user_id: 0,
         context: None,
     };
@@ -38,6 +38,7 @@ pub(super) fn checkpoint() -> Checkpoint {
         active_ms: 0,
         plan: json!([]),
         final_text: String::new(),
+        recall: Default::default(),
     }
 }
 
@@ -190,7 +191,7 @@ fn confirmation_checks_identity_expiry_and_explicit_choice() {
     assert!(apply_answer(&mut state.clone(), &answer(&state, "maybe")).is_err());
     let mut expired = state.clone();
     expired.task.pending_question.as_mut().unwrap().expires_at =
-        Some(chrono::Utc::now() - chrono::Duration::seconds(1));
+        Some(crate::clock::now() - chrono::Duration::seconds(1));
     assert!(apply_answer(&mut expired, &answer(&state, "yes")).is_err());
     input = answer(&state, "yes");
     apply_answer(&mut state, &input).unwrap();
@@ -239,7 +240,7 @@ fn declined_and_interrupted_actions_are_not_replayed() {
 fn work_prompt_receives_live_route_and_request_preferences() {
     let mut state = checkpoint();
     state.request.context = Some(RequestContext {
-        current_route: Some("/journal".into()),
+        current_route: Some("/studio".into()),
         preferences: Some(json!({"language":"zh"})),
         active_platforms: vec!["steam".into()],
         ..Default::default()
@@ -249,9 +250,88 @@ fn work_prompt_receives_live_route_and_request_preferences() {
         state.task.recipe.as_ref().unwrap(),
         &state.task,
     );
-    assert_eq!(evidence["route"], "/journal");
+    assert_eq!(evidence["route"], "/studio");
     assert_eq!(evidence["preferences"]["language"], "zh");
     assert_eq!(evidence["platforms"][0], "steam");
+}
+
+#[tokio::test]
+async fn a_cut_result_names_its_call_and_a_wrong_id_lists_the_saved_ones() {
+    let mut state = checkpoint();
+    let long = json!({"doc": {"content_md": "字".repeat(20_000)}});
+    let call = ToolCall {
+        id: "cap_blog_note_1_abc".into(),
+        name: "cap_blog_note".into(),
+        arguments: "{}".into(),
+    };
+    state.tool_result(call, &long);
+    let ToolMessage::Tool { content, .. } = state.history.last().unwrap() else {
+        panic!("tool result");
+    };
+    assert!(content.contains("call_id \"cap_blog_note_1_abc\""));
+    assert!(content.contains("/doc/content_md"));
+
+    let read = pending("read", "read_result").call;
+    let rest = tools::local_call(
+        &mut state,
+        &read,
+        &json!({"call_id": "cap_blog_note_1_abc", "pointer": "/doc/content_md", "offset": 12_000}),
+        &Default::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rest["total_characters"], 20_000);
+    let wrong = tools::local_call(
+        &mut state,
+        &read,
+        &json!({"call_id": "cap_blog_note"}),
+        &Default::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(wrong.contains("Saved results: cap_blog_note_1_abc"));
+}
+
+#[test]
+fn a_note_for_the_model_never_makes_two_user_turns_in_a_row() {
+    let mut state = checkpoint();
+    let call = pending("c1", "cap_blog_note").call;
+    state.tool_result(call, &json!({"ok": true}));
+    let before = state.history.len();
+    state.note_for_model("[cut off]");
+    assert_eq!(state.history.len(), before);
+    let ToolMessage::Tool { content, .. } = state.history.last().unwrap() else {
+        panic!("tool result");
+    };
+    assert!(content.ends_with("[cut off]"));
+}
+
+#[test]
+fn the_note_editor_names_its_document_where_tools_are_chosen() {
+    let mut state = checkpoint();
+    let page = |metadata: Value| {
+        Some(RequestContext {
+            custom_data: Some(json!({"pageContent": {"title": "测试 2", "metadata": metadata}})),
+            ..Default::default()
+        })
+    };
+    state.request.context = page(json!({"surface": "note_editor", "noteDocId": 3}));
+    let focus = tools::note_editor_focus(&state.request);
+    assert!(focus.contains("blog document 3 (title \"测试 2\")"));
+    assert!(focus.contains("blog.note (docId 3)"));
+    assert!(focus.contains("blog.note.update (docId 3"));
+    assert!(focus.contains("pass edits: find/replace pairs"));
+    assert!(focus.contains("batches of about thirty edits), and skip update_plan"));
+    assert!(focus.contains("page.content and page.understand cannot see"));
+
+    state.request.context = page(json!({"surface": "note_editor", "noteDocId": null}));
+    assert!(tools::note_editor_focus(&state.request).contains("not been saved to the cloud"));
+
+    // Any other page, or none, adds nothing.
+    state.request.context = page(json!({"noteDocId": 3}));
+    assert!(tools::note_editor_focus(&state.request).is_empty());
+    state.request.context = None;
+    assert!(tools::note_editor_focus(&state.request).is_empty());
 }
 
 #[tokio::test]
@@ -269,25 +349,16 @@ async fn failed_discovery_does_not_partially_expand_the_tool_catalog() {
     assert!(state.selected.is_empty());
 }
 
-/// Shared, explicit test database; never falls back to the application's DB.
-pub(super) async fn test_database() -> sea_orm::DatabaseConnection {
-    let url =
-        std::env::var("MYRIAD_WORK_TEST_DATABASE_URL").expect("explicit disposable database URL");
-    let db = sea_orm::Database::connect(url).await.unwrap();
-    let name = db
-        .query_one_raw(Statement::from_string(
-            DatabaseBackend::Postgres,
-            "SELECT current_database() AS name",
-        ))
-        .await
-        .unwrap()
-        .unwrap()
-        .try_get::<String>("", "name")
-        .unwrap();
-    assert_eq!(
-        name, "myriad_work_loop_test",
-        "This test creates tables only in its dedicated database"
-    );
+/// A schema of its own on the test database, with the few tables the work
+/// loop uses; never the application's database, never its default schema. A
+/// child process opens its parent's (`MYRIAD_WORK_TEST_SCHEMA`).
+pub(super) async fn test_database() -> Option<crate::db::IsolatedSchema> {
+    let url = crate::db::test_url(&["MYRIAD_WORK_TEST_DATABASE_URL"])?;
+    let isolated = match std::env::var("MYRIAD_WORK_TEST_SCHEMA") {
+        Ok(schema) => crate::db::IsolatedSchema::existing(&url, &schema).await,
+        Err(_) => crate::db::IsolatedSchema::bare(&url, "work_loop").await,
+    };
+    let db = &isolated.db;
     let schema = Schema::new(DatabaseBackend::Postgres);
     db.execute_raw(
         DatabaseBackend::Postgres.build(
@@ -299,22 +370,26 @@ pub(super) async fn test_database() -> sea_orm::DatabaseConnection {
     .await
     .unwrap();
     for sql in [
-        "CREATE TABLE IF NOT EXISTS tapp_runtime_registry (namespace TEXT NOT NULL, record_id TEXT NOT NULL, subject_id INTEGER, owner_id INTEGER, tapp_id TEXT, runtime_id TEXT, payload JSONB NOT NULL, expires_at BIGINT NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), PRIMARY KEY(namespace,record_id))",
-        "CREATE TABLE IF NOT EXISTS tapp_runtime_mailbox (message_id BIGSERIAL PRIMARY KEY, channel TEXT NOT NULL, runtime_id TEXT NOT NULL, payload JSONB NOT NULL, expires_at BIGINT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS runtime_registry (namespace TEXT NOT NULL, record_id TEXT NOT NULL, subject_id INTEGER, owner_id INTEGER, tapp_id TEXT, runtime_id TEXT, payload JSONB NOT NULL, expires_at BIGINT NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), PRIMARY KEY(namespace,record_id))",
+        "CREATE TABLE IF NOT EXISTS runtime_mailbox (message_id BIGSERIAL PRIMARY KEY, channel TEXT NOT NULL, runtime_id TEXT NOT NULL, payload JSONB NOT NULL, expires_at BIGINT NOT NULL)",
+        // principal/auth snapshot reads is_owner + token_version.
+        "CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, is_admin BOOLEAN NOT NULL, is_owner BOOLEAN NOT NULL DEFAULT false, token_version INTEGER NOT NULL DEFAULT 0)",
     ] {
         db.execute_raw(Statement::from_string(DatabaseBackend::Postgres, sql))
             .await
             .unwrap();
     }
-    db
+    Some(isolated)
 }
 
 #[tokio::test]
-#[ignore = "requires MYRIAD_WORK_TEST_DATABASE_URL pointing to myriad_work_loop_test"]
 async fn postgres_recipe_discovery_is_owner_scoped() {
     use crate::models::entities::agent_task_presets;
     use sea_orm::{ActiveModelTrait, Set};
-    let db = test_database().await;
+    let Some(isolated) = test_database().await else {
+        return;
+    };
+    let db = isolated.db.clone();
     let schema = Schema::new(DatabaseBackend::Postgres);
     db.execute_raw(
         DatabaseBackend::Postgres.build(
@@ -328,7 +403,7 @@ async fn postgres_recipe_discovery_is_owner_scoped() {
     let mut state = checkpoint();
     state.user_id = 8383;
     state.request.user_id = 8383;
-    let now = chrono::Utc::now().fixed_offset();
+    let now = crate::clock::now().fixed_offset();
     let mut own_id = 0;
     for owner in [8383, 8384] {
         let row = agent_task_presets::ActiveModel {
@@ -364,13 +439,16 @@ async fn postgres_recipe_discovery_is_owner_scoped() {
         .unwrap();
     assert!(found.iter().any(|item| item["id"] == own_id));
     assert!(found.iter().all(|item| item["id"] != own_id + 1));
+    isolated.drop().await;
 }
 
 /// Uses an isolated PostgreSQL database; never falls back to the application's DB.
 #[tokio::test]
-#[ignore = "requires MYRIAD_WORK_TEST_DATABASE_URL pointing to myriad_work_loop_test"]
 async fn postgres_fencing_recovery_and_observation_driven_execution() {
-    let db = test_database().await;
+    let Some(isolated) = test_database().await else {
+        return;
+    };
+    let db = isolated.db.clone();
     let mut state = checkpoint();
     store::save(&db, &mut state).await.unwrap();
     assert!(
@@ -439,7 +517,7 @@ async fn postgres_fencing_recovery_and_observation_driven_execution() {
         .task
         .set_pending_question(UserQuestion::free_text("Old question", "", true));
     expired.task.pending_question.as_mut().unwrap().expires_at =
-        Some(chrono::Utc::now() - chrono::Duration::seconds(1));
+        Some(crate::clock::now() - chrono::Duration::seconds(1));
     let old_question = expired
         .task
         .pending_question
@@ -503,9 +581,9 @@ async fn postgres_fencing_recovery_and_observation_driven_execution() {
         input: json!({}),
         input_schema: None,
         result_schema: None,
-        deadline: chrono::Utc::now().to_rfc3339(),
-        created_at: chrono::Utc::now().to_rfc3339(),
-        updated_at: chrono::Utc::now().to_rfc3339(),
+        deadline: crate::clock::now().to_rfc3339(),
+        created_at: crate::clock::now().to_rfc3339(),
+        updated_at: crate::clock::now().to_rfc3339(),
         result: Some(json!({"ok":true})),
         rejection_reason: None,
         source: InteractionSource {
@@ -514,7 +592,7 @@ async fn postgres_fencing_recovery_and_observation_driven_execution() {
         },
     };
     db.execute_raw(Statement::from_sql_and_values(DatabaseBackend::Postgres,
-        "INSERT INTO tapp_runtime_registry(namespace,record_id,payload,expires_at) VALUES ('agent_interaction',$1,$2,EXTRACT(EPOCH FROM NOW())::bigint+900)",
+        "INSERT INTO runtime_registry(namespace,record_id,payload,expires_at) VALUES ('agent_interaction',$1,$2,EXTRACT(EPOCH FROM NOW())::bigint+900)",
         [interaction_id.clone().into(), json!({"subject_id":0,"snapshot":snapshot}).into()])).await.unwrap();
     let matches_result = |rows: Vec<Value>| {
         rows.iter()
@@ -552,13 +630,8 @@ async fn postgres_fencing_recovery_and_observation_driven_execution() {
     // boolean that can authorize a different action after a pause.
     db.execute_raw(Statement::from_string(
         DatabaseBackend::Postgres,
-        "CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, is_admin BOOLEAN NOT NULL)",
-    ))
-    .await
-    .unwrap();
-    db.execute_raw(Statement::from_string(
-        DatabaseBackend::Postgres,
-        "INSERT INTO users VALUES (8181,true) ON CONFLICT(id) DO UPDATE SET is_admin=true",
+        "INSERT INTO users (id, is_admin, is_owner) VALUES (8181, true, false) \
+         ON CONFLICT(id) DO UPDATE SET is_admin=true",
     ))
     .await
     .unwrap();
@@ -597,6 +670,9 @@ async fn postgres_fencing_recovery_and_observation_driven_execution() {
     ))
     .await
     .unwrap();
+    // Raw SQL role writes bypass the service layer; drop the auth snapshot cache.
+    crate::middleware::auth::invalidate_auth_cache_local(8181);
+    crate::services::principal::invalidate_site_owner_cache();
     let approved = approval.pending.front().unwrap().clone();
     assert!(
         !agent
@@ -652,6 +728,7 @@ async fn postgres_fencing_recovery_and_observation_driven_execution() {
         Some(format!("http://{address}/v1")),
     )
     .await;
+    let analyzer = crate::services::agent::work_call::WorkModel::from(analyzer);
     let agent = Agent::new(db.clone()).await;
     let mut state = checkpoint();
     store::save(&db, &mut state).await.unwrap();
@@ -697,6 +774,7 @@ async fn postgres_fencing_recovery_and_observation_driven_execution() {
     );
     assert!(!public.contains("lease_id"));
     server.abort();
+    isolated.drop().await;
 }
 
 #[tokio::test]
@@ -718,4 +796,266 @@ async fn stopping_work_lease_reclaims_cancellation_marker() {
             .unwrap()
             .contains(&task_id)
     );
+}
+
+/// A look at the player or the page can be taken twice; playing, fetching
+/// with confirmation, or writing cannot.
+#[test]
+fn only_calls_that_may_change_something_are_held_as_effects() {
+    let registry = crate::services::agent::capability::CapabilityRegistry::new();
+    let effects = |id: &str| super::has_effects(registry.get(id).expect(id));
+    assert!(!effects("music.status"));
+    assert!(!effects("router.state"));
+    assert!(!effects("page.content"));
+    assert!(effects("music.control"));
+    assert!(effects("http.fetch"), "asks first: may do more than look");
+    assert!(effects("content.write"));
+}
+
+/// Nobody answers the heartbeat: a task of its that stops to ask is over.
+#[test]
+fn an_unattended_task_waiting_for_an_answer_is_over() {
+    let mut state = checkpoint();
+    state.user_id = 7;
+    state.task.status = TaskStatus::WaitingForInput;
+    assert!(
+        !super::unattended_and_waiting(&state),
+        "a person can answer"
+    );
+    state.user_id = crate::services::agent::SYSTEM_USER_ID;
+    assert!(super::unattended_and_waiting(&state));
+    state.task.status = TaskStatus::Running;
+    assert!(!super::unattended_and_waiting(&state));
+}
+
+/// A person's run marked unattended (their instruction come due) is
+/// answered as the heartbeat's: what needs someone there is refused, a
+/// Medium read runs on its own, a question ends it; and the mark is kept
+/// with the run, so a resumed run is still unattended.
+#[test]
+fn a_persons_unattended_run_is_answered_as_the_heartbeats() {
+    let call = |id: &str| PendingCall {
+        call: ToolCall {
+            id: id.into(),
+            name: tools::tool_name(id),
+            arguments: "{}".into(),
+        },
+        capability_id: Some(id.into()),
+        approval: None,
+    };
+    let mut state = checkpoint();
+    state.user_id = 7;
+    let delete = call("file.delete");
+    state.pending.push_back(delete.clone());
+    assert!(
+        !reject_unattended_confirmation(&mut state, &delete, "file.delete", RiskLevel::High),
+        "a person there is asked"
+    );
+    state.request.context = Some(RequestContext {
+        unattended: true,
+        ..Default::default()
+    });
+    let mut high = state.clone();
+    assert!(reject_unattended_confirmation(
+        &mut high,
+        &delete,
+        "file.delete",
+        RiskLevel::High
+    ));
+    assert!(!high.task.step_results["file.delete"].success);
+    let fetch = call("http.fetch");
+    let mut medium = state.clone();
+    medium.pending.push_back(fetch.clone());
+    assert!(!reject_unattended_confirmation(
+        &mut medium,
+        &fetch,
+        "http.fetch",
+        RiskLevel::Medium
+    ));
+    state.task.status = TaskStatus::WaitingForInput;
+    assert!(super::unattended_and_waiting(&state));
+    let kept: Checkpoint = serde_json::from_value(serde_json::to_value(&state).unwrap()).unwrap();
+    assert!(super::unattended_and_waiting(&kept));
+}
+
+/// A tool's error or empty answer is where the run is stuck, once a run; a
+/// refusal is not, until it is the same call a third time.
+#[test]
+fn a_failed_or_empty_tool_call_marks_the_run_stuck_once() {
+    let mut state = checkpoint();
+    state.pending.push_back(pending("declined", "write"));
+    finish_call(
+        &mut state,
+        &pending("declined", "write"),
+        Err("declined".into()),
+        0,
+    );
+    assert!(
+        state.recall.pending.is_none(),
+        "a refusal is no failure to learn from"
+    );
+
+    state.pending.push_back(pending("empty", "search"));
+    finish_tool_call(&mut state, &pending("empty", "search"), Ok(json!([])), 0);
+    let at = state
+        .recall
+        .pending
+        .take()
+        .expect("stuck on an empty result");
+    assert_eq!(at.tool, "search");
+    assert!(at.query.ends_with("returned nothing"));
+
+    state.pending.push_back(pending("failed", "fetch"));
+    finish_tool_call(
+        &mut state,
+        &pending("failed", "fetch"),
+        Err("timeout".into()),
+        0,
+    );
+    assert!(state.recall.pending.is_none(), "once a run");
+
+    let mut repeated = checkpoint();
+    for id in ["1", "2", "3"] {
+        repeated.pending.push_back(pending(id, "write"));
+        finish_call(
+            &mut repeated,
+            &pending(id, "write"),
+            Err("declined".into()),
+            0,
+        );
+    }
+    assert!(
+        repeated
+            .recall
+            .pending
+            .as_ref()
+            .is_some_and(|at| at.query.ends_with("the same call a third time"))
+    );
+}
+
+/// The memory a run was given where stuck is marked when that same tool
+/// fails again after it, and carried to what the run teaches.
+#[test]
+fn the_tool_failing_again_after_its_memory_is_marked() {
+    let mut state = checkpoint();
+    state.recall.used = true;
+    state
+        .recall
+        .shown
+        .push(crate::services::agent::memory::work_memory::Shown {
+            id: "mem_1".into(),
+            stuck: Some("fetch".into()),
+            failed_again: false,
+        });
+    state.pending.push_back(pending("ok", "fetch"));
+    finish_tool_call(
+        &mut state,
+        &pending("ok", "fetch"),
+        Ok(json!({"page": "text"})),
+        0,
+    );
+    assert!(!state.recall.shown[0].failed_again);
+    state.pending.push_back(pending("again", "fetch"));
+    finish_tool_call(
+        &mut state,
+        &pending("again", "fetch"),
+        Ok(json!({"success": false, "message": "blocked"})),
+        0,
+    );
+    assert!(state.recall.shown[0].failed_again);
+    // A checkpoint saved before this existed still loads.
+    let mut saved = serde_json::to_value(&state).unwrap();
+    saved.as_object_mut().unwrap().remove("recall");
+    let loaded: Checkpoint = serde_json::from_value(saved).unwrap();
+    assert!(loaded.recall.shown.is_empty() && !loaded.recall.used);
+}
+
+/// A write confirmed in chat is taken: her line for the piece (on the web
+/// panel or in an IM chat), or their reply in an IM chat, reaches the Work
+/// loop as `yes` or `no`, the only answers a confirmation takes. Read
+/// through the same lines, rules and mapping the panel and the channel use;
+/// a no or a maybe never reads as yes.
+#[test]
+fn a_write_confirmed_in_chat_is_taken() {
+    use crate::services::channel_work::works;
+    use myriad_agent_rules::channel::{PendingDecision, decide_pending_reply};
+    let mut approval = checkpoint();
+    approval.task.status = TaskStatus::WaitingForInput;
+    approval
+        .task
+        .set_pending_question(UserQuestion::confirmation("发出去吗？", "mail.send"));
+    approval.wait = Some(Wait::Approval {
+        fingerprint: "mail.send".into(),
+    });
+    let prompt = crate::services::agent::panel_work::prompt_of(&approval.task).unwrap();
+    assert!(works::is_confirmation(&prompt));
+    let waiting = works::Piece {
+        number: 1,
+        asked: "发邮件".into(),
+        started_at: Some(0),
+        ended_at: None,
+        standing: works::Standing::Waiting {
+            question: "发出去吗？".into(),
+        },
+    };
+    let taken = |reply: &str| match decide_pending_reply(&prompt, reply, 0) {
+        PendingDecision::Resume {
+            answer: reply,
+            confirmed,
+            ..
+        } => {
+            // The chat's own words for it are refused.
+            assert!(
+                approval
+                    .validate_answer(&answer(&approval, &reply))
+                    .is_err()
+            );
+            let reply = works::task_answer(reply, confirmed);
+            approval
+                .validate_answer(&answer(&approval, &reply))
+                .unwrap();
+            Some(reply)
+        }
+        _ => None,
+    };
+    let hers = |line: &str| {
+        let (_, hand_offs) = crate::services::agent::delegate::split(line);
+        let works::Act::Answer { text, .. } = works::act(&hand_offs[0], &[waiting.clone()]) else {
+            panic!("{line} answers the piece");
+        };
+        taken(&works::her_choice(&prompt, &text))
+    };
+    for (line, meant) in [
+        ("[[work #1: yes]]", Some("yes")),
+        ("[[work #1: Yes]]", Some("yes")),
+        ("[[work #1: 1]]", Some("yes")),
+        ("[[work #1: 是]]", Some("yes")),
+        ("[[work #1: 2]]", Some("no")),
+        ("[[work #1: no]]", Some("no")),
+        ("[[work #1: 不]]", Some("no")),
+        ("[[work #1: 不确定]]", None),
+        ("[[work #1: 不要 yes]]", None),
+        ("[[work #1: yesterday 那封]]", None),
+        ("[[work #1: 3]]", None),
+    ] {
+        assert_eq!(hers(line).as_deref(), meant, "{line}");
+    }
+    // Theirs, in an IM chat: the same.
+    for (said, meant) in [
+        ("1", Some("yes")),
+        ("好", Some("yes")),
+        ("否", Some("no")),
+        ("再说", None),
+        ("+1", None),
+        ("01", None),
+        ("1.", Some("yes")),
+        ("2、", Some("no")),
+        ("1..", None),
+    ] {
+        assert_eq!(
+            taken(&works::confirmation_reply(&prompt, said)).as_deref(),
+            meant,
+            "{said}"
+        );
+    }
 }

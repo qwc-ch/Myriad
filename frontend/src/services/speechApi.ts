@@ -8,8 +8,8 @@ import { currentCopy } from '../i18n/localeCopy'
 import { withAiTimeoutSignal } from '../utils/aiRequestTimeout.mjs'
 import { isKnownGuest } from '../utils/authState'
 import { clearCSRFToken, getCSRFToken } from '../utils/csrf'
+import { formatUserFacingError } from '../utils/formatUserFacingError'
 import { notifyHttpRateLimit } from '../utils/httpRateLimitToast'
-import { userFacingError } from '../utils/userFacingError'
 import { ApiError, parseApiErrorBody } from './api'
 
 function speechHttpError(
@@ -147,6 +147,8 @@ export interface SpeechStatus {
   convo_enabled?: boolean
   /** Missing/false: do not speak. */
   persona_speech_enabled?: boolean
+  /** `omni`: her replies come with her own voice (see `openVoiceStream`). */
+  persona_voice?: 'omni' | 'tts'
   error?: string
 }
 
@@ -247,10 +249,25 @@ const GUEST_SPEECH_STATUS: SpeechStatus = {
   persona_speech_enabled: false,
 }
 
+const speechStatusListeners = new Set<() => void>()
+
+/**
+ * Fires when the cached status is dropped. Long-lived readers (the panel's
+ * mic stays mounted once opened) ask again on it instead of keeping the
+ * answer they got at mount.
+ */
+export function subscribeSpeechStatus(listener: () => void): () => void {
+  speechStatusListeners.add(listener)
+  return () => {
+    speechStatusListeners.delete(listener)
+  }
+}
+
 /** Invalidate /status cache after settings save. */
 export function invalidateSpeechStatusCache(): void {
   speechStatusCache = null
   speechStatusInflight = null
+  for (const listener of speechStatusListeners) listener()
 }
 
 /**
@@ -409,6 +426,51 @@ export function audioToBase64(blob: Blob): Promise<string> {
   })
 }
 
+/**
+ * Her own voice for one reply: 16-bit mono PCM at 24 kHz as it is spoken,
+ * under the token sent with that turn (`customData.voiceOut`). Resolves with
+ * the bytes heard; none means the turn did not speak, and the words are
+ * read aloud instead.
+ */
+export async function openVoiceStream(
+  token: string,
+  signal: AbortSignal,
+  onBytes: (bytes: Uint8Array) => void,
+): Promise<number> {
+  const response = await fetch(`${API_BASE}/voice/${encodeURIComponent(token)}`, {
+    credentials: 'include',
+    signal,
+  })
+  if (!response.ok || !response.body) return 0
+  const reader = response.body.getReader()
+  let heard = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) return heard
+    if (value && value.byteLength > 0) {
+      heard += value.byteLength
+      onBytes(value)
+    }
+  }
+}
+
+/**
+ * In Omni mode she hears a recording: Omni writes down what was said (the
+ * turn's words), and keeps the recording under `token` for that turn
+ * (`customData.voiceIn`), so she hears it as it was said.
+ */
+export async function omniHear(
+  token: string,
+  audioBase64: string,
+  signal?: AbortSignal,
+): Promise<{ success: boolean; text?: string; error?: string }> {
+  return request('/omni/hear', {
+    method: 'POST',
+    body: JSON.stringify({ token, audio: audioBase64 }),
+    signal,
+  })
+}
+
 export async function textToSpeech(
   req: TTSRequest,
   attributionHeaders?: SpeechAttributionHeaders,
@@ -545,7 +607,7 @@ export class CloudPodcastPlayer {
       const response = await this.warmPlaybackWindow(0)
       controller.signal.throwIfAborted()
       if (!this.audioElements.size) {
-        throw new Error(userFacingError(response.error || response.errors?.[0]?.error, currentCopy().phantasi.generatePodcastFailed))
+        throw new Error(await formatUserFacingError(response.error || response.errors?.[0]?.error, currentCopy().phantasi.generatePodcastFailed))
       }
 
       this.isLoading = false
@@ -828,8 +890,11 @@ export function saveTTSSettings(settings: Partial<TTSSettings>) {
     localStorage.setItem('phantasiai_tts_settings', JSON.stringify(merged))
   } catch (e) {
     console.warn('[TTS] Failed to save settings:', e)
-    void import('../utils/toastManager').then(({ showError }) => {
-      showError(userFacingError(e, currentCopy().errors.ttsSettingsSaveFailed))
+    void Promise.all([
+      import('../utils/toastManager'),
+      formatUserFacingError(e, currentCopy().errors.ttsSettingsSaveFailed),
+    ]).then(([{ showError }, message]) => {
+      showError(message)
     })
   }
 }

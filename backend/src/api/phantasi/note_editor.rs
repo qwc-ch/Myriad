@@ -11,7 +11,6 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
-use chrono::Utc;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, EntityTrait, QueryFilter,
     QuerySelect, Set, Statement, TransactionTrait,
@@ -213,7 +212,7 @@ async fn restore_version(
             .map(Into::into)),
         last_edited_by: Set(Some(user_id)),
         revision: Set(req.revision + 1),
-        updated_at: Set(Utc::now().into()),
+        updated_at: Set(crate::clock::now().into()),
         ..Default::default()
     };
     phantasi_note_docs::Entity::update_many()
@@ -244,7 +243,7 @@ async fn restore_version(
         last_error: Set(None),
         last_edited_by: Set(Some(user_id)),
         revision: Set(req.revision + 2),
-        updated_at: Set(Utc::now().into()),
+        updated_at: Set(crate::clock::now().into()),
         ..Default::default()
     };
     let mut rows = phantasi_note_docs::Entity::update_many()
@@ -263,7 +262,7 @@ async fn restore_version(
         req.revision,
         saved.image.as_deref(),
         &saved.content_md,
-        &crate::services::media::upgrade::configured_origins().await,
+        &crate::services::media::configured_origins().await,
     )
     .await
     .map_err(|error| HttpError(error.into()))?;
@@ -279,7 +278,7 @@ mod tests {
 
     #[tokio::test]
     async fn history_list_omits_bodies_and_single_version_preserves_snapshot() {
-        let Ok(url) = std::env::var("PHANTASI_TEST_DATABASE_URL") else {
+        let Some(url) = crate::db::test_url(&["PHANTASI_TEST_DATABASE_URL"]) else {
             eprintln!("skipped PostgreSQL history test: PHANTASI_TEST_DATABASE_URL is unset");
             return;
         };
@@ -367,15 +366,20 @@ mod tests {
     /// Opt-in real Postgres regression, isolated in a unique schema and removed afterward.
     #[tokio::test]
     async fn restore_oldest_with_unsaved_input_is_atomic_and_rejects_stale_writers() {
-        let Ok(url) = std::env::var("NOTE_EDITOR_TEST_DATABASE_URL") else {
+        let Some(url) = crate::db::test_url(&["NOTE_EDITOR_TEST_DATABASE_URL"]) else {
             return;
         };
         let admin = sea_orm::Database::connect(&url).await.unwrap();
         let schema = format!("note_editor_test_{}", uuid::Uuid::new_v4().simple());
+        let turn = crate::db::SCHEMA_WORK
+            .acquire()
+            .await
+            .expect("never closed");
         admin
             .execute_unprepared(&format!("CREATE SCHEMA {schema}"))
             .await
             .unwrap();
+        drop(turn);
         let mut options = sea_orm::ConnectOptions::new(url);
         options.set_schema_search_path(&schema).max_connections(2);
         let db = sea_orm::Database::connect(options).await.unwrap();
@@ -447,9 +451,14 @@ mod tests {
             .unwrap();
         assert_eq!(row.try_get::<i64>("", "count").unwrap(), 10);
         db.close().await.unwrap();
+        let turn = crate::db::SCHEMA_WORK
+            .acquire()
+            .await
+            .expect("never closed");
         admin
             .execute_unprepared(&format!("DROP SCHEMA {schema} CASCADE"))
             .await
             .unwrap();
+        drop(turn);
     }
 }

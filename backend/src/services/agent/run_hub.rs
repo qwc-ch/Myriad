@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
 
-use crate::services::tapp_registry as shared_registry;
+use crate::services::runtime_registry as shared_registry;
 
 use super::AgentProgressEvent;
 use super::notifications::get_notification_manager;
@@ -72,6 +72,12 @@ pub struct AgentRun {
     run_id: String,
     user_id: i32,
     session_id: Option<String>,
+    /// Started from a chat app or a group and answered there: the site does
+    /// not notify about it, and she does not tell it again on the site.
+    elsewhere: std::sync::atomic::AtomicBool,
+    /// What reached the site's notifications, by status: for tests.
+    #[cfg(test)]
+    site_notices: std::sync::Mutex<Vec<String>>,
     created_at: chrono::DateTime<Utc>,
     state: Mutex<AgentRunState>,
     publish_order: Mutex<()>,
@@ -97,7 +103,10 @@ impl AgentRun {
             run_id,
             user_id,
             session_id,
-            created_at: Utc::now(),
+            elsewhere: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            site_notices: Default::default(),
+            created_at: crate::clock::now(),
             state: Mutex::new(AgentRunState {
                 next_sequence: 1,
                 events: VecDeque::with_capacity(EVENT_HISTORY_LIMIT),
@@ -106,7 +115,7 @@ impl AgentRun {
                 progress: 0,
                 message: "Task submitted, waiting to run".to_string(),
                 completed: false,
-                updated_at: Utc::now(),
+                updated_at: crate::clock::now(),
             }),
             events_tx,
             #[cfg(test)]
@@ -151,6 +160,9 @@ impl AgentRun {
             run_id: persisted.run_id,
             user_id: persisted.user_id,
             session_id: persisted.session_id,
+            elsewhere: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            site_notices: Default::default(),
             created_at: persisted.created_at,
             state: Mutex::new(AgentRunState {
                 next_sequence: persisted.next_sequence,
@@ -244,10 +256,10 @@ impl AgentRun {
 SELECT payload
 FROM (
     SELECT record_id, payload
-    FROM tapp_runtime_registry
+    FROM runtime_registry
     WHERE namespace = $1
       AND runtime_id = $2
-      AND expires_at > EXTRACT(EPOCH FROM NOW())::BIGINT
+      AND expires_at > EXTRACT(EPOCH FROM $4::timestamptz)::BIGINT
     ORDER BY record_id DESC
     LIMIT $3
 ) AS recent
@@ -257,6 +269,7 @@ ORDER BY record_id ASC
                 RUN_EVENT_REGISTRY_NAMESPACE.into(),
                 run_id.to_string().into(),
                 (EVENT_HISTORY_LIMIT as i64).into(),
+                crate::clock::now().into(),
             ],
         ))
         .all(db)
@@ -330,7 +343,7 @@ ORDER BY record_id ASC
         envelope: &AgentRunEnvelope,
         snapshot: &PersistedAgentRun,
     ) -> Result<(), String> {
-        let db = shared_registry::database().map_err(|error| error.to_string())?;
+        let db = crate::services::process_db::database().map_err(|error| error.to_string())?;
         let expires_at =
             (snapshot.updated_at + chrono::Duration::hours(RUN_RETENTION_HOURS)).timestamp();
         let snapshot_payload = serde_json::to_value(&snapshot)
@@ -342,6 +355,7 @@ ORDER BY record_id ASC
             .begin()
             .await
             .map_err(|error| format!("Failed to begin persistence transaction: {error}"))?;
+        let now = crate::clock::now();
         let result = async {
             transaction
                 .execute_raw(Statement::from_sql_and_values(
@@ -354,9 +368,9 @@ ORDER BY record_id ASC
                 .execute_raw(Statement::from_sql_and_values(
                     DbBackend::Postgres,
                     r#"
-INSERT INTO tapp_runtime_registry
+INSERT INTO runtime_registry
     (namespace, record_id, subject_id, owner_id, runtime_id, payload, expires_at, updated_at)
-VALUES ($1, $2, $3, $3, $4, $5, $6, NOW())
+VALUES ($1, $2, $3, $3, $4, $5, $6, $7::timestamptz)
 ON CONFLICT (namespace, record_id) DO NOTHING
 "#,
                     vec![
@@ -366,6 +380,7 @@ ON CONFLICT (namespace, record_id) DO NOTHING
                         snapshot.run_id.clone().into(),
                         event_payload.into(),
                         expires_at.into(),
+                        now.into(),
                     ],
                 ))
                 .await?;
@@ -373,16 +388,16 @@ ON CONFLICT (namespace, record_id) DO NOTHING
                 .execute_raw(Statement::from_sql_and_values(
                     DbBackend::Postgres,
                     r#"
-INSERT INTO tapp_runtime_registry
+INSERT INTO runtime_registry
     (namespace, record_id, subject_id, owner_id, payload, expires_at, updated_at)
-VALUES ($1, $2, $3, $3, $4, $5, NOW())
+VALUES ($1, $2, $3, $3, $4, $5, $6::timestamptz)
 ON CONFLICT (namespace, record_id) DO UPDATE SET
     subject_id = EXCLUDED.subject_id,
     owner_id = EXCLUDED.owner_id,
     payload = EXCLUDED.payload,
     expires_at = EXCLUDED.expires_at,
-    updated_at = NOW()
-WHERE COALESCE((tapp_runtime_registry.payload ->> 'next_sequence')::BIGINT, 0)
+    updated_at = $6::timestamptz
+WHERE COALESCE((runtime_registry.payload ->> 'next_sequence')::BIGINT, 0)
       <= (EXCLUDED.payload ->> 'next_sequence')::BIGINT
 "#,
                     vec![
@@ -391,6 +406,7 @@ WHERE COALESCE((tapp_runtime_registry.payload ->> 'next_sequence')::BIGINT, 0)
                         snapshot.user_id.into(),
                         snapshot_payload.into(),
                         expires_at.into(),
+                        now.into(),
                     ],
                 ))
                 .await?;
@@ -398,11 +414,11 @@ WHERE COALESCE((tapp_runtime_registry.payload ->> 'next_sequence')::BIGINT, 0)
                 .execute_raw(Statement::from_sql_and_values(
                     DbBackend::Postgres,
                     r#"
-DELETE FROM tapp_runtime_registry
+DELETE FROM runtime_registry
 WHERE namespace = $1 AND runtime_id = $2
   AND record_id NOT IN (
       SELECT record_id
-      FROM tapp_runtime_registry
+      FROM runtime_registry
       WHERE namespace = $1 AND runtime_id = $2
       ORDER BY record_id DESC
       LIMIT $3
@@ -429,7 +445,7 @@ WHERE namespace = $1 AND runtime_id = $2
 
     /// Merge a newer shared snapshot and return events not present locally.
     pub async fn refresh_from_registry(&self) -> Vec<AgentRunEnvelope> {
-        let Ok(db) = shared_registry::database() else {
+        let Ok(db) = crate::services::process_db::database() else {
             return Vec::new();
         };
         let persisted = match shared_registry::get::<PersistedAgentRun>(
@@ -605,7 +621,7 @@ WHERE namespace = $1 AND runtime_id = $2
                 state.events.pop_front();
             }
             state.events.push_back(envelope.clone());
-            state.updated_at = Utc::now();
+            state.updated_at = crate::clock::now();
             let snapshot = self.snapshot_from_state(&state);
             let durable = Self::is_durable_run_record(&envelope, &snapshot);
             (
@@ -652,7 +668,11 @@ WHERE namespace = $1 AND runtime_id = $2
         }
         drop(_order);
 
-        if notify {
+        if self.notifies_site(notify) {
+            #[cfg(test)]
+            if let Ok(mut notices) = self.site_notices.lock() {
+                notices.push(status.clone());
+            }
             if let Some(manager) = get_notification_manager() {
                 let title = match status.as_str() {
                     "completed" => "The task finished",
@@ -679,11 +699,35 @@ WHERE namespace = $1 AND runtime_id = $2
     }
 }
 
+impl AgentRun {
+    /// This run was started from a chat app, a group or a device and is
+    /// answered there.
+    pub(crate) fn answered_elsewhere(&self) {
+        self.elsewhere
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether an event worth notifying about reaches the site: never for a
+    /// run answered in a chat app or a group.
+    fn notifies_site(&self, notify: bool) -> bool {
+        notify && !self.elsewhere.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The statuses that reached the site's notifications.
+    #[cfg(test)]
+    pub(crate) fn site_notices(&self) -> Vec<String> {
+        self.site_notices
+            .lock()
+            .map(|notices| notices.clone())
+            .unwrap_or_default()
+    }
+}
+
 /// Reclaim completed replay caches and expired cached replicas during idle periods.
 /// Never evict a locally executing run merely because its progress is quiet;
 /// removing a stale cached replica neither aborts Work nor deletes durable state.
 pub(crate) async fn cleanup_retained_runs() {
-    let cutoff = Utc::now() - chrono::Duration::hours(RUN_RETENTION_HOURS);
+    let cutoff = crate::clock::now() - chrono::Duration::hours(RUN_RETENTION_HOURS);
     let mut runs = AGENT_RUNS.write().await;
     let mut completed = Vec::new();
     let mut stale_replicas = Vec::new();
@@ -719,6 +763,7 @@ pub async fn create_run(user_id: i32, session_id: Option<String>) -> Arc<AgentRu
         format!("run_{}", uuid::Uuid::new_v4().simple()),
         user_id,
         session_id,
+        false,
     )
     .await
 }
@@ -734,15 +779,36 @@ pub(crate) async fn create_run_for_test(user_id: i32, session_id: Option<String>
     run
 }
 
+/// A run in the hub, found like any other, whose durable records stay in
+/// memory: for tests of what reads runs.
+#[cfg(test)]
+pub(crate) async fn create_live_run_for_test(user_id: i32) -> Arc<AgentRun> {
+    let run_id = format!("run_{}", uuid::Uuid::new_v4().simple());
+    let run = AgentRun::new_for_test(run_id.clone(), user_id);
+    AGENT_RUNS.write().await.insert(run_id.clone(), run.clone());
+    run.publish(AgentProgressEvent::RunStarted {
+        run_id,
+        session_id: None,
+    })
+    .await;
+    run
+}
+
 /// The server may reserve an ID while committing input references, before
 /// publishing RunStarted or admitting execution. Never accepts a client ID.
+/// A run `answered_elsewhere` (a chat app, a group, a device) is so from its
+/// first event: the site never shows it starting.
 pub(crate) async fn create_run_with_id(
     run_id: String,
     user_id: i32,
     session_id: Option<String>,
+    answered_elsewhere: bool,
 ) -> Arc<AgentRun> {
     cleanup_retained_runs().await;
     let run = AgentRun::new(run_id.clone(), user_id, session_id.clone());
+    if answered_elsewhere {
+        run.answered_elsewhere();
+    }
     AGENT_RUNS.write().await.insert(run_id.clone(), run.clone());
     run.publish(AgentProgressEvent::RunStarted { run_id, session_id })
         .await;
@@ -772,6 +838,26 @@ pub async fn user_executing_run_count(user_id: i32) -> usize {
     count
 }
 
+/// The run still writing in this session, if any: a page opened or reloaded
+/// meanwhile takes up its reply instead of showing it only on the next load.
+/// A run answered in a chat app or a group is not the site's to show.
+pub async fn executing_run_for_session(user_id: i32, session_id: &str) -> Option<String> {
+    let candidates = AGENT_RUNS
+        .read()
+        .await
+        .values()
+        .filter(|run| run.user_id == user_id && run.session_id.as_deref() == Some(session_id))
+        .filter(|run| !run.elsewhere.load(std::sync::atomic::Ordering::Relaxed))
+        .cloned()
+        .collect::<Vec<_>>();
+    for run in candidates {
+        if run.is_executing().await {
+            return Some(run.run_id.clone());
+        }
+    }
+    None
+}
+
 pub async fn get_run_for_user(run_id: &str, user_id: i32) -> Result<Option<Arc<AgentRun>>, String> {
     if let Some(run) = AGENT_RUNS
         .read()
@@ -783,7 +869,7 @@ pub async fn get_run_for_user(run_id: &str, user_id: i32) -> Result<Option<Arc<A
         return Ok(Some(run));
     }
 
-    let db = shared_registry::database().map_err(|error| error.to_string())?;
+    let db = crate::services::process_db::database().map_err(|error| error.to_string())?;
     let persisted = match shared_registry::get::<PersistedAgentRun>(
         &db,
         RUN_REGISTRY_NAMESPACE,
@@ -823,6 +909,80 @@ pub(crate) async fn get_live_run_for_user(run_id: &str, user_id: i32) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Answered on a device, in a chat app or a group: the site never shows
+    /// the run starting either (its first event used to slip out).
+    #[tokio::test]
+    async fn a_run_answered_elsewhere_is_quiet_from_its_first_event() {
+        let quiet = create_run_with_id("run_quiet_from_start".into(), 7, None, true).await;
+        assert!(quiet.site_notices().is_empty());
+        quiet
+            .publish(AgentProgressEvent::Progress {
+                progress: 0,
+                completed_steps: 0,
+                total_steps: 0,
+                message: "Queued (about 1 ahead)…".into(),
+            })
+            .await;
+        assert!(quiet.site_notices().is_empty());
+        let shown = create_run_with_id("run_shown_from_start".into(), 7, None, false).await;
+        assert_eq!(shown.site_notices(), ["running"]);
+        AGENT_RUNS.write().await.remove("run_quiet_from_start");
+        AGENT_RUNS.write().await.remove("run_shown_from_start");
+    }
+
+    /// A page loaded while a reply is being written finds that run by its session.
+    #[tokio::test]
+    async fn the_run_writing_in_a_session_is_found_by_it() {
+        let in_session = |id: &str, session: &str| {
+            let mut run = AgentRun::new_for_test(id, 31);
+            Arc::get_mut(&mut run).unwrap().session_id = Some(session.into());
+            run
+        };
+        let writing = in_session("run_writing_in_s1", "s1");
+        let chat_app = in_session("run_in_a_chat_app", "s2");
+        chat_app.answered_elsewhere();
+        for run in [&writing, &chat_app] {
+            AGENT_RUNS
+                .write()
+                .await
+                .insert(run.run_id.clone(), (*run).clone());
+        }
+        assert_eq!(
+            executing_run_for_session(31, "s1").await.as_deref(),
+            Some("run_writing_in_s1")
+        );
+        assert_eq!(
+            executing_run_for_session(32, "s1").await,
+            None,
+            "another user's"
+        );
+        assert_eq!(
+            executing_run_for_session(31, "s2").await,
+            None,
+            "answered elsewhere"
+        );
+        writing
+            .publish(AgentProgressEvent::Error {
+                task_id: None,
+                message: "stopped".into(),
+                code: "CANCELLED".into(),
+            })
+            .await;
+        assert_eq!(executing_run_for_session(31, "s1").await, None, "finished");
+        for id in ["run_writing_in_s1", "run_in_a_chat_app"] {
+            AGENT_RUNS.write().await.remove(id);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_run_answered_in_a_chat_app_stays_quiet_on_the_site() {
+        let run = AgentRun::new("run_elsewhere".into(), 7, None);
+        assert!(run.notifies_site(true));
+        assert!(!run.notifies_site(false));
+        run.answered_elsewhere();
+        assert!(!run.notifies_site(true));
+    }
 
     #[test]
     fn terminal_records_are_retried_progress_is_not() {
@@ -912,7 +1072,7 @@ mod tests {
     async fn run_cleanup_keeps_live_execution_and_reclaims_stale_replicas() {
         let run_id = format!("old-active-{}", uuid::Uuid::new_v4());
         let run = AgentRun::new(run_id.clone(), 709, None);
-        run.state.lock().await.updated_at = Utc::now() - chrono::Duration::hours(25);
+        run.state.lock().await.updated_at = crate::clock::now() - chrono::Duration::hours(25);
         let execution = tokio::spawn(std::future::pending::<()>());
         run.register_execution(execution.abort_handle());
         AGENT_RUNS.write().await.insert(run_id.clone(), run.clone());
@@ -984,21 +1144,21 @@ mod tests {
 
     #[tokio::test]
     async fn persist_fails_when_database_unavailable() {
-        if shared_registry::database().is_ok() {
+        if crate::services::process_db::database().is_ok() {
             return;
         }
         let snapshot = PersistedAgentRun {
             run_id: "run_persist_err".into(),
             user_id: 1,
             session_id: None,
-            created_at: Utc::now(),
+            created_at: crate::clock::now(),
             next_sequence: 2,
             task_id: None,
             status: "running".into(),
             progress: 0,
             message: "x".into(),
             completed: false,
-            updated_at: Utc::now(),
+            updated_at: crate::clock::now(),
         };
         let envelope = AgentRunEnvelope {
             sequence: 1,
@@ -1015,7 +1175,7 @@ mod tests {
 
     #[tokio::test]
     async fn rehydrate_error_is_not_missing_run() {
-        if shared_registry::database().is_ok() {
+        if crate::services::process_db::database().is_ok() {
             return;
         }
         let result = get_run_for_user("run_does_not_exist", 42).await;

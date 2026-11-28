@@ -41,7 +41,6 @@
   "nav": {
     "home": "ホーム",
     "library": "ライブラリ",
-    "reports": "プラットフォームレポート",
     "config": "設定",
     "login": "ログイン",
     "backToHome": "ホームに戻る",
@@ -63,8 +62,9 @@
     "book": "書籍",
     "showBook": "書籍を表示",
     "expandFilters": "クリックでフィルターを展開",
-    "phantasi": "手帳",
-    "phantasiReading": "手帳",
+    "phantasi": "ブログ",
+    "phantasiReading": "ブログ",
+    "studio": "スタジオ",
     "agent": "Agent",
     "tapp": "Tapp アプリ",
     "openTapp": "Tapp アプリを開く"
@@ -131,7 +131,7 @@
     "steps": {
       "nav": {
         "title": "ナビゲーション",
-        "body": "ホーム、ライブラリ、手帳、プラットフォームレポート、Tapp アプリを切り替えます。"
+        "body": "ホーム、ライブラリ、ブログ、プラットフォームレポート、Tapp アプリを切り替えます。"
       },
       "home-grid": {
         "title": "ウィジェット",
@@ -181,22 +181,6 @@
         "title": "コントロールパネル",
         "body": "外観、アニメーション、言語。システム設定を開けます。このサイトで音楽を再生できます。「コントロール」と通知を切り替えます。"
       },
-      "journal-search": {
-        "title": "検索",
-        "body": "キーワードで現在の内容を絞り込みます。キーボードアイコンでショートカットを確認できます。"
-      },
-      "journal-sources": {
-        "title": "購読元",
-        "body": "フィードや友人のサイトを閲覧できます。購読元を選ぶと内容が表示されます。"
-      },
-      "journal-articles": {
-        "title": "記事",
-        "body": "記事カードをクリックするとリーダーが開きます。"
-      },
-      "journal-notes": {
-        "title": "ノート",
-        "body": "ノートを閲覧し、カードをクリックして開きます。"
-      },
       "library-filters": {
         "title": "分類",
         "body": "すべて、ゲーム、動画、音楽、アニメ、ドラマ、書籍で絞り込みます。閉じているときはライブラリをもう一度開きます。"
@@ -216,22 +200,6 @@
       "library-canvas": {
         "title": "キャンバス",
         "body": "無限キャンバスを拡大縮小するか、中央へ戻します。"
-      },
-      "reports-status": {
-        "title": "ステータス",
-        "body": "このページのプラットフォームと再生状態を順に表示します。"
-      },
-      "reports-play": {
-        "title": "再生",
-        "body": "既存のレポートを順に再生します。"
-      },
-      "reports-cards": {
-        "title": "プラットフォーム",
-        "body": "プラットフォームごとに1枚。既存レポートを開きます。"
-      },
-      "reports-cards-owner": {
-        "title": "プラットフォーム",
-        "body": "プラットフォームごとに1枚。既存レポートを開くか、ここで生成します。"
       },
       "tapp-store-entry": {
         "title": "ストア",
@@ -543,19 +511,15 @@
     "tappShortcut": "Tapp ショートカット",
     "gamePresence": "miHoYoゲームカード",
     "visitorStats": "アクセス解析",
-    "phantasiFeatured": "手帳ピック",
     "githubRepos": "GitHub リポジトリ",
     "githubReposField": "リポジトリ",
     "githubReposFieldHint": "GitHub URL または owner/repo",
     "library": "ライブラリ",
-    "dataReport": "プラットフォームレポート",
     "multiPlatformAggregation": "マルチプラットフォームコンテンツ集約",
-    "dualLayerAnalysis": "各プラットフォームのプロフィールと洞察",
     "libraryFeature": "ゲーム、映像、音楽を一か所に",
-    "platformProfile": "プラットフォームレポートの生成と閲覧",
-    "phantasiReading": "手帳",
-    "phantasiDesc": "RSS購読管理",
-    "phantasiFeature": "マルチソース、AI補助",
+    "phantasiReading": "ブログ",
+    "phantasiDesc": "公開ノート",
+    "phantasiFeature": "記事と相互リンク",
     "tappApps": "Tapp アプリ",
     "tappDesc": "拡張アプリ",
     "tappFeature": "ウィジェット、ツール、拡張"
@@ -563,9 +527,9 @@
   "friendLinksWidget": {
     "siteCount": "{count} サイト",
     "emptyTitle": "相互リンクはまだありません",
-    "emptyDescription": "手帳で追加できます",
+    "emptyDescription": "スタジオで追加できます",
     "loadFailed": "相互リンクを一時的に利用できません",
-    "openPhantasi": "手帳で相互リンクを見る",
+    "openPhantasi": "ブログで相互リンクを見る",
     "visitSite": "{name} を開く",
     "samplePersonalBlog": "友人のブログ",
     "sampleLifeAndNotes": "暮らしと随筆",
@@ -667,8 +631,8 @@
     "emptyLibrary": "ライブラリが空です。設定ページでプラットフォームデータを取得してください",
     "loadFailed": "ライブラリを読み込めませんでした。",
     "emptyCategory": "このカテゴリにはコンテンツがありません。他のカテゴリをお試しください",
-    "canvasPanHint": "カードまたは余白をドラッグ · 矢印キーで移動 · + / - でズーム · 0 でリセット",
-    "canvasPanHintMobile": "カードまたは余白をドラッグ · 右側ボタンでズームとリセット",
+    "canvasPanHint": "カードまたは余白をドラッグ · 矢印キーで移動 · + / - または Ctrl/⌘+ホイールでズーム · 0 でリセット",
+    "canvasPanHintMobile": "カードまたは余白をドラッグ · ピンチでズーム · 右側ボタンでズームとリセット",
     "canvasDismissHint": "このセッションでは操作ヒントを表示しない",
     "canvasResetView": "中央に戻す",
     "canvasZoomIn": "ズームイン",
@@ -692,10 +656,21 @@
     "statusOnHold": "保留",
     "statusDropped": "中断"
   },
-  "reports": {
-    "title": "データレポート"
-  },
   "agentPanel": {
+    "away": {
+      "toWork": "作業モードにする",
+      "elsewhere": "彼女は「{name}」に住んでいます。その Mac で話してください。ここの作業モードは使えます：彼女のいない普通のアシスタントです。",
+      "elsewhereUnknown": "彼女は別のデバイスに住んでいます。そちらで話してください。ここの作業モードは使えます：彼女のいない普通のアシスタントです。",
+      "moving": "彼女は引っ越し中です：終わるか取り消すまで、どの端にも彼女はいません。",
+      "vacant": "彼女は今このサイトにいません。",
+      "movedOut": "彼女はこのサイトから引っ越しました。",
+      "member": "彼女は今このサイトにいません。",
+      "mindElsewhere": "彼女はいま「{name}」のほうにいます。",
+      "mindElsewhereUnknown": "彼女はいまあなたの別のデバイスにいます。",
+      "mindElsewhereLeave": "彼女はいま「{name}」のほうにいます。ここで言ったことは、彼女があちらで読めます。",
+      "mindElsewhereLeaveUnknown": "彼女はいまあなたの別のデバイスにいます。ここで言ったことは、彼女があちらで読めます。",
+      "mindBack": "彼女はこちらに戻ったばかりで、別のデバイスで書いた分をまだ受け取っています。少しだけ待ってください。"
+    },
     "status": {
       "idle": "待機中",
       "listening": "聞いています",
@@ -715,10 +690,9 @@
       "routes": {
         "home": "ホーム",
         "library": "ライブラリ",
-        "phantasi": "ニュース",
-        "reports": "レポート",
         "config": "設定",
         "tapp": "Tapp",
+        "studio": "スタジオ",
         "other": "このページ"
       }
     },
@@ -734,19 +708,36 @@
       "translateSelection": "この部分を日本語に翻訳して：「{text}」"
     },
     "inputPlaceholder": "何でも聞いてください…",
+    "residentPlaceholder": "この記事をどう直すか伝える…",
     "chatPlaceholder": "話しかけて…",
     "mode": {
-      "label": "モード",
-      "work": "仕事",
-      "chat": "会話",
-      "shortcut": "Tab"
+      "work": "仕事"
+    },
+    "pieces": {
+      "title": "任せたこと",
+      "label": "#{number}：{asked}",
+      "kicker": "用事",
+      "doing": "進行中",
+      "confirming": "確認待ち",
+      "waiting": "回答待ち",
+      "done": "完了",
+      "stopped": "止めた",
+      "failed": "うまくいかなかった",
+      "stop": "これを止める",
+      "answer": "答える",
+      "answerPlaceholder": "これに答える",
+      "backToHer": "会話に戻る"
     },
     "intention": {
       "kicker": "気づいたことがあります",
       "accept": "任せる",
       "continue": "続ける",
       "dismiss": "今はしない",
-      "failed": "処理できませんでした。もう一度お試しください。"
+      "failed": "処理できませんでした。もう一度お試しください。",
+      "onMac": "あなたの Mac で",
+      "sentToMac": "あなたの Mac に任せました",
+      "macUnavailable": "Mac がつながっていないか、その Mac でサイトからの依頼を許可していません。",
+      "macBusy": "Mac はいま別のことをしています。終わってからもう一度どうぞ。"
     },
     "workOffer": {
       "kicker": "仕事",
@@ -758,6 +749,12 @@
       "kicker": "気持ち"
     },
     "send": "送信",
+    "search": {
+      "label": "サイト内検索",
+      "placeholder": "サイト内を検索…",
+      "posts": "記事",
+      "library": "ライブラリ"
+    },
     "attach": {
       "kind": "添付",
       "add": "添付を追加",
@@ -768,15 +765,30 @@
       "fallback": "{names} を添付しました"
     },
     "expand": "会話を開く",
+    "collapse": "会話をたたむ",
+    "confirm": {
+      "run": "「{name}」を実行しますか？",
+      "saveNote": "この変更を「{title}」に保存しますか？",
+      "untitled": "無題のノート",
+      "yes": "確認",
+      "no": "やめておく",
+      "before": "変更前",
+      "after": "変更後",
+      "title": "タイトル",
+      "topic": "カテゴリ",
+      "body": "本文",
+      "empty": "（空）",
+      "more": "ほかに {count} か所の変更も一緒に保存されます",
+      "noChange": "この保存で内容は変わりません",
+      "details": "引数をそのまま見る"
+    },
     "accessDenied": "この操作を行う権限がありません。",
     "answerFailed": "回答失敗：{error}",
-    "askArael": "Agent に聞く",
     "cancelFailed": "そのタスクをキャンセルできませんでした。",
     "errorWithDetail": "エラー：{error}",
     "executionFailed": "実行失敗",
     "failReason": "失敗理由: {reason}",
     "interrupted": "中断されました",
-    "loginRequiredHint": "ログイン後に Agent と会話できます。ゲストは閲覧のみです。",
     "requestTimeout": "リクエストがタイムアウトまたは中断されました",
     "streamError": "レスポンスストリームを読み取れません",
     "taskCompleted": "タスク完了",
@@ -789,8 +801,36 @@
     "confirmRemoveSession": "この会話を削除しますか？",
     "copy": "コピー",
     "copied": "コピーしました",
+    "typing": "入力中…",
     "retry": "もう一度",
     "zoomImage": "拡大",
+    "saidOn": "「{name}」で",
+    "saidOnUnknown": "あなたの別のデバイスで",
+    "leftRead": "既読",
+    "reacted": "{emoji} でリアクション",
+    "pictures": "（画像 {count} 枚）",
+    "forgetLine": "忘れる",
+    "confirmForgetLine": "この一言と、そこから覚えたことを彼女は忘れます。同期中なら両方の端末から消えます。",
+    "card": {
+      "moved": "このカードは更新されました（下にあります）",
+      "chose": "「{label}」を選びました",
+      "answered": "回答済み",
+      "failed": "送れませんでした。もう一度お試しください",
+      "closed": "このカードは終了しています",
+      "stale": "カードが更新されました。これが最新です",
+      "because": "{n} 番目の事実に基づく",
+      "view": "見立て",
+      "states": {
+        "working": "進行中",
+        "waiting_owner": "あなたの判断待ち",
+        "finished": "完了",
+        "stuck": "行き詰まり",
+        "waiting_checks": "チェック待ち",
+        "waiting_program": "別のプログラム待ち",
+        "waiting_session": "報告待ち",
+        "quiet": "しばらく動きなし"
+      }
+    },
     "closeImage": "閉じる",
     "newSession": "新しい話題",
     "stop": "止める",
@@ -840,7 +880,15 @@
       "refreshDesc": "リストを再読み込み",
       "enableTask": "「{name}」のオン／オフ",
       "memoryContent": "内容",
-      "confirmRemoveMemory": "この記憶を削除しますか？削除すると、次からこの内容では動きません",
+      "confirmRemoveMemory": "この記憶を削除しますか？以前の版と、元になった発言（その数行の会話、またはその日の会話）もまとめて消え、元に戻せません",
+      "confirmMemory": "確定",
+      "confirmMemoryHint": "今後の作業でこれを使う",
+      "memoryScopes": { "her": "彼女自身の", "person": "ほかの人についての", "group": "グループの" },
+      "memoryCategories": { "experience": "彼女の経験", "view": "彼女の考え", "day": "彼女の一日", "chat": "会話で覚えたこと", "note": "最近話したこと", "event": "起きたこと", "lookup": "調べたこと", "import": "インポート", "playing": "遊んでいるもの", "game": "一緒に遊んだ", "bit": "ふたりのネタ", "thread": "気にかけていること", "work": "仕事の教訓", "done": "代わりにやったこと", "tried": "試し中の作業ノウハウ", "stranger": "外の人のメモ", "learned": "グループで聞いたこと", "self": "最近の彼女", "corrected": "間違いを正された", "question": "知りたいこと", "other": "その他" },
+      "memoryOwnerHer": "彼女自身",
+      "memoryOwnerUser": "ユーザー {id}",
+      "memoryOwnerGroup": "{platform} グループ {id}",
+      "memoryAbout": "{name} について",
       "taskName": "名前",
       "taskAction": "やること",
       "taskActionHint": "時間になったら実行させる一文です。普段頼むときと同じ書き方で構いません",
@@ -880,6 +928,40 @@
       "did": {
         "navigate": "ページを移動しました",
         "phantasi_open_article": "記事を開きました"
+      }
+    },
+    "herTime": {
+      "listening": "「{title}」を聴いてる",
+      "reading": "「{title}」を読んでる",
+      "join": "一緒に聴く",
+      "together": "一緒に聴いてる",
+      "daydream": "ぼーっとしている",
+      "wander_the_site": "サイトをぶらぶら",
+      "reread_old_chats": "昔の会話を読み返し中"
+    },
+    "her": {
+      "title": "彼女の近況",
+      "lately": "最近していること",
+      "wants": "彼女がしたいこと",
+      "puzzles": "彼女が作ったウミガメのスープ",
+      "play": "遊ぶ",
+      "playedByYou": "遊んだことがある",
+      "playedCount": "{played} 人が遊び、{solved} 人が正解",
+      "unplayed": "まだ誰も遊んでいない",
+      "empty": "最近はまだ何もしていない",
+      "loadFailed": "彼女の近況を読み込めませんでした",
+      "askToPlay": "きみが作ったこのウミガメのスープで遊ぼう：{surface}",
+      "foundOut": "調べた：{title}",
+      "kinds": {
+        "song": "{title} を聴いた",
+        "note": "{title} を読んだ",
+        "chapter": "{title} を読んだ"
+      },
+      "reactions": {
+        "moved": "心に響いた",
+        "liked": "気に入った",
+        "fine": "まあまあ",
+        "not_for_me": "好みじゃない"
       }
     }
   },
@@ -1061,7 +1143,6 @@
       "portraitEditFailed": "立ち絵の調整に失敗しました。再試行してください。",
       "portraitEditNeedsNotes": "先に直したい点を話してから、この絵をモデルに渡してください。",
       "portraitGenerateFailed": "メイン立ち絵の生成に失敗しました。再試行してください。",
-      "imageProviderInvalidResponse": "画像生成元の応答を読み取れませんでした。",
       "portraitLoadFailed": "メイン立ち絵を読み込めませんでした",
       "portraitFinish": "次へ：動かす"
     }
@@ -1346,6 +1427,21 @@
     "feishuUnpair": "解除",
     "feishuUnpairConfirm": "解除すると、この Feishu アカウントはあなたの Agent を動かせなくなります。解除しますか？",
     "feishuUnpairFailed": "Feishu の連携を解除できませんでした。",
+    "onebotPairingTitle": "OneBot Work",
+    "onebotPairingHint": "Generate a one-time code and send it to the QQ account connected to SnowLuma. This is not QQ login.",
+    "onebotPairingLoadFailed": "OneBot pairing status could not load.",
+    "onebotPairingIssueFailed": "The pairing code could not be generated.",
+    "onebotPairingCopyFailed": "The pairing code could not be copied.",
+    "onebotPairingGenerateHint": "Not paired yet. Generate a code and send it to that QQ account.",
+    "onebotPairingSendCode": "Send this code in a private chat to that QQ account.",
+    "onebotGenerateCode": "Generate code",
+    "onebotRefreshCode": "Regenerate",
+    "onebotCopyCode": "Copy",
+    "onebotPaired": "Paired",
+    "onebotNotPaired": "Not paired",
+    "onebotUnpair": "Unpair",
+    "onebotUnpairConfirm": "This QQ account will no longer drive your Agent. Unpair?",
+    "onebotUnpairFailed": "OneBot pairing could not be removed.",
     "pairingExpiresAt": "{time} まで有効",
     "pairingExpired": "ペアリングコードの期限が切れました。再生成してください。",
     "pairingOpenBot": "ボットを開く",
@@ -1365,6 +1461,10 @@
     "canPlace": "配置可能",
     "prevPage": "前のページ",
     "nextPage": "次のページ",
+    "pagerLabel": "表示を切り替え",
+    "goToPage": "{page} / {total} ページ",
+    "pauseRotation": "自動切り替えを一時停止",
+    "resumeRotation": "自動切り替えを再開",
     "widgetSettings": "ウィジェット設定",
     "longPressToEdit": "ウィジェットを長押しして設定",
     "createSticker": "ステッカーを作成"
@@ -1403,70 +1503,22 @@
       "かわいい",
       "懐かしい",
       "泣いた"
-    ]
-  },
-  "reportsPage": {
-    "neteaseMusic": "网易雲音楽",
-    "bilibili": "Bilibili",
-    "steam": "Steam",
-    "github": "GitHub",
-    "casualPlayer": "カジュアルプレイヤー",
-    "core": "コア",
-    "active": "アクティブ",
+    ],
     "library": "ライブラリ",
     "playtime": "プレイ時間",
     "commits": "コミット",
     "repos": "リポジトリ",
-    "stars": "スター",
     "fans": "ファン",
     "lists": "リスト",
-    "noPlatformReports": "利用可能なプラットフォームレポートがありません",
-    "allPlaybackComplete": "すべてのプラットフォームの再生が完了しました",
-    "getTokenFailed": "セキュリティトークンの取得に失敗しました",
-    "refreshingReport": "{platform}レポートを更新中...",
-    "reportRefreshSuccess": "{platform}レポートを更新しました！",
-    "reportRefreshNoData": "レポート更新完了、更新データが見つかりませんでした",
-    "refreshReportFailed": "{platform}レポートの更新に失敗しました",
-    "adminOnlyGenerate": "管理者のみレポートを生成できます",
-    "generateFailed": "生成失敗",
-    "generateFailedRetry": "生成に失敗しました、後でもう一度お試しください",
-    "generateNeedData": "このプラットフォームのデータがまだありません。先に取得してからレポートを生成してください。",
-    "generateEmptySummary": "データが足りずレポートを生成できません。先にもう少し同期してください。",
-    "close": "閉じる",
-    "aiSummary": "AI要約",
-    "noEnabledPlatforms": "有効なデータプラットフォームがまだありません",
-    "noEnabledPlatformsDesc": "設定で少なくとも1つのデータプラットフォームを有効にすると、ここに対応するカードが表示されます。",
-    "platformReport": "プラットフォームレポート",
-    "stagePlaying": "ステージモード再生中",
-    "stagePaused": "ステージ一時停止",
-    "heroStage": "Stage",
-    "tipNoReports": "レポートはまだありません",
-    "tipNoReportsSub": "先にプラットフォームレポートを生成",
-    "playAllReports": "すべてのプラットフォームレポートを再生",
-    "refreshing": "更新中...",
-    "refreshCurrentReport": "現在のレポートを更新",
-    "continuePlay": "続行",
-    "pause": "一時停止",
-    "closeStage": "ステージを閉じる",
-    "clickToGenerate": "クリックで生成",
-    "noReport": "レポートなし",
-    "anime": "アニメ",
-    "tvSeries": "ドラマ",
-    "video": "動画",
-    "game": "ゲーム",
-    "music": "音楽",
-    "content": "コンテンツ",
-    "dataEcho": "データエコー",
-    "deepInsight": "ディープインサイト",
-    "unknownPlatform": "不明なプラットフォーム",
-    "generate": "生成",
     "tenThousandSuffix": "万",
     "bangumiDone": "視聴済",
     "bangumiDoing": "視聴中",
     "bangumiWish": "視聴予定",
     "malDone": "完了",
     "malDoing": "視聴中",
-    "malWish": "予定"
+    "malWish": "予定",
+    "generateNeedData": "このプラットフォームのデータがまだありません。先に取得してからレポートを生成してください。",
+    "generateEmptySummary": "データが足りずレポートを生成できません。先にもう少し同期してください。"
   },
   "dataManagement": {
     "fetchResult": {
@@ -1510,6 +1562,8 @@
     "clearCache": "キャッシュクリア",
     "dataManagementTitle": "データ管理",
     "dataManagementDesc": "プラットフォームデータとスマートフィルターキャッシュを管理",
+    "platformReport": "プラットフォームのレポート",
+    "platformReportDesc": "今あるデータからこのプラットフォームのレポートを作成します",
     "rawData": "生データ",
     "noData": "データなし",
     "smartFilter": "スマートフィルター",
@@ -1658,7 +1712,7 @@
   },
   "platformCard": {
     "clickToSocial": "プロフィールを開く",
-    "clickToReport": "レポートを開く",
+    "clickToReport": "レポートを再生",
     "settingsTitle": "クリック動作",
     "longPressHint": "長押しで設定"
   },
@@ -1754,6 +1808,115 @@
     "ytViews": "再生",
     "ytVideos": "動画",
     "ytEmptyChannel": "公開チャンネル連携済み — まだ動画がありません"
+  },
+  "reportStage": {
+    "title": "レポートステージ",
+    "play": "再生",
+    "pause": "一時停止",
+    "replay": "もう一度",
+    "playAll": "全プラットフォームを連続再生",
+    "playAllOn": "連続再生中",
+    "chapterOf": "第 {current} 幕 / 全 {total} 幕",
+    "echo": "データエコー",
+    "insight": "ディープインサイト",
+    "empty": "このプラットフォームのレポートはまだありません",
+    "generate": "レポートを生成",
+    "regenerate": "再生成",
+    "generating": "生成中…",
+    "generateFailed": "レポートを生成できませんでした",
+    "generated": "{platform} のレポートを更新しました",
+    "finished": "おしまい",
+    "nextLine": "クリックで次の一文へ",
+    "playWork": "「{title}」を再生",
+    "openWork": "「{title}」を元のサイトで開く",
+    "platforms": "プラットフォーム",
+    "styleStale": "スタイルが変わりました。再生成すると反映されます",
+    "settings": "レポート設定",
+    "expiryEnabled": "レポートの有効期限を有効化",
+    "expiryEnabledDesc": "無効にすると、既存および新規レポートは期限切れで非表示になりません",
+    "autoRegenerate": "期限切れ後に自動再生成",
+    "autoRegenerateDesc": "期限切れのプラットフォームレポートを表示しつつ、バックグラウンドで再生成します",
+    "expiryDays": "有効期間",
+    "expiryDaysUnit": "日",
+    "expiryDaysHint": "1～365日で設定できます。新規レポートに適用されます。",
+    "settingsSaved": "レポート設定を保存しました",
+    "settingsLoadFailed": "レポート設定の読み込みに失敗しました",
+    "settingsSaveFailed": "レポート設定を保存できませんでした。",
+    "style": "レポートの書き方",
+    "styleHint": "文章の書き方だけを決めます：誰が語るか、口調、長さ、幕の順番。変更は再生成すると反映されます。",
+    "styleCurrent": "使用中",
+    "styleUse": "使う",
+    "styleNew": "新しい書き方",
+    "styleEdit": "編集",
+    "styleCopy": "複製",
+    "styleDelete": "削除",
+    "styleDeleteConfirm": "もう一度押すと削除",
+    "styleSaved": "書き方を保存しました",
+    "styleSaveFailed": "スタイルを保存できませんでした",
+    "styleDeleted": "「{name}」を削除しました",
+    "styleSwitched": "「{name}」に切り替えました。再生成すると反映されます",
+    "styleLoadFailed": "書き方を読み込めませんでした",
+    "styleName": "名前",
+    "styleVoice": "語り手",
+    "voiceNarrator": "第三者",
+    "voiceOwner": "オーナー本人",
+    "styleLength": "長さ",
+    "lengthShort": "短め",
+    "lengthStandard": "ふつう",
+    "lengthLong": "長め",
+    "styleChapters": "幕と順番",
+    "styleChaptersHint": "1幕以上残し、矢印で並べ替えます",
+    "moveUp": "上へ",
+    "moveDown": "下へ",
+    "styleTone": "口調",
+    "styleTonePlaceholder": "例：落ち着いて、感嘆符なし",
+    "styleAvoid": "使わない言い回し",
+    "styleAvoidHint": "1行に1つ",
+    "styleSample": "見本の文章",
+    "styleSampleHint": "リズムだけ参考にし、そのまま使いません",
+    "styleTry": "1幕だけ試し書き",
+    "styleTrying": "試し書き中…",
+    "styleTryHint": "今のプラットフォームで1幕だけ書きます。保存はされず、モデルを1回使います",
+    "styleTryResult": "試し書き",
+    "styleSave": "保存",
+    "styleCancel": "キャンセル",
+    "copyOf": "{name} のコピー",
+    "styleLimit": "カスタムは {n} 件まで",
+    "charCount": "{n}/{max}",
+    "builtinStyles": {
+      "default": {
+        "name": "標準",
+        "desc": "各プラットフォームらしい味付けで"
+      },
+      "plain": {
+        "name": "淡々",
+        "desc": "展示の説明文のように淡々と、冗談なし"
+      },
+      "diary": {
+        "name": "自分語り",
+        "desc": "オーナーが訪問者に一人称で残す短い言葉"
+      },
+      "sketch": {
+        "name": "スケッチ",
+        "desc": "短い一文に一つずつ、少し皮肉まじり"
+      }
+    },
+    "chapters": {
+      "portrait": "素顔",
+      "taste": "好み",
+      "rhythm": "リズム",
+      "highlight": "ハイライト",
+      "contrast": "意外な一面",
+      "closing": "むすび"
+    },
+    "chapterMeanings": {
+      "portrait": "ひと筆で、どんな人か",
+      "taste": "好きなものを実名で",
+      "rhythm": "頻度、深さ、長さ",
+      "highlight": "いちばん目立つひとつ",
+      "contrast": "ほかと噛み合わないところ",
+      "closing": "短い締めの一言、まとめ直しなし"
+    }
   },
   "socialNetworkWidget": {
     "fillPlatformName": "プラットフォーム名を入力してください",

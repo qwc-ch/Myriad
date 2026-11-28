@@ -2,7 +2,6 @@ use crate::models::entities::{activity_events, metadata_history, platform_metada
 use crate::services::activity_event_service::{
     ActivityPayload, build_activity_payload, platform_label,
 };
-use chrono::Utc;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DbErr,
     EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait, sea_query::Expr,
@@ -49,7 +48,7 @@ impl MetadataService {
             .one(&txn)
             .await?;
 
-        let now = Utc::now().naive_utc();
+        let now = crate::clock::now().naive_utc();
         let (metadata_id, ingest) = match existing {
             Some(old_metadata) => {
                 self.update_existing_metadata(
@@ -124,10 +123,9 @@ impl MetadataService {
             }
         };
         txn.commit().await?;
-        if let Some(ingest) = ingest {
-            if ingest.imported {
-                crate::services::agent::merope::spawn_diary(user_id, ingest.summary);
-            } else if ingest.high_value {
+        // Imported in bulk is nothing for her to notice.
+        if let Some(ingest) = ingest.filter(|ingest| !ingest.imported) {
+            if ingest.high_value {
                 crate::services::agent::merope::spawn_ingest(
                     user_id,
                     "agent.merope.platform_activity",
@@ -323,7 +321,7 @@ impl MetadataService {
         // 输入体积开关：>= 此值只存摘要
         const MAX_SUMMARY_SIZE: usize = 50_000;
 
-        let now = Utc::now().naive_utc();
+        let now = crate::clock::now().naive_utc();
         let activity = build_activity_payload(
             platform_name,
             old_data.as_ref(),
@@ -463,7 +461,7 @@ impl MetadataService {
                         .and_then(|s| s.as_array())
                         .map(|arr| arr.len())
                         .unwrap_or(0),
-                    "timestamp": chrono::Utc::now().to_rfc3339(),
+                    "timestamp": crate::clock::now().to_rfc3339(),
                 })
             }
             "steam" => {
@@ -475,7 +473,7 @@ impl MetadataService {
                         .and_then(|g| g.as_array())
                         .map(|arr| arr.len())
                         .unwrap_or(0),
-                    "timestamp": chrono::Utc::now().to_rfc3339(),
+                    "timestamp": crate::clock::now().to_rfc3339(),
                 })
             }
             "bilibili" => {
@@ -491,7 +489,7 @@ impl MetadataService {
                         .and_then(|b| b.as_array())
                         .map(|arr| arr.len())
                         .unwrap_or(0),
-                    "timestamp": chrono::Utc::now().to_rfc3339(),
+                    "timestamp": crate::clock::now().to_rfc3339(),
                 })
             }
             "github" => {
@@ -503,7 +501,7 @@ impl MetadataService {
                         .and_then(|r| r.as_array())
                         .map(|arr| arr.len())
                         .unwrap_or(0),
-                    "timestamp": chrono::Utc::now().to_rfc3339(),
+                    "timestamp": crate::clock::now().to_rfc3339(),
                 })
             }
             "youtube" => {
@@ -516,7 +514,7 @@ impl MetadataService {
                         .map(|arr| arr.len())
                         .unwrap_or(0),
                     "channel_id": data.pointer("/channel/id").cloned().unwrap_or(Value::Null),
-                    "timestamp": chrono::Utc::now().to_rfc3339(),
+                    "timestamp": crate::clock::now().to_rfc3339(),
                 })
             }
             "x" => {
@@ -528,7 +526,7 @@ impl MetadataService {
                         .and_then(|t| t.as_array())
                         .map(|arr| arr.len())
                         .unwrap_or(0),
-                    "timestamp": chrono::Utc::now().to_rfc3339(),
+                    "timestamp": crate::clock::now().to_rfc3339(),
                 })
             }
             "mal" => {
@@ -544,7 +542,7 @@ impl MetadataService {
                         .and_then(|t| t.as_array())
                         .map(|arr| arr.len())
                         .unwrap_or(0),
-                    "timestamp": chrono::Utc::now().to_rfc3339(),
+                    "timestamp": crate::clock::now().to_rfc3339(),
                 })
             }
             _ => {
@@ -552,7 +550,7 @@ impl MetadataService {
                     "_type": "change_summary",
                     "_note": "Lightweight summary - full data in platform_metadata table",
                     "changed_fields_count": changed_fields.len(),
-                    "timestamp": chrono::Utc::now().to_rfc3339(),
+                    "timestamp": crate::clock::now().to_rfc3339(),
                 })
             }
         }
@@ -564,53 +562,16 @@ impl MetadataService {
         &self,
         user_id: i32,
     ) -> Result<HashMap<String, Value>, Box<dyn std::error::Error>> {
-        let all_metadata = platform_metadata::Entity::find()
+        let rows = platform_metadata::Entity::find()
+            .select_only()
+            .column(platform_metadata::Column::PlatformName)
+            .column(platform_metadata::Column::RawData)
             .filter(platform_metadata::Column::UserId.eq(user_id))
             .order_by_desc(platform_metadata::Column::FetchedAt)
+            .into_tuple::<(String, Value)>()
             .all(&self.db)
             .await?;
-
-        // 按平台分组，取最新的
-        let mut result = HashMap::new();
-        let mut seen_platforms = std::collections::HashSet::new();
-        // 收集分片数据以便后续合并
-        // Key: (base_platform, chunk_index) -> Value: raw_data (只保留最新的)
-        let mut chunk_data: HashMap<String, HashMap<i32, Value>> = HashMap::new();
-
-        for metadata in &all_metadata {
-            // 检查是否是分片记录 (如 netease_chunk_1)
-            if metadata.platform_name.contains("_chunk_") {
-                // 提取原始平台名称 (如 netease_chunk_1 -> netease)
-                if let Some(base_platform) = metadata.platform_name.split("_chunk_").next() {
-                    // 提取分片索引
-                    if let Some(idx_str) = metadata.platform_name.split("_chunk_").nth(1) {
-                        if let Ok(idx) = idx_str.parse::<i32>() {
-                            // 由于数据按 fetched_at DESC 排序，只保留每个 chunk_index 的第一条（最新）
-                            chunk_data
-                                .entry(base_platform.to_string())
-                                .or_default()
-                                .entry(idx)
-                                .or_insert_with(|| metadata.raw_data.clone());
-                        }
-                    }
-                }
-                continue;
-            }
-
-            if !seen_platforms.contains(&metadata.platform_name) {
-                result.insert(metadata.platform_name.clone(), metadata.raw_data.clone());
-                seen_platforms.insert(metadata.platform_name.clone());
-            }
-        }
-
-        // 合并分片数据到主记录
-        for (platform, chunks) in chunk_data {
-            if let Some(main_data) = result.get_mut(&platform) {
-                merge_chunk_rows(&platform, main_data, chunks);
-            }
-        }
-
-        Ok(result)
+        Ok(merge_latest_metadata(rows))
     }
 
     /// 只读取一个平台的最新元数据（含其 `*_chunk_*` 分片行并合并），不读其它平台。
@@ -668,6 +629,30 @@ impl MetadataService {
         merge_chunk_rows(platform, &mut main, chunks);
         Ok(Some(main))
     }
+}
+
+/// Rows are ordered newest first by the reader; move JSON rather than copying it.
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
+fn merge_latest_metadata(rows: Vec<(String, Value)>) -> HashMap<String, Value> {
+    let mut result = HashMap::new();
+    let mut chunk_data: HashMap<String, HashMap<i32, Value>> = HashMap::new();
+    for (platform, raw) in rows {
+        if platform.contains("_chunk_") {
+            let mut parts = platform.split("_chunk_");
+            let base = parts.next().unwrap_or_default();
+            if let Some(index) = parts.next().and_then(|index| index.parse::<i32>().ok()) {
+                chunk_data.entry(base.to_string()).or_default().entry(index).or_insert(raw);
+            }
+        } else {
+            result.entry(platform).or_insert(raw);
+        }
+    }
+    for (platform, chunks) in chunk_data {
+        if let Some(main) = result.get_mut(&platform) {
+            merge_chunk_rows(&platform, main, chunks);
+        }
+    }
+    result
 }
 
 /// 主记录标记 `_chunked` 时，把分片的 `songs` 按分片序号追加到 `liked_songs`。
@@ -750,8 +735,8 @@ mod tests {
         assert!(save.contains("ROLLBACK TO SAVEPOINT metadata_insert"));
         assert!(save.contains("txn.commit()"));
         assert!(
-            save.find("txn.commit()").unwrap() < save.find("spawn_diary").unwrap(),
-            "diary side effects must wait until snapshot+history commit"
+            save.find("txn.commit()").unwrap() < save.find("spawn_ingest").unwrap(),
+            "what she notices must wait until snapshot+history commit"
         );
     }
 }
@@ -763,7 +748,7 @@ mod platform_read_tests {
 
     #[tokio::test]
     async fn single_platform_read_matches_full_read_when_db_provided() {
-        let Ok(url) = std::env::var("METADATA_TEST_DATABASE_URL") else {
+        let Some(url) = crate::db::test_url(&["METADATA_TEST_DATABASE_URL"]) else {
             return;
         };
         let isolated = crate::db::IsolatedSchema::migrated(&url, "metadata_read_test").await;
@@ -779,7 +764,7 @@ mod platform_read_tests {
             .unwrap()
             .try_get("", "id")
             .unwrap();
-        let now = Utc::now().naive_utc();
+        let now = crate::clock::now().naive_utc();
         for (name, raw) in [
             ("netease", json!({ "_chunked": true, "liked_songs": [1] })),
             ("netease_chunk_2", json!({ "songs": [3] })),
@@ -830,3 +815,7 @@ mod platform_read_tests {
         isolated.drop().await;
     }
 }
+
+#[cfg(test)]
+#[path = "metadata_service/read_tests.rs"]
+mod read_tests;

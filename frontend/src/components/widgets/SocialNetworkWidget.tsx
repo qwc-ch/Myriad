@@ -39,13 +39,13 @@ import { armWidgetSettingsHost } from '../../lib/widgetSettingsHost'
 import { apiService } from '../../services/api'
 import { saveDashboardConfig } from '../../services/dashboardConfigApi'
 import { emitAppEvent } from '../../utils/appEvents'
+import { formatUserFacingError } from '../../utils/formatUserFacingError'
 import {
   getPublicConfigDeduped,
   getUIConfigDeduped,
 } from '../../utils/requestDedup'
 import { useThemeMode } from '../../utils/themeSubscriber'
 import { showError } from '../../utils/toastManager'
-import { userFacingError } from '../../utils/userFacingError'
 import { Spinner } from '../Spinner'
 import { parseCustomPlatforms } from './parseCustomPlatforms'
 import { GlowBackground } from './shared/GlowBackground'
@@ -305,56 +305,63 @@ const MAX_PLATFORM_INFO_CACHE = 50
 let customPlatformsData: CustomPlatformData[] = []
 let customPlatformsLoaded = false
 let customPlatformsLoadPromise: Promise<CustomPlatformData[]> | null = null
+let customPlatformsVersion = 0
+const customPlatformsListeners = new Set<() => void>()
+
+function subscribeCustomPlatforms(listener: () => void): () => void {
+  customPlatformsListeners.add(listener)
+  return () => {
+    customPlatformsListeners.delete(listener)
+  }
+}
+
+function getCustomPlatformsVersion(): number {
+  return customPlatformsVersion
+}
+
+function publishCustomPlatforms(platforms: CustomPlatformData[]): void {
+  customPlatformsData = platforms
+  customPlatformsLoaded = true
+  platformInfoCache.clear()
+  customPlatformsVersion += 1
+  customPlatformsListeners.forEach((listener) => listener())
+}
 
 function getCustomPlatformsData(): CustomPlatformData[] {
   return Array.isArray(customPlatformsData) ? customPlatformsData : []
 }
 
-function loadCustomPlatforms(): CustomPlatformData[] {
+function loadCustomPlatformsAsync(): Promise<CustomPlatformData[]> {
   if (customPlatformsLoaded) {
+    return Promise.resolve(getCustomPlatformsData())
+  }
+  if (customPlatformsLoadPromise) return customPlatformsLoadPromise
+
+  const requestVersion = customPlatformsVersion
+  customPlatformsLoadPromise = (async () => {
+    try {
+      const data = await getUIConfigDeduped()
+      // 保存期间到达的旧读取不能覆盖已经发布的新配置。
+      if (requestVersion === customPlatformsVersion) {
+        publishCustomPlatforms(parseCustomPlatforms(data?.custom_platforms) as CustomPlatformData[])
+      }
+    } catch (e) {
+      console.error('Failed to load custom platforms from API:', e)
+    } finally {
+      customPlatformsLoadPromise = null
+    }
     return getCustomPlatformsData()
-  }
-
-  if (!customPlatformsLoadPromise) {
-    customPlatformsLoadPromise = loadCustomPlatformsAsync()
-  }
-
-  return getCustomPlatformsData()
-}
-
-async function loadCustomPlatformsAsync(): Promise<CustomPlatformData[]> {
-  if (customPlatformsLoaded) {
-    return getCustomPlatformsData()
-  }
-
-  try {
-    const data = await getUIConfigDeduped()
-    customPlatformsData = parseCustomPlatforms(
-      data?.custom_platforms,
-    ) as CustomPlatformData[]
-  } catch (e) {
-    console.error('Failed to load custom platforms from API:', e)
-  }
-
-  customPlatformsLoaded = true
-  customPlatformsLoadPromise = null
-  return getCustomPlatformsData()
+  })()
+  return customPlatformsLoadPromise
 }
 
 // 必须 POST 并校验 ok；只 dispatch 的话刷新会丢。
 async function saveCustomPlatforms(platforms: CustomPlatformData[]) {
-  const previous = getCustomPlatformsData()
-  customPlatformsData = platforms
-  customPlatformsLoaded = true
-  platformInfoCache.clear()
-
   try {
     await saveDashboardConfig({ custom_platforms: JSON.stringify(platforms) })
+    publishCustomPlatforms(platforms)
     emitAppEvent('custom-platforms-update', { platforms, persisted: true })
   } catch (err) {
-    // 失败则回滚内存，与服务器一致。
-    customPlatformsData = previous
-    platformInfoCache.clear()
     console.error('Failed to persist custom platforms:', err)
     throw err
   }
@@ -826,7 +833,6 @@ const InfoTooltip = memo(
     anchorRef: React.RefObject<HTMLDivElement | null>
   }) => {
     const { t } = useI18n()
-    const [_copied, setCopied] = useState(false)
 
     const { textContent, imageUrls } = useMemo(
       () => parsePopupContent(popupData.text),
@@ -846,11 +852,9 @@ const InfoTooltip = memo(
       if (!textContent) return
       try {
         await navigator.clipboard.writeText(textContent)
-        setCopied(true)
-        setTimeout(setCopied, 1500, false)
       } catch (e) {
         console.error('Failed to copy:', e)
-        showError(userFacingError(e, currentCopy().errors.clipboardFailed))
+        showError(await formatUserFacingError(e, currentCopy().errors.clipboardFailed))
       }
     }, [textContent])
 
@@ -862,6 +866,7 @@ const InfoTooltip = memo(
     return createPortal(
       <motion.div
         {...TOOLTIP_ANIMATION}
+        data-social-info-tip=""
         className="fixed z-10001 pointer-events-auto w-fit h-fit"
         style={{ top: position.top, left: position.left }}
       >
@@ -925,16 +930,18 @@ InfoTooltip.displayName = 'InfoTooltip'
 const GlobalSettingsModal = memo(() => {
   const [, forceUpdate] = useState({})
   const { t } = useI18n()
+  const iconVersion = useSyncExternalStore(
+    subscribeNamedIcons,
+    namedIconVersion,
+    namedIconVersion,
+  )
 
-  const [allPlatforms, setAllPlatforms] = useState<PlatformInfo[]>(() => {
-    return getAllPlatforms()
-  })
-
-  useEffect(() => {
-    loadCustomPlatformsAsync().then(() => {
-      setAllPlatforms(getAllPlatforms())
-    })
-  }, [])
+  const platformsVersion = useSyncExternalStore(
+    subscribeCustomPlatforms,
+    getCustomPlatformsVersion,
+    getCustomPlatformsVersion,
+  )
+  const allPlatforms = useMemo(getAllPlatforms, [platformsVersion, iconVersion])
 
   const [showCustomForm, setShowCustomForm] = useState(false)
   const [customFormData, setCustomFormData] = useState({
@@ -953,6 +960,11 @@ const GlobalSettingsModal = memo(() => {
   }, [])
 
   const { isOpen, selectedPlatformId, anchorRect, onSelect } = globalModalState
+
+  useEffect(() => {
+    // 首次读取失败时，重开设置仍能再试；已有数据由共享订阅刷新。
+    void loadCustomPlatformsAsync()
+  }, [isOpen])
 
   const handleSelect = useCallback(
     (platformId: string) => {
@@ -1069,8 +1081,6 @@ const GlobalSettingsModal = memo(() => {
 
       await addCustomPlatform(newPlatform)
 
-      setAllPlatforms(getAllPlatforms())
-
       setCustomFormData({
         name: '',
         username: '',
@@ -1087,7 +1097,7 @@ const GlobalSettingsModal = memo(() => {
     } catch (error) {
       console.error('Failed to create custom platform:', error)
       showError(
-        userFacingError(error, t.socialNetworkWidget.createCustomPlatformFailed),
+        await formatUserFacingError(error, t.socialNetworkWidget.createCustomPlatformFailed),
       )
     } finally {
       setIsGeneratingIcon(false)
@@ -1099,10 +1109,9 @@ const GlobalSettingsModal = memo(() => {
       if (confirm(t.socialNetworkWidget.confirmDeleteCustomPlatform)) {
         try {
           await removeCustomPlatform(platformId)
-          setAllPlatforms(getAllPlatforms())
         } catch (error) {
           showError(
-            userFacingError(
+            await formatUserFacingError(
               error,
               t.socialNetworkWidget.deleteCustomPlatformFailed,
             ),
@@ -1285,7 +1294,7 @@ export const SocialNetworkWidget = memo(
     )
     const anim = useAnimationLevel()
     const { t } = useI18n()
-    useSyncExternalStore(
+    const iconVersion = useSyncExternalStore(
       subscribeNamedIcons,
       namedIconVersion,
       namedIconVersion,
@@ -1309,8 +1318,10 @@ export const SocialNetworkWidget = memo(
 
     const [showInfoTooltip, setShowInfoTooltip] = useState(false)
 
-    const [customPlatformsReady, setCustomPlatformsReady] = useState(
-      customPlatformsLoaded,
+    const platformsVersion = useSyncExternalStore(
+      subscribeCustomPlatforms,
+      getCustomPlatformsVersion,
+      getCustomPlatformsVersion,
     )
 
     const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -1319,20 +1330,17 @@ export const SocialNetworkWidget = memo(
     const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
     useEffect(() => {
-      if (!customPlatformsLoaded) {
-        loadCustomPlatformsAsync().then(() => {
-          setCustomPlatformsReady(true)
-        })
-      }
+      void loadCustomPlatformsAsync()
     }, [])
 
+    // 图标目录异步到达后，替换首屏暂用的占位图标。
     const selectedPlatform = useMemo(() => {
       const index = PLATFORM_INDEX_MAP[selectedPlatformId]
       if (index !== undefined) {
         return PLATFORMS[index]
       }
 
-      if (customPlatformsReady) {
+      if (customPlatformsLoaded) {
         const customPlatform = getCustomPlatformsData().find(
           (p) => p.id === selectedPlatformId,
         )
@@ -1342,7 +1350,7 @@ export const SocialNetworkWidget = memo(
       }
 
       return PLATFORMS[0]
-    }, [selectedPlatformId, customPlatformsReady])
+    }, [selectedPlatformId, platformsVersion, iconVersion])
 
     const userId = useMemo(() => {
       switch (selectedPlatformId) {
@@ -1363,7 +1371,7 @@ export const SocialNetworkWidget = memo(
         case 'x':
           return platformUserIds.x_username
         default: {
-          if (customPlatformsReady) {
+          if (customPlatformsLoaded) {
             const customPlatform = getCustomPlatformsData().find(
               (p) => p.id === selectedPlatformId,
             )
@@ -1385,7 +1393,7 @@ export const SocialNetworkWidget = memo(
           return undefined
         }
       }
-    }, [selectedPlatformId, platformUserIds, customPlatformsReady])
+    }, [selectedPlatformId, platformUserIds, platformsVersion])
 
     useEffect(() => {
       if (isPreview) return
@@ -1437,7 +1445,6 @@ export const SocialNetworkWidget = memo(
     }, [])
 
     const popupPlatformData = useMemo(() => {
-      loadCustomPlatforms()
       const customPlatform = getCustomPlatformsData().find(
         (p) => p.id === selectedPlatformId,
       )
@@ -1451,10 +1458,21 @@ export const SocialNetworkWidget = memo(
         }
       }
       return null
-    }, [selectedPlatformId])
+      // 配置异步到达或被删除时，弹出内容也必须同步重算。
+    }, [selectedPlatformId, platformsVersion])
 
     const isPopupType = popupPlatformData !== null
     const hasInteraction = !isEditMode && !!userId
+
+    // 跳外站的平台渲染成真链接：右键复制、中键新开、长按菜单都归浏览器。
+    const linkUrl = useMemo(() => {
+      if (!hasInteraction || popupPlatformData?.popupData.text) return null
+      if (userId === '__popup__') return null
+      const url = selectedPlatform.getUserUrl(
+        userId === '__direct_url__' ? '' : userId,
+      )
+      return url && url !== '#' ? url : null
+    }, [hasInteraction, popupPlatformData, selectedPlatform, userId])
 
     const handleClick = useCallback(async () => {
       // 长按打开设置时不要当点击跳转。
@@ -1476,7 +1494,7 @@ export const SocialNetworkWidget = memo(
         } catch (err) {
           console.error('Failed to copy:', err)
           showError(
-            userFacingError(err, currentCopy().errors.clipboardFailed),
+            await formatUserFacingError(err, currentCopy().errors.clipboardFailed),
           )
         }
         return
@@ -1494,6 +1512,9 @@ export const SocialNetworkWidget = memo(
 
     const handleKeyDown = useCallback(
       (event: React.KeyboardEvent<HTMLDivElement>) => {
+        // 只管根节点自己（弹出型平台）；覆盖层链接冒上来的按键归链接：
+        // 链接不该响应空格，Ctrl/⌘/Shift+Enter 的新标签、新窗口也不能被吞。
+        if (event.target !== event.currentTarget) return
         if (
           hasInteraction &&
           (event.key === 'Enter' || event.key === ' ')
@@ -1784,6 +1805,57 @@ export const SocialNetworkWidget = memo(
       }
     }, [isEditMode, userId, isPopupType, popupPlatformData, config.size])
 
+    const lastTouchAtRef = useRef(-Infinity)
+    const handleTouchStart = useCallback(() => {
+      lastTouchAtRef.current = performance.now()
+      handlePressStart()
+      // 触屏直接点出浮层：模拟出来的 mouseenter 只在第一次触摸时有，
+      // 浮层自动收起后再点就再也出不来了。
+      if (
+        !isEditMode &&
+        isPopupType &&
+        popupPlatformData &&
+        config.size !== '2x2'
+      ) {
+        if (tooltipHideTimerRef.current) {
+          clearTimeout(tooltipHideTimerRef.current)
+          tooltipHideTimerRef.current = null
+        }
+        setShowInfoTooltip(true)
+      }
+    }, [handlePressStart, isEditMode, isPopupType, popupPlatformData, config.size])
+
+    // 触摸合成的 mouseenter 会弹出浮层，但不会有 mouseleave 收起它：
+    // 点到别处、页面滚动时收起；由触摸弹出的几秒后自己收起。
+    useEffect(() => {
+      if (!showInfoTooltip) return
+      const dismiss = () => {
+        if (hoverTimerRef.current) {
+          clearTimeout(hoverTimerRef.current)
+          hoverTimerRef.current = null
+        }
+        setShowInfoTooltip(false)
+      }
+      const onPointerDown = (event: PointerEvent) => {
+        const target = event.target
+        if (!(target instanceof Node)) return
+        if (localRef.current?.contains(target)) return
+        if (target instanceof Element && target.closest('[data-social-info-tip]')) return
+        dismiss()
+      }
+      document.addEventListener('pointerdown', onPointerDown, true)
+      window.addEventListener('scroll', dismiss, { passive: true })
+      const autoHide =
+        performance.now() - lastTouchAtRef.current < 1500
+          ? setTimeout(dismiss, 5000)
+          : null
+      return () => {
+        document.removeEventListener('pointerdown', onPointerDown, true)
+        window.removeEventListener('scroll', dismiss)
+        if (autoHide) clearTimeout(autoHide)
+      }
+    }, [showInfoTooltip])
+
     const mergedRef = useCallback(
       (node: HTMLDivElement | null) => {
         localRef.current = node
@@ -1816,9 +1888,9 @@ export const SocialNetworkWidget = memo(
           }
           rootProps={{
             ...containerHoverProps,
-            role: hasInteraction ? 'button' : undefined,
-            tabIndex: hasInteraction ? 0 : undefined,
-            'aria-label': hasInteraction
+            role: hasInteraction && !linkUrl ? 'button' : undefined,
+            tabIndex: hasInteraction && !linkUrl ? 0 : undefined,
+            'aria-label': hasInteraction && !linkUrl
               ? `${selectedPlatform.name}: ${t.socialNetwork.clickToVisit}`
               : undefined,
             onClick: handleClick,
@@ -1827,12 +1899,25 @@ export const SocialNetworkWidget = memo(
             onMouseUp: handlePressEnd,
             onMouseLeave: handleMouseLeave,
             onMouseEnter: handleMouseEnter,
-            onTouchStart: handlePressStart,
+            onTouchStart: handleTouchStart,
             onTouchEnd: handlePressEnd,
             onTouchCancel: handlePressEnd,
           }}
         >
           {content}
+          {linkUrl && (
+            <a
+              href={linkUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              draggable={false}
+              // 焦点环画在内侧：外层 overflow:hidden 会把画在外面的 outline 整圈裁掉。
+              className="absolute inset-0 z-[2] rounded-[inherit] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--cfg-accent)]"
+              aria-label={`${selectedPlatform.name}: ${t.socialNetwork.clickToVisit}`}
+              // 根节点的 onClick 会再 window.open 一次。
+              onClick={(event) => event.stopPropagation()}
+            />
+          )}
           <WidgetLongPressHint
             visible={isEditMode}
             title={t.socialNetwork.longPressToEdit}

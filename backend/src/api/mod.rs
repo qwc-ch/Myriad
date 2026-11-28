@@ -10,6 +10,7 @@ pub mod auth_local;
 pub mod avatar_source; // 画像源选择（本人 + 管理员代改）
 pub mod bangumi;
 pub mod bilibili;
+pub mod blog;
 pub mod cache;
 pub mod config;
 pub mod diagnostics;
@@ -18,10 +19,12 @@ pub mod federation; // HTTP surface; domain lives in crate::federation
 pub mod game_presence; // public Enka / Xbox / PSN; no user cookies
 pub mod github_stars; // GitHub repo summary for settings badges + Phantasi (platform egress)
 pub mod home_stickers; // Free-layout AI stickers
+pub mod local_music; // Local music library (admin catalog + guest player)
 pub mod mal;
 pub mod media;
 pub mod media_edit;
 pub mod media_public;
+pub mod media_video;
 pub mod merope_rig; // Site-wide Anime2.5D face for Agent 人设
 pub mod metrics;
 pub mod model3d; // Tripo-backed 3D generation + persisted Web GLBs
@@ -38,10 +41,11 @@ pub mod proxy;
 pub mod reports;
 pub mod seo;
 pub mod seo_geo;
-pub mod seo_policy;
+pub use crate::services::seo_policy;
 pub mod seo_review;
 pub mod setup;
 pub mod setup_bootstrap;
+pub mod site_search; // Agent 面板输入框边输边查的站内内容
 pub mod site_domain; // BASE_URL / FRONTEND_URL / CORS — not federation Move
 pub mod speech; // TTS/ASR (Tencent / OpenAI / OpenRouter / Gemini / MiniMax)
 pub mod speech_conversation;
@@ -107,7 +111,7 @@ pub async fn health() -> (StatusCode, Json<Value>) {
 pub async fn ready() -> (StatusCode, Json<Value>) {
     use std::sync::atomic::Ordering;
 
-    match crate::services::tapp_registry::database() {
+    match crate::services::process_db::database() {
         Ok(db) => {
             let _ = crate::db::health::probe_database(&db).await;
         }

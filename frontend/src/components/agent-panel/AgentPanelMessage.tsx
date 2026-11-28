@@ -10,7 +10,11 @@ import { useI18n } from '../../contexts/I18nContext'
 import { agentService } from '../../services/agent'
 import { AgentMarkdown } from './AgentMarkdown'
 import { AgentMessageBody } from './AgentMessageBody'
+import { useAgentSessionId } from './agentMessages'
+import { AgentPanelCard } from './AgentPanelCard'
+import { dispatchForgottenLines } from './agentPanelEvents'
 import { useAgentPanelMode } from './agentPanelMode'
+import { AgentPanelQuestion } from './AgentPanelQuestion'
 import { AgentPanelThinking } from './AgentPanelThinking'
 import {
   BUBBLE_GROW_TAU,
@@ -29,6 +33,10 @@ export interface AgentPanelMessageProps {
   onSuggest: (text: string) => void
   onWorkOffer?: (input: string) => void
   onZoomImage: (url: string) => void
+}
+
+function answerCard(cardId: string, version: string, action: string) {
+  return agentService.answerCard(cardId, version, action)
 }
 
 function formatTime(at: number, locale?: string): string {
@@ -197,7 +205,7 @@ function useBubbleHeight(open: boolean): {
 
 export const AgentPanelMessage: React.FC<AgentPanelMessageProps> = React.memo(
   ({ message, onRetry, onAnswer, onSuggest, onWorkOffer, onZoomImage }) => {
-    const { t, locale } = useI18n()
+    const { t, locale, format } = useI18n()
     const mode = useAgentPanelMode()
     const [copied, setCopied] = useState(false)
     const [workOfferSent, setWorkOfferSent] = useState(false)
@@ -230,6 +238,19 @@ export const AgentPanelMessage: React.FC<AgentPanelMessageProps> = React.memo(
         })
     }, [message.content, message.body, message.bodyUnavailable])
 
+    // A line kept in the conversation (`loaded_<id>`) can be forgotten.
+    const sessionId = useAgentSessionId()
+    const line = /^loaded_(\d+)$/.exec(message.id)?.[1]
+    const [forgetting, setForgetting] = useState(false)
+    const forget = useCallback(() => {
+      if (!line || !sessionId || !window.confirm(t.agentPanel.confirmForgetLine)) return
+      setForgetting(true)
+      void agentService
+        .forgetSessionMessage(sessionId, Number(line))
+        .then((lines) => dispatchForgottenLines(sessionId, lines))
+        .catch(() => setForgetting(false))
+    }, [line, sessionId, t])
+
     const isAssistant = message.role === 'assistant'
     const question = message.question
     const hasAnswer = !!message.body || messageHasAnswer(message)
@@ -246,23 +267,48 @@ export const AgentPanelMessage: React.FC<AgentPanelMessageProps> = React.memo(
       hideThinking: mode === 'chat',
     })
     const keepThinking = useHeldOpen(showsThinking, THINKING_FOLD_MS)
+    // Typed a message at a time: while she is at the next one, it shows.
+    // Cut off by their message, what she sent stays and the rest never comes.
+    const typing =
+      isAssistant && !!message.typing && message.state === 'streaming'
     const showsBody =
       message.role === 'user'
         ? !!(message.content || message.attachments?.length)
-        : hasAnswer || showsThinking || keepThinking
+        : hasAnswer || showsThinking || keepThinking || typing
     const { ref: bubbleRef, growRef } = useBubbleHeight(showsBody)
+    // In chat her reply reads as a few messages in a row: each line its own
+    // bubble. The outer body keeps its height animation but draws nothing.
+    const splitsLines = mode === 'chat' && isAssistant && !message.body
 
     return (
       <div
         className="agent-panel-message"
         data-role={message.role}
         data-state={message.state ?? 'settled'}
+        data-split-lines={splitsLines ? 'true' : undefined}
+        data-typed={message.typing !== undefined ? 'true' : undefined}
       >
+        {isAssistant && (message.left || message.reaction) ? (
+          // What she did with their line, under it: read and left (已读),
+          // or the reaction she put on it.
+          <p className="agent-panel-her-took" data-took={message.left ? 'left' : 'react'}>
+            {message.left ? (
+              t.agentPanel.leftRead
+            ) : (
+              <span
+                role="img"
+                aria-label={format(t.agentPanel.reacted, { emoji: message.reaction ?? '' })}
+              >
+                {message.reaction}
+              </span>
+            )}
+          </p>
+        ) : null}
         {showsBody ? (
           <div
             ref={bubbleRef}
             className={
-              message.role === 'system'
+              message.role === 'system' || splitsLines
                 ? 'agent-panel-message-body'
                 : 'agent-panel-message-body glass'
             }
@@ -284,7 +330,7 @@ export const AgentPanelMessage: React.FC<AgentPanelMessageProps> = React.memo(
                   </div>
                 </div>
               ) : null}
-              {hasAnswer ? (
+              {hasAnswer || typing ? (
                 <div className="agent-panel-message-answer">
                   {message.bodyUnavailable && <p role="alert">{t.agentPanel.sessions.loadFailed}</p>}
                   {message.body ? <AgentMessageBody body={message.body} preview={message.content} /> : message.role === 'user' ? (
@@ -320,6 +366,22 @@ export const AgentPanelMessage: React.FC<AgentPanelMessageProps> = React.memo(
                   ) : message.content ? (
                     <AgentMarkdown text={message.content} />
                   ) : null}
+                  {message.pictures ? (
+                    <p className="agent-md-p agent-panel-message-pictures">
+                      {format(t.agentPanel.pictures, { count: message.pictures })}
+                    </p>
+                  ) : null}
+                  {typing ? (
+                    <p
+                      className="agent-md-p agent-panel-typing"
+                      role="status"
+                      aria-label={t.agentPanel.typing}
+                    >
+                      <span />
+                      <span />
+                      <span />
+                    </p>
+                  ) : null}
 
                   {message.imageUrls && message.imageUrls.length > 0 && (
                     <div className="agent-panel-message-images">
@@ -338,43 +400,10 @@ export const AgentPanelMessage: React.FC<AgentPanelMessageProps> = React.memo(
                   )}
 
                   {question ? (
-                    <div className="agent-panel-question">
-                      <p className="agent-panel-question-text">
-                        {question.text}
-                      </p>
-                      {question.context ? (
-                        <p className="agent-panel-question-context">
-                          {question.context}
-                        </p>
-                      ) : null}
-                      {question.options && question.options.length > 0 ? (
-                        <div className="agent-panel-question-options">
-                          {question.options.map((option) => (
-                            <button
-                              key={option.value}
-                              type="button"
-                              className={
-                                question.answered
-                                  ? 'agent-panel-tag'
-                                  : 'agent-panel-tag agent-panel-tag-strong'
-                              }
-                              data-active={
-                                question.answered === option.value
-                                  ? 'true'
-                                  : 'false'
-                              }
-                              disabled={!!question.answered}
-                              title={option.description}
-                              onClick={() => onAnswer(message.id, option.value)}
-                            >
-                              <span className="agent-panel-tag-text">
-                                {option.label}
-                              </span>
-                            </button>
-                          ))}
-                        </div>
-                      ) : null}
-                    </div>
+                    <AgentPanelQuestion
+                      question={question}
+                      onAnswer={(value) => onAnswer(message.id, value)}
+                    />
                   ) : null}
 
                   {message.workOffer && onWorkOffer ? (
@@ -421,6 +450,14 @@ export const AgentPanelMessage: React.FC<AgentPanelMessageProps> = React.memo(
             </div>
           </div>
         ) : null}
+        {message.cardLine ? (
+          <AgentPanelCard
+            line={message.cardLine}
+            copy={t.agentPanel.card}
+            format={format}
+            answer={answerCard}
+          />
+        ) : null}
         {showsFooter ? (
           <div className="agent-panel-message-footer">
             {message.at && (
@@ -428,6 +465,13 @@ export const AgentPanelMessage: React.FC<AgentPanelMessageProps> = React.memo(
                 {formatTime(message.at, locale)}
               </span>
             )}
+            {message.saidOn ? (
+              <span className="agent-panel-message-said-on">
+                {message.saidOn.name
+                  ? format(t.agentPanel.saidOn, { name: message.saidOn.name })
+                  : t.agentPanel.saidOnUnknown}
+              </span>
+            ) : null}
             <button
               type="button"
               className="agent-panel-tag"
@@ -451,6 +495,16 @@ export const AgentPanelMessage: React.FC<AgentPanelMessageProps> = React.memo(
                 </span>
               </button>
             )}
+            {line && sessionId ? (
+              <button
+                type="button"
+                className="agent-panel-tag"
+                onClick={forget}
+                disabled={forgetting}
+              >
+                <span className="agent-panel-tag-text">{t.agentPanel.forgetLine}</span>
+              </button>
+            ) : null}
             {message.state === 'error' && onRetry ? (
               <button
                 type="button"

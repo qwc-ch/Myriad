@@ -1,11 +1,9 @@
 //! Consumer-shaped wrappers over [`super::binding::bind`]: each names its
 //! consumer and how it extracts citations. Callers pass an open transaction.
 
-use sea_orm::{ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, QueryFilter, Statement};
+use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 use serde_json::Value;
 use uuid::Uuid;
-
-use crate::models::entities::{media_assets, media_url_aliases};
 
 use super::assets;
 use super::binding::{Authority, Bound, Citations, Consumer, Unresolved, bind};
@@ -103,19 +101,10 @@ pub async fn resolve_asset_id(
             return Ok(Some(row.id));
         }
     }
-    if let Some(alias) = media_url_aliases::Entity::find()
-        .filter(media_url_aliases::Column::LocalPath.eq(path))
-        .one(db)
-        .await?
-    {
-        return Ok(Some(alias.asset_id));
-    }
-    if let Some(row) = media_assets::Entity::find()
-        .filter(media_assets::Column::Url.eq(path))
-        .one(db)
-        .await?
-    {
-        return Ok(Some(row.id));
+    if let Some(public_id) = super::cache_import::cached_public_id(path) {
+        if let Some(row) = assets::find_by_public_id(db, public_id).await? {
+            return Ok(Some(row.id));
+        }
     }
     Ok(None)
 }
@@ -564,12 +553,24 @@ pub(crate) async fn bind_restored_site_image(
     key: &str,
     url: &str,
     origins: &[String],
-    paths: &super::LegacyPaths,
 ) -> Result<(String, Vec<String>), MediaError> {
     let consumer =
         Consumer::site_image(key).ok_or_else(|| MediaError::invalid("Not a site image setting"))?;
+    let url = current_cache_spelling(url);
+    let url = url.as_str();
+    if is_retired_address(url, origins) {
+        bind(
+            txn,
+            &consumer,
+            &Citations::new(),
+            Authority::Site,
+            Unresolved::Skip,
+        )
+        .await?;
+        return Ok((url.to_string(), vec![url.to_string()]));
+    }
     if let Some(path) = cite_local_path(url, origins) {
-        if super::upgrade::is_dead_local_path(txn, paths, origins, &path).await? {
+        if is_dead_local_path(txn, &path).await? {
             bind(
                 txn,
                 &consumer,
@@ -593,16 +594,21 @@ pub(crate) async fn bind_restored_dashboard_layout(
     txn: &impl ConnectionTrait,
     layout_json: &str,
     origins: &[String],
-    paths: &super::LegacyPaths,
 ) -> Result<(String, Vec<String>), MediaError> {
+    let layout_json = current_cache_spelling(layout_json);
+    let layout_json = layout_json.as_str();
     let layout: Value = serde_json::from_str(layout_json).unwrap_or(Value::Null);
     let mut dead_urls = Vec::new();
     let mut dead_paths = Vec::new();
     for url in extract_sticker_image_urls(&layout) {
+        if is_retired_address(&url, origins) {
+            dead_urls.push(url);
+            continue;
+        }
         let Some(path) = cite_local_path(&url, origins) else {
             continue;
         };
-        if super::upgrade::is_dead_local_path(txn, paths, origins, &path).await? {
+        if is_dead_local_path(txn, &path).await? {
             dead_urls.push(url);
             push_unique(&mut dead_paths, path);
         }
@@ -610,6 +616,46 @@ pub(crate) async fn bind_restored_dashboard_layout(
     let stored =
         bind_and_publish_dashboard_layout_except(txn, layout_json, origins, &dead_paths).await?;
     Ok((stored, dead_urls))
+}
+
+/// A backup from before the asset store spells the image cache by its old
+/// name; the cache itself is the same.
+fn current_cache_spelling(value: &str) -> String {
+    value.replace("/api/brew/image-cache/", "/api/phantasi/image-cache/")
+}
+
+/// This site's address from before the asset store. Nothing serves it any
+/// more, and a backup cannot say which asset it was.
+fn is_retired_address(url: &str, origins: &[String]) -> bool {
+    let url = url.trim();
+    match url.split_once("://") {
+        Some((_, rest)) => {
+            super::urls::is_allowed_origin(url, origins)
+                && rest
+                    .find('/')
+                    .is_some_and(|at| rest[at..].starts_with("/media/federation/"))
+        }
+        None => url.starts_with("/media/federation/"),
+    }
+}
+
+/// A local path that definitely has no media on this instance: its asset was
+/// deleted, or nothing is catalogued for it and no cached file exists to
+/// import. A catalogued asset that is not ready (its file is missing) is not
+/// dead: its bytes may come back. Database and filesystem errors propagate.
+async fn is_dead_local_path(db: &impl ConnectionTrait, path: &str) -> Result<bool, MediaError> {
+    if let Some(id) = resolve_asset_id(db, path).await? {
+        let row = assets::find_by_id(db, id).await?;
+        return Ok(row.is_none_or(|row| row.state.as_deref() == Some("deleted")));
+    }
+    let cache = crate::services::image_cache::ImageCacheService::new();
+    match cache.local_path_for_public_url(path) {
+        Some(disk) if path.starts_with("/api/phantasi/image-cache/") => {
+            Ok(!tokio::fs::try_exists(&disk).await?)
+        }
+        // Other platform media paths are only ever created by a catalogued upload.
+        _ => Ok(true),
+    }
 }
 
 /// Mark assets public. Only [`super::binding::bind`] calls this, after it has

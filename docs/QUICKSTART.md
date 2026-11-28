@@ -57,7 +57,8 @@ Actor URL 或 `@<username>@yourdomain.com` 来关注、建频道、邀请进房�
 bash scripts/extra/deploy.sh up
 ```
 
-Windows 用 WSL / Git Bash 跑同一条命令，或直接 `docker compose up -d`。
+脚本须在 Docker daemon 宿主运行。直接运行 `docker compose up -d` 前须先准备数据卷；
+Windows / WSL 的路径限制、旧卷迁移及换机步骤见 [数据布局](deployment/DATA_LAYOUT.md)。
 
 打开 `http://localhost`，或 `.env` 中 `HTTP_PORT` 指向的端口。首次访问会进入初始化向导，浏览器里可以直接做完。官方 compose 已经写好数据库，未设置 `MYRIAD_SETUP_SECRET` 会拒绝启动（`deploy.sh up` 会生成）。向导自己填库则不用。详见 [SETUP_BOOTSTRAP.md](deployment/SETUP_BOOTSTRAP.md)。
 
@@ -105,7 +106,7 @@ Windows:
 .\scripts\dev.ps1 db-setup
 ```
 
-前端 dev server 会把 `/api/*`、`/health`、`/ready` 以及联邦公开路径（webfinger、nodeinfo、`/inbox`、`/users/*`、`/media/federation/*`）代理到 `:1103`。`/health` 只表示进程存活；业务就绪看 `/ready` 或直连 backend，不能用前端 HTML 的 200 代替。
+前端 dev server 会把 `/api/*`、`/health`、`/ready` 联邦公开路径（webfinger、nodeinfo、`/inbox`、`/users/*`）以及站点媒体 `/media/assets/*` 代理到 `:1103`。`/health` 只表示进程存活；业务就绪看 `/ready` 或直连 backend，不能用前端 HTML 的 200 代替。
 
 需要在开发 UI 里测试“更新管理”时：`./scripts/dev.sh start all-updater`。
 
@@ -115,11 +116,12 @@ Windows:
 ## 数据备份
 
 只 dump 数据库不够：Tapp 安装、形象 atlas 和密钥在 `backend_data` 与 `.env`。
+备份分成数据份（`backups/`，可以留多份）和钥匙份（`backup-keys/`，只留最新一份），
 完整步骤见 [BACKUP.md](deployment/BACKUP.md)。
 
 ```bash
 bash scripts/extra/backup.sh backup
-bash scripts/extra/backup.sh restore --from backups/myriad-YYYYMMDD_HHMMSS
+bash scripts/extra/backup.sh restore --from backups/myriad-YYYYMMDD_HHMMSS   # 钥匙份默认从 backup-keys/ 找
 ```
 
 ## 清理数据

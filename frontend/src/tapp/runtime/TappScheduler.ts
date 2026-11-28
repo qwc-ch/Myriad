@@ -1,4 +1,4 @@
-import type { TappAPIResponse } from '../types'
+import type { TappAPIResponse } from '@myriad/tapp-runtime'
 import { currentCopy } from '../../i18n/localeCopy'
 import { httpStatusMessage, userFacingError } from '../../utils/userFacingError'
 import { TappHttpError, tappRequest } from '../services/TappHttpClient'
@@ -12,7 +12,7 @@ export type MissedPolicy = 'skip' | 'run-once' | 'run-all'
 export type TaskScope = 'user' | 'tapp' | 'tapp-per-user' | 'global'
 
 export type TaskExecutionStatus =
-  'pending' | 'running' | 'success' | 'failed' | 'cancelled'
+  'pending' | 'running' | 'success' | 'skipped' | 'failed' | 'timeout'
 
 export interface ScheduleConfig {
   cron?: string

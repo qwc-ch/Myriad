@@ -5,7 +5,7 @@ This document provides detailed build and compilation instructions for the Myria
 ## Prerequisites
 
 ### Required Tools
-- **Rust**: 1.98 or later, edition 2024 ([install](https://rustup.rs/))
+- **Rust**: 1.99 or later, edition 2024 ([install](https://rustup.rs/))
 - **Node.js**: 24.x LTS ([install](https://nodejs.org/))
 - **PostgreSQL**: 18 recommended (Compose default); see release `min_pg_version` for the compatibility floor ([install](https://www.postgresql.org/download/))
 - **Git**: Latest version
@@ -19,6 +19,8 @@ This document provides detailed build and compilation instructions for the Myria
 
 ## Backend Build
 
+For backend resource measurements, see [Backend profiling](BACKEND_PROFILING.md).
+
 Myriad uses a **Cargo workspace** at the repo root for packages that share path
 dependencies (see [Cargo Workspaces](https://doc.rust-lang.org/book/ch14-03-cargo-workspaces.html)):
 
@@ -29,7 +31,6 @@ dependencies (see [Cargo Workspaces](https://doc.rust-lang.org/book/ch14-03-carg
 | `crates/myriad-error/` | `myriad-error` (shared `AppError` + redact) |
 | `crates/myriad-data-key/` | `myriad-data-key` (config/federation AES-GCM key) |
 | `crates/myriad-mcp/` | `myriad-mcp` (bounded MCP client lifecycle and transports) |
-| `crates/myriad-merope/` | `myriad-merope` (Merope domain rules and contracts) |
 | `crates/myriad-phantasi/` | `myriad-phantasi` (Phantasi domain rules and Brew→Phantasi rename catalog) |
 | `crates/myriad-phantasi-notes/` | `myriad-phantasi-notes` (note Markdown render, sanitize, derived fields) |
 | `crates/myriad-outbound/` | `myriad-outbound` (SSRF-safe HTTP egress) |
@@ -40,16 +41,75 @@ dependencies (see [Cargo Workspaces](https://doc.rust-lang.org/book/ch14-03-carg
 | `crates/myriad-process-info/` | `myriad-process-info` (memory/uptime/version) |
 | `crates/myriad-prompt-security/` | `myriad-prompt-security` (prompt injection heuristics) |
 | `crates/myriad-psn-auth/` | `myriad-psn-auth` (PSN NPSSO→token) |
-| `crates/myriad-tapp-registry/` | `myriad-tapp-registry` (runtime registry/mailbox) |
-| `crates/tapp-contract/` | `myriad-tapp-contract` |
-| `crates/myriad-agent-rules/` | `myriad-agent-rules` (pure Agent caps and projections) |
-| `crates/myriad-tapp-rules/` | `myriad-tapp-rules` (HMAC, transform, package plan, feed) |
-| `tools/tapp-contract-export/` | `myriad-tapp-contract-export` (prints `export_tapp_contract()`) |
+| `crates/myriad-runtime-registry/` | `myriad-runtime-registry` (runtime registry/mailbox) |
 
 Shared artifacts: root `Cargo.lock` and root `target/`.  
 `proxy/` and `updater/` are listed in `workspace.exclude` — independent
-packages with their own lock + `target`. `tools/tapp-contract-export/` is a
-workspace member.
+packages with their own lock + `target`.
+
+`tapp/` is excluded the same way. It is the git submodule
+[myriad-tapp](https://github.com/Myriad-You/myriad-tapp): its own workspace
+(`tapp/Cargo.toml`, own lock and `target`) holding `myriad-tapp-contract`
+(`crates/tapp-contract/`), `myriad-tapp-rules` (`crates/myriad-tapp-rules/`:
+HMAC, transform, package plan, feed) and `myriad-tapp-contract-export`
+(`tools/tapp-contract-export/`, prints `export_tapp_contract()`), plus the CLI,
+the app author docs and the TypeScript runtime. The backend uses the two crates
+as path dependencies, as it does core's, and compiles in author docs and
+fixtures from `tapp/docs/`. The runtime (`tapp/runtime/`) is a member of
+`frontend/`'s pnpm workspace, imported as `@myriad/tapp-runtime` and
+`@myriad/tapp-runtime/testing`; `pnpm install`, `pnpm test:unit`,
+`pnpm typecheck` and `pnpm lint` in `frontend/` cover it. Their tests run from
+`tapp/` (`cargo test --workspace`) and in myriad-tapp's own CI. A change to
+`tapp/` is made in myriad-tapp and merged to its `main` first, then the
+submodule is moved here; the commit it points to must already be there.
+
+The shared core (`myriad-merope`, `myriad-agent-rules`, `myriad-persona-sync`,
+`myriad-persona-log`, `myriad-her-link` and the contracts in `core/shared/`)
+is the `core/` git submodule, [myriad-core](https://github.com/Myriad-You/myriad-core).
+The backend uses its crates as path dependencies; `core` is in
+`workspace.exclude`, so `cargo test --workspace` here does not run the core's
+own tests (they run in myriad-core's CI). Check it out before building, and
+again after a pull that moves it:
+
+```bash
+git submodule update --init
+```
+
+See [SHARED_CORE.md](SHARED_CORE.md) for how a core change lands here.
+
+The 2.5D figure (the rig runtime under `anime25drig/`, motion, and the rig
+import tools) is the `figure/` git submodule,
+[myriad-figure](https://github.com/Myriad-You/myriad-figure). The rig runtime's
+rendering layer is not in the submodule: it is the package
+[`@myriad-you/figure-player`](https://github.com/Myriad-You/myriad-figure-player)
+(MIT), a pnpm git dependency of figure pinned by commit in figure's `package.json`
+(TypeScript source, no build step; the site reaches it only through figure).
+figure is a member of `frontend/`'s pnpm workspace, imported only through the
+entries its `package.json` exports, split by use: `@myriad/figure` (the channel,
+errors and trace), the live entries (`@myriad/figure/anime25drig`, `motion`,
+`events` and so on), `@myriad/figure/workbench` for the rig workbench and
+`@myriad/figure/testing` for tests. `@myriad/figure/rig/node` builds a rig
+from a PSD in Node (it imports `node:` modules and decodes pictures with
+`fast-png` and `jpeg-js`); it is for a server, and nothing in `frontend/src`
+imports it, so none of it reaches the browser bundle. A name the site needs that no entry lists
+is added to the right entry in figure first. `pnpm install` in `frontend/`
+installs figure's dependencies, the player among them; it downloads the player
+from GitHub's archive host (`codeload.github.com`), so install needs network
+access to it. When figure moves the player pin, re-lock
+`frontend/pnpm-lock.yaml` in the same change that moves `figure/`, or
+`pnpm install --frozen-lockfile` fails. `pnpm test:unit` and `pnpm typecheck`
+in `frontend/` also run figure's tests and its own type check, not the
+player's (those belong to the player's repository); figure's browser tests run
+in figure itself (`pnpm test:browser` there). figure reads the core's contracts as
+`@myriad/core/...`, which here is this repository's `core/`; figure pins a core
+of its own for its standalone CI, and CI here fails if that pin is newer than
+`core/` (bump `core/` first). The figure keeps no page-wide state: the site
+owns the one live figure's channel and motion coordinator
+(`frontend/src/features/merope/figureChannel.ts`,
+`frontend/src/features/merope/motion/productionCoordinator.ts`), dispatches
+replies, speech and her state on that channel, passes it the API origin when
+importing, and turns the figure's error codes into its own words.
+`git submodule update --init` above checks out both.
 
 From any directory under the workspace, Cargo still finds the root. Preferred
 commands from the repo root:

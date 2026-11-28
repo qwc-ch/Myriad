@@ -50,6 +50,10 @@ name and must be upgraded first; see [external DB setup](./EXTERNAL_POSTGRES.md)
   shells via backend. See [PORTS.md](./PORTS.md). An outer TLS reverse proxy
   must pass the whole site (or the same AP + media allowlist) — `/api`-only
   breaks federation discovery **and** Note attachment media display.
+- **Timeouts**: Merope rig and persona onboarding requests can run up to 15
+  minutes; `proxy` waits 18 minutes for them. The outer reverse proxy must wait
+  longer (`proxy_read_timeout 3600s` in the templates); 600 s ends them early
+  with an empty 504. Layer by layer in [PORTS.md](./PORTS.md#proxy--persona-worker).
 - **Frontend/postgres cannot reach updater** (no shared L2 with updater).
 - The updater is not an A/B dual-live system. It uses one running business slot,
   maintenance mode, `pgdata` snapshots, and immutable image tags.
@@ -106,7 +110,9 @@ cp .env.production.example .env
 bash scripts/extra/deploy.sh up
 ```
 
-On Windows use WSL / Git Bash for the same command, or `docker compose up -d`.
+Run on the Docker daemon host. Backend volumes must be provisioned before a direct
+`docker compose up -d`; see [data layout and migration](./DATA_LAYOUT.md), including
+the Docker Desktop / WSL path limitation.
 
 Guard writes `./guard-policy/docker-guard.env` on first start.
 
@@ -116,6 +122,86 @@ Create the owner in the wizard; if orchestration wrote `MYRIAD_SETUP_SECRET`,
 paste that passphrase (or open the generator `#setup_secret=` link). The
 durable `.bootstrap-claimed` marker prevents reopening setup during a
 database outage.
+
+## Local (Docker Desktop)
+
+Running the stack on your own computer, with no domain and no TLS, uses the
+same compose file and `deploy.sh`. macOS Docker Desktop has been rehearsed
+(see [DATA_LAYOUT.md](./DATA_LAYOUT.md)); Windows (WSL 2 + Docker Desktop) is
+uncertain. Images are published for `linux/amd64` and `linux/arm64`, so Apple
+Silicon runs them natively.
+
+Requirements: Docker Desktop (Compose v2), `bash`, `jq`, and a checkout of
+this repository (the scripts and compose file live in it). On Windows, run the
+commands from a WSL 2 shell with the checkout inside the WSL filesystem.
+
+1. Create `.env`:
+
+   ```bash
+   cp .env.production.example .env
+   ```
+
+2. Edit `.env`. Every key below already exists in the template:
+
+   | Key | Local value |
+   | --- | --- |
+   | `POSTGRES_PASSWORD` | `openssl rand -base64 32` |
+   | `JWT_SECRET` | `openssl rand -base64 32` (at least 32 bytes) |
+   | `HTTP_PORT` | `80`, or e.g. `8080` if port 80 is taken |
+   | `CORS_ORIGINS` | `http://localhost` (with `:8080` if `HTTP_PORT` is not 80); add the LAN address, see below |
+   | `BASE_URL` / `FRONTEND_URL` | `http://localhost` (same port rule), or leave empty. Do **not** keep the template's `https://yourdomain.com` |
+   | `TAPP_STORE_STATS_ENABLED` | `false` (optional; a local instance does not need to be counted) |
+
+   Leave `MYRIAD_TAG` / `PROXY_TAG` / `UPDATER_TAG` at the template's
+   release unless you want another one.
+
+3. Start it:
+
+   ```bash
+   bash scripts/extra/deploy.sh up
+   ```
+
+4. Open `http://localhost` (or `http://localhost:8080`) and create the owner
+   in the wizard. The setup passphrase is the `MYRIAD_SETUP_SECRET` that
+   `deploy.sh` wrote into `.env`.
+
+Stop with `bash scripts/extra/deploy.sh down`. Data stays in `./data`,
+`./pgdata` and the other directories listed under [Data Layout](#data-layout);
+`down` never removes them.
+
+### Opening it from other devices on the LAN
+
+Use the computer's LAN address, e.g. `http://192.168.1.20` (find it in the
+system's network settings):
+
+- Add that origin to `CORS_ORIGINS`, comma separated:
+  `CORS_ORIGINS=http://localhost,http://192.168.1.20`. Real-time features
+  (WebSocket) refuse cookie sessions from origins not listed there. Run
+  `bash scripts/extra/deploy.sh up` again after editing `.env`.
+- Sign-in works over plain HTTP. Cookies carry `Secure` only when the site
+  address (`BASE_URL`, or the address saved in settings) is `https://`, and
+  even then the site leaves `Secure` off when the browser reached it over
+  HTTP at another host, such as a LAN IP. On the public `https://` host the
+  cookies always keep `Secure`.
+- If the address changes (DHCP), update `CORS_ORIGINS`. Giving the computer a
+  fixed address in the router avoids this; that is outside the site's control.
+- Browsers treat plain-HTTP pages other than `localhost` as insecure: the
+  microphone (listen/talk), location (weather) and `crypto.randomUUID` are
+  unavailable there. Client-side IDs go through
+  `frontend/src/utils/uuid.ts`, which falls back to `crypto.getRandomValues`
+  when `randomUUID` is missing, so the app still loads. This is browser
+  behaviour the site does not control. On the computer itself,
+  `http://localhost` does not have this limit.
+
+### What a local instance cannot do
+
+- Federation needs a public `https://` `BASE_URL` that other instances can
+  reach; leave it off.
+- Third-party sign-in (OAuth) returns to the site address registered with the
+  provider. Sign in from that address; starting it from a LAN IP lands on
+  another host without the sign-in cookie and fails closed.
+- The site corrects only its own clock; if the computer's clock is wrong, fix
+  it in the system settings (see [Clock](#clock)).
 
 ## Environment
 
@@ -160,6 +246,9 @@ database outage.
 | `UPDATER_ALLOW_INSECURE_COSIGN` | no | Required dual key when `COSIGN_VERIFY=off` (`true` / alias `COSIGN_INSECURE_OK`) |
 | `TAPP_STORE_STATS_ENABLED` | no | Official Tapp install counts (no secrets; 1/instance/app/day). Unset: on in `ENVIRONMENT=production` with a non-localhost `BASE_URL`. Compose stock sets `true`. Set `false` to opt out. |
 | `TAPP_STORE_STATS_URL` | no | Stats endpoint, default `https://stats.store.myriad.you` |
+| `CLOCK_CHECK_ENABLED` | no | Measure the host's clock and keep real time (see [Clock](#clock)), default `true`. The `CLOCK_CHECK_*` settings reach the backend only; the workers run the same check with the built-in defaults |
+| `CLOCK_CHECK_NTP_SERVERS` / `CLOCK_CHECK_HTTPS_URLS` | no | SNTP servers and `https://` addresses for the check, comma separated; empty for none |
+| `CLOCK_CHECK_THRESHOLD_SECS` | no | How far off the host's clock is worth a warning in the log, default `60` |
 
 Do not set `BACKEND_PORT` or `FRONTEND_PORT` for production. Those are internal
 container ports.
@@ -177,6 +266,29 @@ shells already use). The proxy does not rewrite HTML. Container `MYRIAD_VERSION`
 comes from the image, not from `MYRIAD_TAG` / `UPDATER_TAG`.
 
 For the full port map, see [PORTS.md](./PORTS.md).
+
+## Clock
+
+The site keeps real time by itself; nothing needs setting up. Every container
+keeps its host's clock (Docker has no clock per container), so the backend and
+both workers each measure how far the host's clock is off: at start, again
+within a minute when that fails, and every 15 minutes after. SNTP (UDP 123) to
+`CLOCK_CHECK_NTP_SERVERS` first; where UDP 123 is blocked, the `Date` of
+`CLOCK_CHECK_HTTPS_URLS`, through the outbound proxy when one is set. With a
+trusted measurement (an HTTPS `Date`, or two SNTP servers that agree; at most
+45 minutes old and 3 hours off) the site's one clock is the host's moved by
+it: everything the site stamps, compares and schedules, devices' clocks
+included, uses real time. The clock never goes back: when the correction
+shrinks or ends, it runs slower until it is where it should be.
+
+The log says what it found (`[clock]`): how far the host's clock is off, and,
+when it could not measure, what each time source answered. When it cannot
+correct (no trusted measurement, or more than 3 hours off), the site keeps the
+host's clock, says so in the log, and the owner's devices page says which it
+is. Then, or when the host's clock is far off to begin with, turn NTP on on the
+host (`timedatectl set-ntp true`, or the provider's console; on Docker Desktop,
+the computer's own clock setting). The database's column defaults
+(`DEFAULT now()`) still take PostgreSQL's clock, which is the host's.
 
 ## Security baseline
 
@@ -302,8 +414,17 @@ Full runbook and example compose:
 | `./pgdata` | ignored | PostgreSQL bind mount used for updater snapshots (**local DB only**; omit when external) |
 | `./state` | ignored | Proxy maintenance state and updater lock/history |
 | `./backups` | ignored | Operator-managed backups and diagnostics |
-| `backend_cache` volume | Docker volume | Backend cache |
-| `backend_data` volume | Docker volume | Backend app data |
+| `./cache` | ignored | New deployments: direct `./cache` bind mount (regenerable) |
+| `./data` | ignored | New deployments: direct `./data` bind mount (persistent app data) |
+
+The host deploy script prepares these directories; Compose mounts them directly.
+Guard permits only the fixed storage paths and retains its read-only volume API.
+The host scripts require local Docker, Compose v2+ and `jq`. Updater template
+replacement preserves the installed storage layout; existing named volumes require
+an explicit migration. This behavior requires updater/Guard v0.5.8 or newer. Follow
+[DATA_LAYOUT.md](./DATA_LAYOUT.md) for migration, rollback and moving a stopped
+deployment directory to another host. The directory contains the whole site only
+after volume migration and only when PostgreSQL is local.
 
 `pgdata` must be a bind mount, not a named Docker volume, because updater
 rollback needs file-level snapshots.

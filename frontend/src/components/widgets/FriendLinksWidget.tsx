@@ -1,4 +1,4 @@
-import type { CSSProperties } from 'react'
+import type { CSSProperties, ReactNode } from 'react'
 import type { PhantasiSource } from '../../types/phantasi'
 import type { WidgetComponentProps } from '../widgetGridTypes'
 
@@ -8,10 +8,8 @@ import {
   LuLink as Link,
 } from '@lib/icons'
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
 
 import { useI18n } from '../../contexts/I18nContext'
-import { useVisibilityInterval } from '../../hooks/animation'
 import {
   isExlight,
   useAnimationLevel,
@@ -19,6 +17,8 @@ import {
 import { useWidgetSize } from '../../hooks/useWidgetSize'
 import { getSources } from '../../services/phantasiApi'
 import { getIconUrl, isFriendLinkCategory } from '../phantasi/constants'
+import { useWidgetRotation } from './shared/useWidgetRotation'
+import { WidgetPager } from './shared/WidgetPager'
 import { WidgetShell } from './shared/WidgetShell'
 import { WidgetSkeletonCover } from './shared/WidgetSkeleton'
 import './FriendLinksWidget.css'
@@ -143,10 +143,50 @@ function FriendLinkIcon({
   )
 }
 
+function cx(...parts: (string | false | undefined)[]): string {
+  return parts.filter(Boolean).join(' ')
+}
+
+/** 有地址时是真链接；编辑、预览、换批进场中或没有地址时退回按钮。 */
+function FriendLinkAnchor({
+  href,
+  disabled,
+  children,
+  ...rest
+}: {
+  href?: string
+  disabled: boolean
+  children: ReactNode
+  style: CSSProperties
+  className: string
+  onClick: () => void
+  'aria-label': string
+}) {
+  if (href) {
+    return (
+      <a
+        {...rest}
+        // 焦点环画在内侧：条目和卡片都 overflow:hidden，外侧 outline 会被裁掉。
+        className={`${rest.className} focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--cfg-accent)]`}
+        href={href}
+        target="_blank"
+        rel="noopener noreferrer"
+        draggable={false}
+      >
+        {children}
+      </a>
+    )
+  }
+  return (
+    <button {...rest} type="button" disabled={disabled}>
+      {children}
+    </button>
+  )
+}
+
 export const FriendLinksWidget = memo(
   ({ config, isEditMode, isPreview }: WidgetComponentProps) => {
     const { t, format, locale } = useI18n()
-    const navigate = useNavigate()
     const anim = useAnimationLevel()
     const { containerRef: sizeRef, scale, fontScale } = useWidgetSize(
       config.size,
@@ -167,6 +207,7 @@ export const FriendLinksWidget = memo(
     const batchIndexRef = useRef(0)
     const batchTransitioningRef = useRef(false)
     const batchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+    const incomingIndexRef = useRef<number | null>(null)
 
     useEffect(() => {
       mountedRef.current = true
@@ -315,6 +356,7 @@ export const FriendLinksWidget = memo(
       if (batchTimerRef.current) clearTimeout(batchTimerRef.current)
       batchTimerRef.current = null
       batchTransitioningRef.current = false
+      incomingIndexRef.current = null
       batchIndexRef.current = 0
       setBatchIndex(0)
       setIncomingBatchIndex(null)
@@ -327,33 +369,81 @@ export const FriendLinksWidget = memo(
       [],
     )
 
-    const advanceBatch = useCallback(() => {
-      if (batchCount <= 1 || batchTransitioningRef.current) return
-
-      const nextIndex = (batchIndexRef.current + 1) % batchCount
-      if (isExlight(anim)) {
-        batchIndexRef.current = nextIndex
-        setBatchIndex(nextIndex)
-        return
+    // 换批过场还没走完又手动翻：先把这一批直接落定，再往下翻。直接忽略的话这一下手动操作
+    // 被吞掉，却照样让自动轮换停 15 秒。
+    const settleBatch = useCallback(() => {
+      if (!batchTransitioningRef.current) return
+      if (batchTimerRef.current) clearTimeout(batchTimerRef.current)
+      batchTimerRef.current = null
+      batchTransitioningRef.current = false
+      const incoming = incomingIndexRef.current
+      if (incoming !== null) {
+        batchIndexRef.current = incoming
+        setBatchIndex(incoming)
       }
+      incomingIndexRef.current = null
+      setIncomingBatchIndex(null)
+    }, [])
 
-      batchTransitioningRef.current = true
-      setIncomingBatchIndex(nextIndex)
-      batchTimerRef.current = setTimeout(() => {
-        batchIndexRef.current = nextIndex
-        setBatchIndex(nextIndex)
-        setIncomingBatchIndex(null)
-        batchTransitioningRef.current = false
-        batchTimerRef.current = null
-      }, BATCH_TRANSITION_DURATION)
-    }, [anim.durationScale, anim.level, batchCount])
+    const goToBatch = useCallback(
+      (target: number | ((current: number) => number)) => {
+        if (batchCount <= 1) return
+        settleBatch()
+        const nextIndex =
+          typeof target === 'function' ? target(batchIndexRef.current) : target
+        if (nextIndex === batchIndexRef.current) return
 
-    useVisibilityInterval(
-      advanceBatch,
-      { delay: BATCH_INTERVAL, enabled: !isPreview && !isEditMode && batchCount > 1 && anim.widgetUiRotation },
+        if (isExlight(anim)) {
+          batchIndexRef.current = nextIndex
+          setBatchIndex(nextIndex)
+          return
+        }
+
+        batchTransitioningRef.current = true
+        incomingIndexRef.current = nextIndex
+        setIncomingBatchIndex(nextIndex)
+        batchTimerRef.current = setTimeout(() => {
+          batchIndexRef.current = nextIndex
+          setBatchIndex(nextIndex)
+          setIncomingBatchIndex(null)
+          incomingIndexRef.current = null
+          batchTransitioningRef.current = false
+          batchTimerRef.current = null
+        }, BATCH_TRANSITION_DURATION)
+      },
+      [anim.durationScale, anim.level, batchCount, settleBatch],
     )
 
-    const openPhantasi = useCallback(() => {
+    const rotation = useWidgetRotation({
+      count: batchCount,
+      interactive: !isEditMode && !isPreview,
+      delay: BATCH_INTERVAL,
+      autoplay: !isPreview && !isEditMode && anim.widgetUiRotation,
+      onStep: (delta) =>
+        goToBatch((current) => (current + delta + batchCount) % batchCount),
+    })
+    const shellRef = useCallback(
+      (node: HTMLDivElement | null) => {
+        containerRef(node)
+        rotation.rootRef(node)
+      },
+      [containerRef, rotation.rootRef],
+    )
+    const pager = rotation.active && (
+      <WidgetPager
+        count={batchCount}
+        index={incomingBatchIndex ?? batchIndex}
+        visible={rotation.showPager}
+        stopped={rotation.stopped}
+        onToggleStopped={anim.widgetUiRotation ? rotation.toggleStopped : undefined}
+        onSelect={(index) => {
+          goToBatch(index)
+          rotation.hold()
+        }}
+      />
+    )
+
+    const openBlogFriends = useCallback(() => {
       if (!isEditMode && !isPreview) {
         void import('../../utils/analyticsEvents').then(
           ({ trackProductEvent, AnalyticsEvents }) => {
@@ -362,16 +452,17 @@ export const FriendLinksWidget = memo(
             })
           },
         )
-        navigate('/journal/friends')
+        window.location.assign('/blog/friends/')
       }
-    }, [isEditMode, isPreview, navigate])
+    }, [isEditMode, isPreview])
 
-    const openFriendLink = useCallback(
+    // 打开交给链接本身（右键复制、中键新开、长按菜单），这里只记一笔点击。
+    const trackFriendLink = useCallback(
       (entry: FriendLinkEntry) => {
         if (isEditMode || isPreview || !entry.url) return
         void import('../../utils/analyticsEvents').then(
           ({ trackProductEvent, AnalyticsEvents }) => {
-            let host = ''
+            let host: string
             try {
               host = new URL(entry.url).hostname
             } catch {
@@ -383,7 +474,6 @@ export const FriendLinksWidget = memo(
             })
           },
         )
-        window.open(entry.url, '_blank', 'noopener,noreferrer')
       },
       [isEditMode, isPreview],
     )
@@ -396,14 +486,17 @@ export const FriendLinksWidget = memo(
     const shellClassName = isEditMode ? 'cursor-grab' : undefined
     const entryDisabled = (entryUrl: string, incoming: boolean) =>
       !interactionLocked && (incoming || !entryUrl)
+    const entryHref = (entryUrl: string, incoming: boolean) =>
+      interactionLocked || incoming || !entryUrl ? undefined : entryUrl
 
     if (isStrip) {
       return (
         <WidgetShell
-          containerRef={containerRef}
+          containerRef={shellRef}
           scale={scale}
           padding={{ x: 9, y: 8 }}
-          className={shellClassName}
+          className={cx(shellClassName, rotation.rootClassName)}
+          rootProps={rotation.rootProps}
           style={pointerEventsStyle}
           contentClassName="relative min-h-0 overflow-hidden"
         >
@@ -414,7 +507,7 @@ export const FriendLinksWidget = memo(
           ) : !loading && visibleEntries.length === 0 ? (
             <button
               type="button"
-              onClick={openPhantasi}
+              onClick={openBlogFriends}
               className="absolute inset-0 flex cursor-pointer items-center justify-center rounded-lg border border-dashed border-black/8 px-3 text-[10px] text-gray-400 dark:border-white/10 dark:text-gray-500"
             >
               {t.friendLinksWidget.emptyTitle}
@@ -449,15 +542,15 @@ export const FriendLinksWidget = memo(
                   aria-hidden={layer.incoming || undefined}
                 >
                   {layer.entries.map((entry, entryIndex) => (
-                    <button
+                    <FriendLinkAnchor
                       key={entry.id}
-                      type="button"
+                      href={entryHref(entry.url, layer.incoming)}
                       style={
                         {
                           '--friend-links-entry-index': entryIndex,
                         } as CSSProperties
                       }
-                      onClick={() => openFriendLink(entry)}
+                      onClick={() => trackFriendLink(entry)}
                       disabled={entryDisabled(entry.url, layer.incoming)}
                       className="friend-links-entry group/link relative flex min-w-0 flex-1 cursor-pointer items-center gap-3 overflow-hidden rounded-lg px-3 text-left disabled:cursor-default disabled:opacity-100"
                       aria-label={format(t.friendLinksWidget.visitSite, {
@@ -490,7 +583,7 @@ export const FriendLinksWidget = memo(
                         )}
                       </span>
                       <ExternalLink className="relative z-10 h-3.5 w-3.5 shrink-0 text-gray-300 dark:text-gray-600" />
-                    </button>
+                    </FriendLinkAnchor>
                   ))}
                 </div>
               ))}
@@ -502,6 +595,7 @@ export const FriendLinksWidget = memo(
             accent="#f97316"
             label={t.common.loading}
           />
+          {pager}
         </WidgetShell>
       )
     }
@@ -509,10 +603,11 @@ export const FriendLinksWidget = memo(
     if (!isWide) {
       return (
         <WidgetShell
-          containerRef={containerRef}
+          containerRef={shellRef}
           scale={scale}
           padding={{ x: 10, y: 10 }}
-          className={shellClassName}
+          className={cx(shellClassName, rotation.rootClassName)}
+          rootProps={rotation.rootProps}
           style={pointerEventsStyle}
           contentClassName="relative min-h-0 overflow-hidden"
         >
@@ -523,7 +618,7 @@ export const FriendLinksWidget = memo(
           ) : !loading && visibleEntries.length === 0 ? (
             <button
               type="button"
-              onClick={openPhantasi}
+              onClick={openBlogFriends}
               className="absolute inset-0 flex cursor-pointer flex-col items-center justify-center rounded-lg border border-dashed border-black/8 px-4 text-center dark:border-white/10"
             >
               <span className="text-xs font-medium text-gray-500 dark:text-gray-400">
@@ -563,15 +658,15 @@ export const FriendLinksWidget = memo(
                   aria-hidden={layer.incoming || undefined}
                 >
                   {layer.entries.map((entry, entryIndex) => (
-                    <button
+                    <FriendLinkAnchor
                       key={entry.id}
-                      type="button"
+                      href={entryHref(entry.url, layer.incoming)}
                       style={
                         {
                           '--friend-links-entry-index': entryIndex,
                         } as CSSProperties
                       }
-                      onClick={() => openFriendLink(entry)}
+                      onClick={() => trackFriendLink(entry)}
                       disabled={entryDisabled(entry.url, layer.incoming)}
                       className="friend-links-entry group/link relative flex min-h-0 min-w-0 flex-1 cursor-pointer flex-col items-center justify-center overflow-hidden p-3 text-center disabled:cursor-default disabled:opacity-100"
                       aria-label={format(t.friendLinksWidget.visitSite, {
@@ -598,7 +693,7 @@ export const FriendLinksWidget = memo(
                           {entry.description}
                         </span>
                       )}
-                    </button>
+                    </FriendLinkAnchor>
                   ))}
                 </div>
               ))}
@@ -610,22 +705,24 @@ export const FriendLinksWidget = memo(
             accent="#f97316"
             label={t.common.loading}
           />
+          {pager}
         </WidgetShell>
       )
     }
 
     return (
       <WidgetShell
-        containerRef={containerRef}
+        containerRef={shellRef}
         scale={scale}
         padding={{ x: 14, y: 10 }}
-        className={shellClassName}
+        className={cx(shellClassName, rotation.rootClassName)}
+        rootProps={rotation.rootProps}
         style={pointerEventsStyle}
         contentClassName="flex min-h-0 flex-col"
       >
         <button
           type="button"
-          onClick={openPhantasi}
+          onClick={openBlogFriends}
           className="group/header flex w-full shrink-0 cursor-pointer items-center gap-2 text-left"
           aria-label={t.friendLinksWidget.openPhantasi}
         >
@@ -656,7 +753,7 @@ export const FriendLinksWidget = memo(
           ) : !loading && visibleEntries.length === 0 ? (
             <button
               type="button"
-              onClick={openPhantasi}
+              onClick={openBlogFriends}
               className="absolute inset-0 flex cursor-pointer flex-col items-center justify-center rounded-lg border border-dashed border-black/8 px-3 text-center dark:border-white/10"
             >
               <span className="text-xs font-medium text-gray-500 dark:text-gray-400">
@@ -698,15 +795,15 @@ export const FriendLinksWidget = memo(
                   aria-hidden={layer.incoming || undefined}
                 >
                   {layer.entries.map((entry, entryIndex) => (
-                    <button
+                    <FriendLinkAnchor
                       key={entry.id}
-                      type="button"
+                      href={entryHref(entry.url, layer.incoming)}
                       style={
                         {
                           '--friend-links-entry-index': entryIndex,
                         } as CSSProperties
                       }
-                      onClick={() => openFriendLink(entry)}
+                      onClick={() => trackFriendLink(entry)}
                       disabled={entryDisabled(entry.url, layer.incoming)}
                       className="friend-links-entry group/link flex min-h-0 cursor-pointer items-center gap-2 overflow-hidden rounded-lg bg-black/3 px-2 text-left transition-colors hover:bg-black/6 disabled:cursor-default disabled:opacity-100 dark:bg-white/4 dark:hover:bg-white/8"
                       aria-label={format(t.friendLinksWidget.visitSite, {
@@ -736,7 +833,7 @@ export const FriendLinksWidget = memo(
                         )}
                       </span>
                       <ExternalLink className="h-3 w-3 shrink-0 text-gray-300 opacity-0 transition-opacity group-hover/link:opacity-100 dark:text-gray-600" />
-                    </button>
+                    </FriendLinkAnchor>
                   ))}
                 </div>
               ))}
@@ -750,6 +847,7 @@ export const FriendLinksWidget = memo(
             label={t.common.loading}
           />
         </div>
+        {pager}
       </WidgetShell>
     )
   },

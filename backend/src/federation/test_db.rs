@@ -5,7 +5,6 @@
 //! schema via `search_path` and drops it on [`SchemaDb::close`], so no rows are
 //! left in the shared schema. Unset → tests skip.
 use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection};
-use sea_orm_migration::MigratorTrait;
 
 pub(crate) struct SchemaDb {
     pub db: DatabaseConnection,
@@ -14,9 +13,7 @@ pub(crate) struct SchemaDb {
 
 impl SchemaDb {
     pub async fn new() -> Option<Self> {
-        let url = std::env::var("FEDERATION_TEST_DATABASE_URL")
-            .or_else(|_| std::env::var("MYRIAD_SCHEMA_DRIFT_DB"))
-            .ok()?;
+        let url = crate::db::test_url(&["FEDERATION_TEST_DATABASE_URL", "MYRIAD_SCHEMA_DRIFT_DB"])?;
         Self::at(url).await
     }
 
@@ -24,14 +21,20 @@ impl SchemaDb {
     /// `MYRIAD_MEDIA_TEST_DATABASE_URL`, so tests that opt in run under the
     /// standard local test command. Each fixture still migrates its own schema.
     pub async fn new_or_media() -> Option<Self> {
-        let url = std::env::var("FEDERATION_TEST_DATABASE_URL")
-            .or_else(|_| std::env::var("MYRIAD_SCHEMA_DRIFT_DB"))
-            .or_else(|_| std::env::var("MYRIAD_MEDIA_TEST_DATABASE_URL"))
-            .ok()?;
+        let url = crate::db::test_url(&[
+            "FEDERATION_TEST_DATABASE_URL",
+            "MYRIAD_SCHEMA_DRIFT_DB",
+            "MYRIAD_MEDIA_TEST_DATABASE_URL",
+        ])?;
         Self::at(url).await
     }
 
     async fn at(url: String) -> Option<Self> {
+        // A few schemas at a time across the tests, as every fixture does.
+        let _turn = crate::db::SCHEMA_WORK
+            .acquire()
+            .await
+            .expect("never closed");
         let schema = format!("federation_test_{}", uuid::Uuid::new_v4().simple());
         let admin = Database::connect(&url).await.expect("connect test db");
         admin
@@ -52,6 +55,10 @@ impl SchemaDb {
     }
 
     pub async fn close(self) {
+        let _turn = crate::db::SCHEMA_WORK
+            .acquire()
+            .await
+            .expect("never closed");
         self.db
             .execute_unprepared(&format!("DROP SCHEMA {} CASCADE", self.schema))
             .await

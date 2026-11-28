@@ -1,16 +1,13 @@
-import type { MotionRuntime } from '../motion/runtime'
+import type { MotionRuntime } from '@myriad/figure/motion'
 import type {
   BodyAdapter,
   BodyCapabilities,
   BodyIntent,
   BodyState,
 } from './types'
-import { liveFaceVisible } from '../faceVisible'
-import {
-  liveMotionGeneration,
-  newMotionIntentId,
-} from '../motion/liveGeneration'
-import { captureRigStateSummary } from '../motion/rigStateSummary'
+import { captureRigStateSummary } from '@myriad/figure/motion'
+import { liveFaceVisible } from '../events/faceVisible'
+import { figureChannel } from '../figureChannel'
 import { getSpeechPipeline } from '../speech/speechPipelineHost'
 
 /** The only body adapter Myriad ships */
@@ -36,7 +33,7 @@ export class Anime25DBodyAdapter implements BodyAdapter {
   intend(intent: BodyIntent): void {
     if (!liveFaceVisible()) return
     const source = intent.source ?? 'reply'
-    const generation = source === 'reply' ? liveMotionGeneration() : 0
+    const generation = source === 'reply' ? figureChannel.generation() : 0
     if (intent.touchContinuation && !intent.speechRefinement && source === 'proactive'
       && intent.messageId && intent.speechText) {
       this.runtime.touch.accompanySpeech(intent.messageId, performance.now())
@@ -59,6 +56,7 @@ export class Anime25DBodyAdapter implements BodyAdapter {
         generation,
         source,
         interrupt: 'queue',
+        ...(intent.speechVoice ? { voice: intent.speechVoice } : {}),
       })
     }
     if (intent.performance?.plan) {
@@ -77,7 +75,7 @@ export class Anime25DBodyAdapter implements BodyAdapter {
         ...(intent.runId ? { runId: intent.runId } : {}),
         ...(intent.messageId ? { messageId: intent.messageId } : {}),
         ...(generation ? { generation } : {}),
-        motionIntentId: newMotionIntentId(),
+        motionIntentId: figureChannel.newIntentId(),
         performance: intent.performance,
       })
     }

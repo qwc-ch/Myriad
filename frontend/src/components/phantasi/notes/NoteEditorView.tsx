@@ -20,10 +20,8 @@ import {
   LuPuzzle as Puzzle,
   LuQuote as Quote,
   LuSigma as Sigma,
-  LuSparkles as Sparkles,
   LuSquareCode as SquareCode,
   LuStrikethrough as Strikethrough,
-  FaUndo as Undo,
 } from '@lib/icons'
 import { motionShim as motion } from '@lib/motionShim'
 import { useEffect, useState } from 'react'
@@ -32,8 +30,7 @@ import { getPhantasiTransition, phantasiAnimationPresets } from '../../../hooks/
 import { Spinner } from '../../Spinner'
 import { widgetDisplayLabel } from '../../widgetLibraryModel'
 import { WidgetInstanceSettings } from '../../widgets/shared/WidgetInstanceSettings'
-import { NoteAiPanel } from './NoteAiPanel'
-import { NoteButton } from './NoteControls'
+import { NoteCompanionSection } from './NoteCompanionSection'
 import {
   hardBreak,
   indentLines,
@@ -42,7 +39,6 @@ import {
   NoteBlockBar,
   NoteBubble,
   NoteByline,
-  NoteFootBar,
   NoteGutter,
   NoteSettingsDrawer,
   NoteTopBar,
@@ -58,6 +54,7 @@ import {
   pastedClipboardToMarkdown,
   pastedClipboardToVisualHtml,
 } from './notePaste'
+import { NoteResidentAgent } from './NoteResidentAgent'
 import {
   lineIsBlank,
   visualEmptyLineRect,
@@ -96,15 +93,12 @@ import {
   visualBlockAt,
   visualClosest,
 } from './noteVisual'
-import { NoteWidgetPicker } from './NoteWidgetPicker'
 import { hydrateVisualMath } from './renderMath'
 import 'katex/dist/katex.min.css'
 import '../ui/phantasi.css'
 import './NoteEditor.css'
 
 export function NoteEditorView({
-  ai,
-  openAi,
   compositionStart,
   compositionEnd,
   t,
@@ -124,6 +118,14 @@ export function NoteEditorView({
   setCover,
   publishedAt,
   setPublishedAt,
+  slugInput,
+  slugInvalid,
+  onSlugInput,
+  oldPathsInput,
+  oldPathsInvalid,
+  onOldPathsInput,
+  articleHref,
+  companionItemId,
   loading,
   saving,
   uploading,
@@ -138,8 +140,6 @@ export function NoteEditorView({
   setSettingsOpen,
   insertMenu,
   setInsertMenu,
-  widgetPickerOpen,
-  setWidgetPickerOpen,
   linkOpen,
   linkInitial,
   setBlockFocus,
@@ -161,9 +161,10 @@ export function NoteEditorView({
   cloudHint,
   textareaRef,
   visualRef,
+  bindVisual,
   titleInputRef,
   scrollRef,
-  previewRef,
+  bindPreview,
   selectedImageRef,
   selectedWidgetRef,
   widgetSettingsOpenRef,
@@ -215,6 +216,7 @@ export function NoteEditorView({
   rememberVisualRange,
   applyLink,
   pasteAsLink,
+  keepPastedImages,
   selectImage,
   selectWidget,
   imageOp,
@@ -237,7 +239,10 @@ export function NoteEditorView({
   taskList,
   paneRef,
   canDelete,
-}: ReturnType<typeof useNoteEditorSession>) {
+  framed = false,
+}: ReturnType<typeof useNoteEditorSession> & { framed?: boolean }) {
+  /** Where the global Agent's composer docks, just above the foot bar. */
+  const [agentDock, setAgentDock] = useState<HTMLDivElement | null>(null)
   const [serializeVisual] = useState(createVisualMarkdownSerializer)
   useEffect(() => () => serializeVisual.dispose(), [serializeVisual])
   const tools = [
@@ -425,15 +430,13 @@ export function NoteEditorView({
       key: 'widget',
       icon: <Puzzle className="h-4 w-4" />,
       label: t.phantasi.noteToolWidget,
-      run: () => {
-        rememberVisualRange()
-        setInsertMenu(null)
-        setWidgetPickerOpen(true)
-      },
+      page: 'widgets',
+      run: rememberVisualRange,
     },
   ]
 
   return createPortal(
+    <>
     <motion.div
       data-phantasi-shortcuts="suspended"
       onInputCapture={markEditing}
@@ -445,6 +448,9 @@ export function NoteEditorView({
     >
       <div className="phantasi-note__frame">
         <NoteTopBar
+          chars={bodyChars}
+          pane={pane}
+          onPaneChange={setPane}
           docStatus={docStatus}
           lastError={lastError}
           scheduledAt={scheduledAt}
@@ -456,13 +462,13 @@ export function NoteEditorView({
           onPublish={() => {
             void handleSave()
           }}
+          articleHref={articleHref}
           settingsOpen={settingsOpen}
           onToggleSettings={() => setSettingsOpen((open) => !open)}
-          onClose={requestClose}
+          onClose={framed ? undefined : requestClose}
         />
 
         <div className="phantasi-note__scroll" ref={scrollRef}>
-          <NoteAiPanel ai={ai} previewClass={previewSurfaceClass} previewStyle={readerSurfaceStyle} />
           {loading ? (
             <div className="phantasi-note__center">
               <Spinner size="lg" />
@@ -565,6 +571,8 @@ export function NoteEditorView({
                         insertPastedMarkdown(value, start, end, converted),
                       )
                     }
+                    // 外站图片随后存进本站再换地址；没转换的纯文本由浏览器照常贴进去。
+                    keepPastedImages(converted ?? text, 'markdown')
                   }}
                   onDrop={(e) => {
                     const file = [...e.dataTransfer.files].find((item) =>
@@ -583,7 +591,7 @@ export function NoteEditorView({
                 className={`phantasi-note__write${pane === 'visual' ? '' : ' is-hidden'}`}
               >
                 <div
-                  ref={visualRef}
+                  ref={bindVisual}
                   onCompositionStart={compositionStart}
                   onCompositionEnd={() => compositionEnd()}
                   className="phantasi-note-preview phantasi-note__visual"
@@ -630,12 +638,14 @@ export function NoteEditorView({
                       e.preventDefault()
                       commitVisualMd(pasteVisualHtml(e.currentTarget, visual))
                       void hydrateVisualMath(e.currentTarget)
+                      keepPastedImages(visual, 'html')
                       return
                     }
                     // 贴的是 Markdown（没带 HTML）：按 Markdown 解，图片就是图片。
                     if (!html && looksLikeMarkdown(text)) {
                       e.preventDefault()
                       commitVisualMd(pasteMarkdownIntoVisual(e.currentTarget, text))
+                      keepPastedImages(text, 'markdown')
                     }
                   }}
                   onKeyDown={(e) => {
@@ -747,7 +757,7 @@ export function NoteEditorView({
                   style={readerSurfaceStyle}
                   hidden={!html}
                 >
-                  <div ref={previewRef} />
+                  <div ref={bindPreview} />
                 </div>
               </div>
             </article>
@@ -859,42 +869,18 @@ export function NoteEditorView({
               }}
             />
           ) : null}
-          <NoteWidgetPicker
-            open={widgetPickerOpen}
-            widgets={widgetCatalog}
-            onPick={placeWidget}
-            onClose={closeOverlays}
-          />
           <NoteGutter
             caretLine={caretLine}
             menu={insertMenu}
             onMenuChange={setInsertMenu}
             items={insertItems}
             busy={uploading}
+            widgets={widgetCatalog}
+            onPickWidget={placeWidget}
           />
         </div>
 
-        <NoteFootBar
-          aiActions={<>
-            {ai.canUndo ? <NoteButton variant="quiet" icon={<Undo />} aria-label={t.phantasi.noteAiUndo} title={t.phantasi.noteAiUndo} onClick={ai.undo}>{t.phantasi.noteAiUndo}</NoteButton> : null}
-            <NoteButton
-              variant="quiet"
-              disabled={loading || saving || !contentMd.trim()}
-              icon={<Sparkles />}
-              aria-label={t.phantasi.noteAiTitle}
-              title={t.phantasi.noteAiTitle}
-              active={ai.isOpen}
-              aria-expanded={ai.isOpen}
-              onMouseDown={event => event.preventDefault()}
-              onClick={ai.isOpen ? ai.close : openAi}
-            >
-              {t.phantasi.noteAiTitle}
-            </NoteButton>
-          </>}
-          chars={bodyChars}
-          pane={pane}
-          onPaneChange={setPane}
-        />
+        <div className="phantasi-note__agent" ref={setAgentDock} />
 
         <NoteSettingsDrawer
           editorSettings={settingsOpen ? <NoteEditorSettings
@@ -905,15 +891,28 @@ export function NoteEditorView({
             onRestore={restoreHistory}
             busy={saving || loading}
                                          /> : null}
+          companion={companionItemId != null ? <NoteCompanionSection itemId={companionItemId} /> : null}
           open={settingsOpen}
           onClose={() => setSettingsOpen(false)}
+          title={title}
           docStatus={docStatus}
+          lastError={lastError}
+          onPublish={() => {
+            void handleSave()
+          }}
           topic={topic}
           topicChoices={categoryNames}
           onTopicChange={setTopic}
           onCreateTopic={handleCreateTopic}
           publishedAt={publishedAt}
           onPublishedAtChange={setPublishedAt}
+          slugInput={slugInput}
+          slugInvalid={slugInvalid}
+          onSlugInput={onSlugInput}
+          oldPathsInput={oldPathsInput}
+          oldPathsInvalid={oldPathsInvalid}
+          onOldPathsInput={onOldPathsInput}
+          articleHref={articleHref}
           scheduledAt={scheduledAt}
           onScheduledAtChange={setScheduledAt}
           canSchedule={cloudId != null}
@@ -980,7 +979,9 @@ export function NoteEditorView({
       />
       {visualWidgets.portals}
       {previewWidgets.portals}
-    </motion.div>,
+    </motion.div>
+    <NoteResidentAgent dock={agentDock} />
+    </>,
     document.body,
   )
 }

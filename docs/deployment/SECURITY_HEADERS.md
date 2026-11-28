@@ -7,9 +7,52 @@
 
 | 层 | 路径 | 作用 |
 | --- | --- | --- |
-| **backend** | `backend/src/middleware/security.rs` | API 响应：CSP、XFO、Permissions-Policy 等 |
-| **proxy** | `proxy/src/main.rs` | 上游**未带** `Permissions-Policy` 时补齐（覆盖静态 SPA 文档） |
-| **frontend** | `frontend/scripts/spa-server.mjs` + Vite dev middleware | SPA 文档级 `Permissions-Policy`；proxy 仅在上游缺失时补齐 |
+| **backend** | `backend/src/middleware/security.rs` | API 与 `/blog` 响应：CSP、XFO、Permissions-Policy 等 |
+| **proxy** | `proxy/src/main.rs` | 上游**未带** `Permissions-Policy` 时补齐（覆盖静态 SPA 文档）；**不补 CSP** |
+| **frontend** | `frontend/scripts/spa-server.mjs` + Vite dev middleware | SPA 文档（`index.html`、`embed.html`）的 CSP、XFO、Permissions-Policy |
+
+## 文档 CSP（主站与嵌入页）
+
+浏览器打开的主站页面和 `/embed/*` 嵌入页由 `spa-server` 返回，backend 的 CSP 到不了
+这些文档，所以由 `spa-server` 自己发。策略在
+`frontend/scripts/vite/constants.mjs` 的 `documentContentSecurityPolicy`，除脚本外与
+backend 生产策略一致：
+
+| 文档 | `frame-ancestors` | `X-Frame-Options` |
+| --- | --- | --- |
+| 主站（其余所有文档路径） | `'none'` | `DENY` |
+| 嵌入页 `/embed/*`（只给本站 `/blog` 框） | `'self'` | `SAMEORIGIN` |
+
+脚本：`script-src 'nonce-…' 'strict-dynamic' 'wasm-unsafe-eval' 'self'`，`script-src-attr 'none'`。
+
+- **为什么是 nonce 而不是哈希**：TApp 跑在 srcdoc iframe 里，srcdoc 文档继承宿主文档的
+  CSP，TApp 的脚本是运行时拼出来的，算不了哈希。宿主把自己文档的 nonce 交给沙箱
+  （`sandboxScriptNonce`），沙箱脚本同时过宿主和沙箱自己两份策略。沙箱没有
+  `allow-same-origin`，拿到 nonce 也碰不到宿主文档。
+- **nonce 怎么来**：构建时 Vite 的 `html.cspNonce` 把占位符写进文档里每个 `<script>`、
+  modulepreload 和 `<meta property="csp-nonce">`；`spa-server` 每次请求生成新 nonce，
+  替换占位符并写进响应头。文档本来就是 `no-cache` 且每次请求重新盖章。
+- **`'strict-dynamic'`**：被 nonce 放行的脚本再插入的脚本（统计脚本 GA / 站长填的
+  Umami 地址、录音用的 blob: AudioWorklet、Vite 的动态模块）一并放行；HTML 里
+  没带 nonce 的 `<script>`、内联事件、`javascript:` 链接都会被拦。
+- **`'wasm-unsafe-eval'`**：代码高亮（shiki）和 TApp 用 WebAssembly。不放 `'unsafe-eval'`。
+- `connect-src` 默认 `'self' https: wss: stun: turn:`（与 backend 生产默认一致，含声网 RTC），
+  再加 `blob: data:`（TApp 沙箱的资源）。覆盖用 frontend 容器的 `FRONTEND_CSP_CONNECT_SRC`，
+  **不读** `CSP_CONNECT_SRC`：compose 给 backend 的默认值不含 `wss:`，用在文档上会挡掉实时通话。
+- `manifest-src 'self' blob:`：站点品牌（名称、主题色、合成图标）的 manifest 由
+  `frontend/src/utils/pwa.ts` 在页面里拼成 `blob:` 挂上；只放 `'self'` 会被浏览器拦掉，
+  安装信息退回静态 `/manifest.webmanifest`。backend 生产策略同样放行。
+- 不发 `upgrade-insecure-requests`：自托管可以只走 HTTP，文档上加它会让整站资源失败。
+  需要时在外层 TLS 入口自己加。
+- 开发服务器（Vite）与 `vite preview` 不发 CSP，开发时的 HMR 内联脚本不受影响。
+
+**proxy 不补 CSP。** 文档 CSP 与文档内容绑定（nonce 每次请求不同），只有生成文档的
+那一层能发；proxy 补一份固定策略要么挡掉启动脚本和 TApp，要么形同虚设。上游缺失时
+proxy 原样透传。
+
+**backend 直接托管前端产物**（`frontend_dist_path` 存在、不经 spa-server）时，文档拿到的
+是 backend 的 `script-src 'self'`，文档里的 nonce 仍是构建占位符：内联启动脚本和 TApp
+沙箱会被拦。生产 Docker 拓扑不走这条路。
 
 浏览器定位（天气）依赖 **HTML 文档** 上的
 `Permissions-Policy: geolocation=(self)`，而不是仅 API 响应头。
@@ -33,6 +76,17 @@ geolocation=(self), microphone=(self), camera=()
   因此 CSP 必须允许远程 `https:`/`http:` 图片；不能收紧为仅 `'self'` 或仅
   代理路径，否则 RSS/博客封面与外链头像会空白。若未来强制全部走
   `/api/proxy/image`，才可再收窄 `img-src`。
+- **博客页的 `img-src`（`crates/myriad-blog/src/postprocess.rs` 的 `BLOG_CSP`）**：
+  `img-src 'self' data: https: http:`，和上面的主站口径一致。笔记正文里的外链图片
+  （迁移过来的 WordPress 附件就是外部 URL）要能显示，否则只会是空白。图片不构成
+  XSS：它在 `<img>` 里不执行脚本，服务端也不去抓，因此没有 SSRF；代价只是访客的
+  IP 会暴露给图床，Referer 仍被 `strict-origin-when-cross-origin` 限制为只发 origin。
+  脚本和 connect 的封锁不因此放松：博客页仍是 `script-src 'none'` / `connect-src 'none'`。
+- **博客页的 `frame-src`**：除 `'self'` 外只放行 `player.bilibili.com`、`music.163.com`、
+  `www.youtube-nocookie.com`。一段里只有一个这几家的链接时，博客把它换成播放器
+  （`crates/myriad-blog/src/embed.rs`）：地址由模板拼出，框带 `sandbox`，不给
+  `allow-top-navigation`。笔记消毒器会剥掉手写的 iframe，所以这是博客上唯一的外站框。
+  代价是访客打开这一页时会连到这几家，并受它们的 Cookie 和统计影响。
 - `X-Content-Type-Options: nosniff`
 - `X-Frame-Options: DENY`
 - `X-XSS-Protection: 1; mode=block`
@@ -60,7 +114,7 @@ ENABLE_CSP_DEV=true
 
 ```text
 client -> optional TLS entrypoint -> Myriad proxy:${HTTP_PORT:-80}
-                                    ├-> frontend:1102  (+ Permissions-Policy if missing)
+                                    ├-> frontend:1102  (document CSP/XFO; + Permissions-Policy if missing)
                                     └-> backend:1103   (full security headers)
 ```
 
@@ -75,10 +129,9 @@ client -> optional TLS entrypoint -> Myriad proxy:${HTTP_PORT:-80}
 | `/nodeinfo/2.1` | NodeInfo 文档（federation-worker） |
 | `/inbox` | 共享 Inbox（federation-worker） |
 | `/users/*` | Actor / outbox / followers / avatar（federation-worker） |
-| `/media/federation/*` | **Note 附件媒体（图片/视频公开 GET）**（federation-worker） |
 | `/activities/*` `/notes/*` `/reports/*` `/tapps/*` `/library/*` `/phantasi/articles/*` | ActivityPub 对象解引用（前缀长于 SEO 索引路径；federation-worker） |
 
-完整表见 [PORTS.md](./PORTS.md)。漏掉 `/media/federation/*` 时，联邦发帖可成功，但时间线图片会空白（请求落到 SPA）。这些路径由 proxy 交给 **federation-worker**，不是 web。
+完整表见 [PORTS.md](./PORTS.md)。这些路径由 proxy 交给 **federation-worker**，不是 web。站点媒体 `/media/assets/*` 由 **web** 提供，同样不能落到 SPA：漏掉时上传可成功，但图片会空白。
 只应信任实际代理节点，并在防火墙中限制 `HTTP_PORT` 不能被客户端绕过代理直连。
 
 ### Docker + 宿主反向代理（常见天气定位错误）
@@ -184,7 +237,8 @@ server {
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection $connection_upgrade;
         # Long enough for WS + multi-minute file download streams
-        # (GET /api/federation/transfers/{id}/content is streamed, not buffered).
+        # (GET /api/federation/transfers/{id}/content is streamed, not buffered),
+        # and above the 18 min the Myriad proxy gives Merope rig work (PORTS.md).
         proxy_read_timeout 3600s;
         proxy_send_timeout 3600s;
         # Do not buffer large transfer downloads into temp files on the edge.
@@ -205,7 +259,7 @@ server {
 视角下的固定源地址或最窄 CIDR 写入 `PROXY_TRUSTED_UPSTREAMS`；保持为空时
 转发头会被忽略，定位和审计会使用 Docker 网桥对端地址。
 
-**不要**写成分路径只放行 `/api`（除非你完整复制 [PORTS.md](./PORTS.md) 的 proxy 分流表，且包含 `/media/federation/` 与 ActivityPub 对象路径）。
+**不要**写成分路径只放行 `/api`（除非你完整复制 [PORTS.md](./PORTS.md) 的 proxy 分流表，且包含 `/media/assets/` 与 ActivityPub 对象路径）。
 
 ## 验证
 
@@ -229,12 +283,15 @@ curl -I http://localhost:1103/health
 
 应该能看到 `x-frame-options`、`x-content-type-options`、`referrer-policy`、
 `permissions-policy` 等响应头。生产环境还应看到
-`strict-transport-security`。
+`strict-transport-security`。经 proxy 打首页和 `/embed/...` 时还应看到带
+`'nonce-…'` 的 `content-security-policy`，两次请求的 nonce 不同，首页
+`frame-ancestors 'none'`、嵌入页 `frame-ancestors 'self'`。
 
 ## 相关配置
 
 - `ENVIRONMENT=production`：启用生产 CSP 和 HSTS。
-- `CSP_CONNECT_SRC`：覆盖生产 CSP 的 `connect-src`，默认为 `'self' https: wss: stun: turn:`（含声网 RTC）。
+- `CSP_CONNECT_SRC`：覆盖 backend 生产 CSP 的 `connect-src`，默认为 `'self' https: wss: stun: turn:`（含声网 RTC）。
+- `FRONTEND_CSP_CONNECT_SRC`：覆盖前端文档 CSP 的 `connect-src`（frontend 容器），默认同上。
 - `ENABLE_CSP_DEV=true`：开发环境也启用 CSP。
 - `PROXY_TRUSTED_UPSTREAMS`：允许传递真实客户端 IP 的外层代理 IP/CIDR 列表。
   留空时不信任任何转发头；切勿设为 `0.0.0.0/0`。

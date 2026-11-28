@@ -68,7 +68,7 @@ impl IntentStore {
                 // yet. If it already ran, report what actually happened.
                 let update = agent_intentions::ActiveModel {
                     accept_source: Set(source.as_str().into()),
-                    updated_at: Set(to_fixed(Utc::now())),
+                    updated_at: Set(to_fixed(crate::clock::now())),
                     ..Default::default()
                 };
                 let result = agent_intentions::Entity::update_many()
@@ -102,7 +102,7 @@ impl IntentStore {
         let update = agent_intentions::ActiveModel {
             status: Set(IntentStatus::Accepted.as_str().into()),
             accept_source: Set(source.as_str().into()),
-            updated_at: Set(to_fixed(Utc::now())),
+            updated_at: Set(to_fixed(crate::clock::now())),
             ..Default::default()
         };
         let result = agent_intentions::Entity::update_many()
@@ -136,7 +136,7 @@ impl IntentStore {
     /// A concurrent user accept or claim is left alone.
     pub async fn defer_autonomy_skip(&self, intent_id: &str, user_id: i32) -> Result<bool, DbErr> {
         let update = agent_intentions::ActiveModel {
-            updated_at: Set(to_fixed(Utc::now())),
+            updated_at: Set(to_fixed(crate::clock::now())),
             ..Default::default()
         };
         let result = agent_intentions::Entity::update_many()
@@ -171,7 +171,7 @@ impl IntentStore {
     pub async fn claim_for_autonomy(&self, intent_id: &str, user_id: i32) -> Result<bool, DbErr> {
         let update = agent_intentions::ActiveModel {
             status: Set(IntentStatus::Running.as_str().into()),
-            updated_at: Set(to_fixed(Utc::now())),
+            updated_at: Set(to_fixed(crate::clock::now())),
             ..Default::default()
         };
         let result = agent_intentions::Entity::update_many()
@@ -213,7 +213,7 @@ impl IntentStore {
             work_session_id: Set(work_session_id.or(current.work_session_id.clone())),
             work_run_id: Set(work_run_id.or(current.work_run_id.clone())),
             result_summary: Set(result_summary.or(current.result_summary.clone())),
-            updated_at: Set(to_fixed(Utc::now())),
+            updated_at: Set(to_fixed(crate::clock::now())),
             ..Default::default()
         };
         let result = agent_intentions::Entity::update_many()
@@ -311,7 +311,7 @@ impl IntentStore {
     async fn expire_stale_for(&self, user_id: Option<i32>) -> Result<u64, DbErr> {
         let update = agent_intentions::ActiveModel {
             status: Set(IntentStatus::Expired.as_str().into()),
-            updated_at: Set(to_fixed(Utc::now())),
+            updated_at: Set(to_fixed(crate::clock::now())),
             ..Default::default()
         };
         let mut query = agent_intentions::Entity::update_many()
@@ -320,7 +320,7 @@ impl IntentStore {
                 IntentStatus::Proposed.as_str(),
                 IntentStatus::Accepted.as_str(),
             ]))
-            .filter(agent_intentions::Column::ExpiresAt.lte(to_fixed(Utc::now())));
+            .filter(agent_intentions::Column::ExpiresAt.lte(to_fixed(crate::clock::now())));
         if let Some(user_id) = user_id {
             query = query.filter(agent_intentions::Column::UserId.eq(user_id));
         }
@@ -350,7 +350,7 @@ impl IntentStore {
             status: Set(IntentStatus::Accepted.as_str().into()),
             work_session_id: Set(None),
             work_run_id: Set(None),
-            updated_at: Set(to_fixed(Utc::now())),
+            updated_at: Set(to_fixed(crate::clock::now())),
             ..Default::default()
         };
         let result = agent_intentions::Entity::update_many()
@@ -394,7 +394,7 @@ impl IntentStore {
         let update = agent_intentions::ActiveModel {
             work_session_id: Set(Some(session_id)),
             work_run_id: Set(Some(run_id)),
-            updated_at: Set(to_fixed(Utc::now())),
+            updated_at: Set(to_fixed(crate::clock::now())),
             ..Default::default()
         };
         let result = agent_intentions::Entity::update_many()
@@ -452,11 +452,11 @@ fn to_fixed(value: DateTime<Utc>) -> DateTime<FixedOffset> {
 mod ledger_db_tests {
     use super::*;
     use crate::services::agent::consciousness::{AcceptSource, IntentStatus, WorkProposal};
-    use sea_orm::{ConnectionTrait, Database, DatabaseBackend, Statement};
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 
     #[tokio::test]
     async fn user_takeover_and_autonomy_claim_exclude_each_other() {
-        let Ok(url) = std::env::var("MYRIAD_MEDIA_TEST_DATABASE_URL") else {
+        let Some(url) = crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"]) else {
             return;
         };
         let mut options = sea_orm::ConnectOptions::new(url);
@@ -508,7 +508,7 @@ mod ledger_db_tests {
 
     #[tokio::test]
     async fn deferred_skips_let_the_next_batch_reach_a_later_row() {
-        let Ok(url) = std::env::var("MYRIAD_MEDIA_TEST_DATABASE_URL") else {
+        let Some(url) = crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"]) else {
             return;
         };
         let mut options = sea_orm::ConnectOptions::new(url);
@@ -557,25 +557,27 @@ mod ledger_db_tests {
         assert_eq!(next[0].id, "ready-later");
     }
 
-    async fn connect() -> Option<(DatabaseConnection, i32)> {
-        let url = std::env::var("AGENT_TEST_DATABASE_URL")
-            .or_else(|_| std::env::var("NOTIFICATION_TEST_DATABASE_URL"))
-            .or_else(|_| std::env::var("MYRIAD_SCHEMA_DRIFT_DB"))
-            .ok()?;
-        let db = Database::connect(url).await.ok()?;
-        migration::Migrator::up(&db, None).await.ok()?;
-        let _ = crate::db::schema_check::ensure_schema(&db).await;
-        let row = db
+    /// A migrated schema of its own in the test database (nothing written
+    /// to `public` there), and a user in it.
+    async fn connect() -> Option<(crate::db::IsolatedSchema, i32)> {
+        let url = crate::db::test_url(&[
+            "AGENT_TEST_DATABASE_URL",
+            "NOTIFICATION_TEST_DATABASE_URL",
+            "MYRIAD_SCHEMA_DRIFT_DB",
+        ])?;
+        let schema = crate::db::IsolatedSchema::migrated(&url, "intent_ledger").await;
+        let row = schema
+            .db
             .query_one_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
                 "INSERT INTO users (username) VALUES ($1) RETURNING id",
                 [format!("autonomy-ledger-{}", uuid::Uuid::new_v4().simple()).into()],
             ))
             .await
-            .ok()
-            .flatten()?;
-        let user_id = row.try_get::<i32>("", "id").ok()?;
-        Some((db, user_id))
+            .expect("insert a ledger user")
+            .expect("the ledger user's row");
+        let user_id = row.try_get::<i32>("", "id").expect("the ledger user's id");
+        Some((schema, user_id))
     }
 
     fn proposal(source: &str) -> WorkProposal {
@@ -584,11 +586,14 @@ mod ledger_db_tests {
             instruction: "整理报告".into(),
             expected_outcome: "一份摘要".into(),
             source_event_id: source.into(),
+            place: None,
+            device_id: None,
+            device_name: None,
         }
     }
 
     fn record(user_id: i32, source: &str, status: IntentStatus) -> IntentRecord {
-        let now = Utc::now();
+        let now = crate::clock::now();
         IntentRecord {
             id: format!("int_test_{}", uuid::Uuid::new_v4().simple()),
             user_id,
@@ -609,9 +614,10 @@ mod ledger_db_tests {
 
     #[tokio::test]
     async fn unique_source_event_and_cas_claim_and_reclaim() {
-        let Some((db, user_id)) = connect().await else {
+        let Some((schema, user_id)) = connect().await else {
             return;
         };
+        let db = schema.db.clone();
         let store = IntentStore::new(db.clone());
         let source = format!("evt_test_{}", uuid::Uuid::new_v4().simple());
         let mut first = record(user_id, &source, IntentStatus::Proposed);
@@ -701,17 +707,19 @@ mod ledger_db_tests {
                 [user_id.into()],
             ))
             .await;
+        schema.drop().await;
     }
 
     #[tokio::test]
     async fn accepted_rows_expire_by_expires_at() {
-        let Some((db, user_id)) = connect().await else {
+        let Some((schema, user_id)) = connect().await else {
             return;
         };
+        let db = schema.db.clone();
         let store = IntentStore::new(db.clone());
         let source = format!("evt_test_{}", uuid::Uuid::new_v4().simple());
         let mut row = record(user_id, &source, IntentStatus::Proposed);
-        row.expires_at = Some(Utc::now() - chrono::Duration::hours(1));
+        row.expires_at = Some(crate::clock::now() - chrono::Duration::hours(1));
         row = store.create_proposed(row).await.expect("insert");
         row = store
             .mark_accepted(&row.id, user_id, AcceptSource::Autonomy)
@@ -735,5 +743,6 @@ mod ledger_db_tests {
                 [user_id.into()],
             ))
             .await;
+        schema.drop().await;
     }
 }

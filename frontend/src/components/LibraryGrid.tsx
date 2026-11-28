@@ -73,8 +73,8 @@ import {
   getTypeIcon,
   hasUserRatingBadge,
   isBangumiPlatform,
+  LibraryCardLink,
   LibraryCardShell,
-  openLibraryItemExternal,
   useLibraryCardActions,
 } from './library/libraryCardShell'
 import { buildLibraryListIndex } from './library/libraryListWindow'
@@ -138,7 +138,7 @@ injectLibraryStyle(
         /* 加载按钮主题色 */
         .load-more-btn.primary-load-btn {
             background-color: color-mix(in srgb, var(--color-primary, #3b82f6) 10%, transparent);
-            color: var(--color-primary, #3b82f6);
+            color: var(--cfg-accent, #3b82f6);
             border: 1px solid color-mix(in srgb, var(--color-primary, #3b82f6) 20%, transparent);
         }
 
@@ -193,6 +193,12 @@ export default function LibraryGrid({ filter }: LibraryGridProps) {
   const libraryFetchGenerationRef = useRef(0)
   const loadNextLibraryPageRef = useRef<() => Promise<void>>(async () => {})
   const containerRef = useRef<HTMLDivElement>(null)
+  // 换分类先显示 Spinner，容器会卸载重建；画布的原生监听要绑到新节点上。
+  const [canvasSurface, setCanvasSurface] = useState<HTMLDivElement | null>(null)
+  const bindContainer = useCallback((node: HTMLDivElement | null) => {
+    containerRef.current = node
+    setCanvasSurface(node)
+  }, [])
   const canvasDefaultScaleRef = useRef(readCanvasDefaultScale())
   const worldRef = useRef<HTMLDivElement | null>(null)
   const canvasViewportRef = useRef({ width: 0, height: 0 })
@@ -342,7 +348,7 @@ export default function LibraryGrid({ filter }: LibraryGridProps) {
     defaultScale: canvasDefaultScaleRef.current,
     maxScale: CANVAS_MAX_SCALE,
     minScale: CANVAS_MIN_SCALE,
-    surfaceRef: containerRef,
+    surface: canvasSurface,
     onPaint: paintCanvasTransform,
     shouldCommit: shouldCommitCanvasTransform,
   })
@@ -886,7 +892,7 @@ export default function LibraryGrid({ filter }: LibraryGridProps) {
         <div className={layoutMode === 'canvas' ? '' : 'space-y-8'}>
           <QuickTransition transitioning={isTransitioning}>
             <div
-              ref={containerRef}
+              ref={bindContainer}
               className={
                 layoutMode === 'canvas'
                   ?
@@ -1198,16 +1204,9 @@ export default function LibraryGrid({ filter }: LibraryGridProps) {
                             </div>
                           }
                         >
-                          <button
-                            type="button"
+                          <LibraryCardLink
+                            item={item}
                             className="absolute inset-0 z-[1] cursor-pointer text-left bg-transparent border-0 p-0"
-                            data-canvas-card-action
-                            aria-label={item.title}
-                            onClick={(e) => {
-                              e.preventDefault()
-                              e.stopPropagation()
-                              openLibraryItemExternal(item)
-                            }}
                           >
                             <div className="absolute bottom-3 left-3 right-3 z-[1] flex justify-start pointer-events-none">
                               <div className="library-card-caption">
@@ -1238,7 +1237,7 @@ export default function LibraryGrid({ filter }: LibraryGridProps) {
                                 {renderWatchProgressPanel(item)}
                               </div>
                             </div>
-                          </button>
+                          </LibraryCardLink>
                           {platformCorner}
                           {ratingBadge}
                         </LibraryCardShell>
@@ -1257,16 +1256,9 @@ export default function LibraryGrid({ filter }: LibraryGridProps) {
                             </div>
                           }
                         >
-                          <button
-                            type="button"
+                          <LibraryCardLink
+                            item={item}
                             className="absolute inset-0 z-[1] cursor-pointer text-left bg-transparent border-0 p-0"
-                            data-canvas-card-action
-                            aria-label={item.title}
-                            onClick={(e) => {
-                              e.preventDefault()
-                              e.stopPropagation()
-                              openLibraryItemExternal(item)
-                            }}
                           >
                             <div className="absolute bottom-3 left-3 right-3 z-[1] flex justify-start pointer-events-none">
                               <div className="library-card-caption">
@@ -1281,7 +1273,7 @@ export default function LibraryGrid({ filter }: LibraryGridProps) {
                                   ))}
                               </div>
                             </div>
-                          </button>
+                          </LibraryCardLink>
                           {platformCorner}
                           {ratingBadge}
                         </LibraryCardShell>
@@ -1300,16 +1292,9 @@ export default function LibraryGrid({ filter }: LibraryGridProps) {
                             </div>
                           }
                         >
-                          <button
-                            type="button"
+                          <LibraryCardLink
+                            item={item}
                             className="absolute inset-0 z-[1] cursor-pointer bg-transparent border-0 p-0"
-                            data-canvas-card-action
-                            aria-label={item.title}
-                            onClick={(e) => {
-                              e.preventDefault()
-                              e.stopPropagation()
-                              openLibraryItemExternal(item)
-                            }}
                           />
                           <div className="library-card-chrome absolute inset-0 z-[1] bg-linear-to-t from-black/90 via-black/40 to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-300 flex flex-col justify-end p-4 pointer-events-none">
                             <h3 className="font-bold text-white text-base line-clamp-2 leading-snug mb-1">

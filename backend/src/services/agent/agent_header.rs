@@ -1,15 +1,16 @@
 use once_cell::sync::Lazy;
 use sea_orm::DatabaseConnection;
-use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::RwLock;
-
-use super::types::*;
 
 /// 全局 Lane Queue（控制并发和会话级串行；无 session 时退回 `user:{id}`）
 pub static LANE_QUEUE: Lazy<Arc<super::queue::LaneQueue>> =
     Lazy::new(|| Arc::new(super::queue::LaneQueue::new(4)));
+
+/// Chat turns have their own admission: talking to her never waits behind
+/// Work loops that hold the four slots above. Each conversation's lane still
+/// takes one turn at a time.
+pub static CHAT_LANE_QUEUE: Lazy<Arc<super::queue::LaneQueue>> =
+    Lazy::new(|| Arc::new(super::queue::LaneQueue::new(16)));
 
 /// 心跳的主体 ID。心跳不是一个人：它代站长运行（授予权限跟随站长，见
 /// `heartbeat_delegate`），无人值守，也不是「全体用户」。需要「全体」的地方

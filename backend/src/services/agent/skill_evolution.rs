@@ -20,7 +20,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-use super::external_pure::classify_outbound_fetch;
 use super::skill::{Skill, SkillOrigin, get_skill_registry};
 
 fn skill_io_failed(action: &str, error: std::io::Error) -> String {
@@ -405,7 +404,7 @@ async fn soft_delete_skill_file(skill: &Skill) -> Result<PathBuf, String> {
         .unwrap_or("skill.md");
     let dest = trash_dir.join(format!(
         "{}_{}",
-        Utc::now().format("%Y%m%d%H%M%S"),
+        crate::clock::now().format("%Y%m%d%H%M%S"),
         base_name
     ));
     tokio::fs::rename(&skill.file_path, &dest)

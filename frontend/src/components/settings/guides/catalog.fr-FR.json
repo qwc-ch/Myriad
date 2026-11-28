@@ -161,7 +161,7 @@
     "visibility": {
       "what": "Quelles portes de fonctions chaque public peut voir : tout le monde, connectés, ou administrateurs seulement.",
       "chain": "1) Changez la visibilité d’un module → enregistrez les réglages liés sur cette page.\n2) La barre de navigation masque ou montre les entrées selon le rôle ; sans accès, l’URL ne suffit pas.\n3) Ce n’est pas « Autorisations » : ici = « voyez-vous la porte » ; Autorisations = « que pouvez-vous faire une fois à l’intérieur ».\n4) L’entrée assistant a encore besoin des autorisations et du quota ensemble pour vraiment servir.",
-      "frontend": "Bibliothèque, lecture, rapports, applications, assistant, et entrées similaires en bas ou sur le côté.\nUtilisez une fenêtre privée ou un autre compte pour confirmer ce que voient encore les gens ordinaires.",
+      "frontend": "Bibliothèque, lecture, applications, assistant, et entrées similaires en bas ou sur le côté.\nUtilisez une fenêtre privée ou un autre compte pour confirmer ce que voient encore les gens ordinaires.",
       "notes": "Les administrateurs peuvent en général encore ouvrir la configuration système. Pensez à enregistrer, et vérifiez avec un compte non administrateur."
     },
     "visibilityItem": {
@@ -172,7 +172,7 @@
     },
     "library": {
       "what": "Disposition des cartes de bibliothèque, et quels éléments de quelles plateformes s’affichent dans chaque catégorie.",
-      "chain": "1) « Disposition des cartes » ci-dessus choisit liste ou toile infinie ; les appareils modestes repassent automatiquement en liste.\n2) Connectez d’abord les comptes sous « Plateformes de données » et synchronisez — alors seulement sources et comptes apparaissent ici.\n3) Les cases de source ne font que filtrer l’affichage : une plateforme décochée n’apparaît pas dans la bibliothèque, mais les données synchronisées restent en général sur le serveur.\n4) Les pages de rapports utilisent aussi les données de plateforme, mais expiration/régénération des rapports se règlent dans le groupe « Rapport » ci-dessous.\n5) Distinct de « la bibliothèque est-elle visible » dans la navigation : la visibilité permet d’entrer ; ici, disposition et sources.\n6) Disposition et sources s’enregistrent avec cette page dans les préférences de bibliothèque.",
+      "chain": "1) « Disposition des cartes » ci-dessus choisit liste ou toile infinie ; les appareils modestes repassent automatiquement en liste.\n2) Connectez d’abord les comptes sous « Plateformes de données » et synchronisez — alors seulement sources et comptes apparaissent ici.\n3) Les cases de source ne font que filtrer l’affichage : une plateforme décochée n’apparaît pas dans la bibliothèque, mais les données synchronisées restent en général sur le serveur.\n4) La scène du rapport utilise aussi les données de plateforme ; expiration/régénération des rapports sont réglées par le propriétaire du site dans les réglages de la scène (bouton engrenage de la scène).\n5) Distinct de « la bibliothèque est-elle visible » dans la navigation : la visibilité permet d’entrer ; ici, disposition et sources.\n6) Disposition et sources s’enregistrent avec cette page dans les préférences de bibliothèque.",
       "frontend": "Mode liste/toile de la bibliothèque, cartes sous chaque catégorie, et comptes affichés / avant filtre.\nAprès changement, ouvrez la bibliothèque et comparez.",
       "notes": "S’il n’y a pas de données, synchronisez d’abord les plateformes. Ne rien cocher pour une catégorie peut vider la liste. La toile est plus lourde — repassez en liste si ça ralenti."
     },
@@ -187,30 +187,6 @@
       "chain": "1) Ne filtre que cette catégorie.\n2) L’amont reste le résultat de synchronisation de chaque plateforme.\n3) Les autres catégories sont indépendantes.",
       "frontend": "Entrées sous cet onglet de catégorie. Après changement des cases, actualisez la catégorie.",
       "notes": "Ne rien cocher peut vider cette catégorie."
-    },
-    "report": {
-      "what": "Combien de temps un rapport reste valable, et s’il faut en refaire un automatiquement après expiration.",
-      "chain": "1) Le contenu du rapport dépend de : données de plateforme déjà synchronisées + « Configuration IA » fonctionnelle + autorisations/quota qui le permettent.\n2) « Expiration » activée : les rapports trop vieux sont marqués expirés ; « régénération auto » aussi activée : reconstruction en arrière-plan à l’échéance (consomme du quota IA).\n3) Masquer l’entrée « Rapports » dans la navigation ne fait que rendre le clic plus difficile — les anciens rapports restent en général.\n4) En cas d’échec, tâches ou notifications peuvent afficher un indice.",
-      "frontend": "Indices d’expiration sur la page de rapports, et si le contenu paraît à jour.\nOuvrez la page de rapports pour l’état, ou actualisez après le travail automatique.",
-      "notes": "La régénération auto coûte du quota ; activez d’abord l’expiration, puis la régénération auto. Sans IA configurée, ça échoue en boucle."
-    },
-    "reportExpiry": {
-      "what": "Autoriser les rapports à « expirer ».",
-      "chain": "1) Coupé = le nombre de jours et la régénération auto ci-dessous ne font pratiquement rien.\n2) Activé = l’expiration se juge selon le nombre de jours.\n3) Ne réécrit ni l’IA ni les réglages de plateforme — seulement « ce rapport est-il considéré comme vieux ».",
-      "frontend": "Si les rapports affichent un état expiré. Après le bascule, ouvrez la page de rapports pour confirmer.",
-      "notes": "Expiration coupée : la régénération auto est en général aussi indisponible."
-    },
-    "reportAutoRegen": {
-      "what": "Générer automatiquement un nouveau rapport après expiration.",
-      "chain": "1) « Expiration » doit d’abord être activée.\n2) À l’échéance → file d’arrière-plan reconstruit → IA et données de plateforme doivent être saines.\n3) En succès, la page de rapports montre le nouveau contenu ; en échec, l’ancien rapport peut rester avec un indice d’erreur.",
-      "frontend": "Le contenu du rapport devient nouveau une fois le travail terminé. Surveillez les notifications pour les messages de tâche liés.",
-      "notes": "Échoue si l’IA n’est pas configurée ou si le quota est épuisé ; n’attendez pas « un clic et c’est instantané »."
-    },
-    "reportExpiryDays": {
-      "what": "Nombre de jours pendant lesquels un rapport reste valable.",
-      "chain": "1) Compté depuis le jour de génération.\n2) Jours dépassés avec expiration activée → marqué expiré ; régénération auto activée → peut déclencher une reconstruction.\n3) Changer le nombre ne reconstruit pas tout de suite — cela n’affecte que les contrôles futurs.",
-      "frontend": "Indices et timing liés à l’expiration. Après changement, comparez avec l’heure de génération du rapport.",
-      "notes": "En général 1–365 jours ; en quittant le champ, la valeur est ramenée dans une plage valide."
     },
     "music": {
       "what": "Le lecteur de musique intégré du site : marche/arrêt, et source de playlist.",
@@ -282,7 +258,7 @@
   "platforms": {
     "list": {
       "what": "Aperçu données et statistiques : plateformes connectées, statistiques de visite (pages / événements / référents), et usage IA.",
-      "chain": "1) Sous Plateformes connectées, liez GitHub, Steam, Bilibili, etc. et réglez l’actualisation auto.\n2) Sous Statistiques de visite, relisez les KPI, tendances, et sections pages/événements/référents.\n3) Sous Statistiques d’usage IA, relisez l’usage texte, image et parole de tout le site.\n4) Les interrupteurs de cartes ne contrôlent que la visibilité sur la page de rapports ; l’actualisation auto synchronise les plateformes configurées.",
+      "chain": "1) Sous Plateformes connectées, liez GitHub, Steam, Bilibili, etc. et réglez l’actualisation auto.\n2) Sous Statistiques de visite, relisez les KPI, tendances, et sections pages/événements/référents.\n3) Sous Statistiques d’usage IA, relisez l’usage texte, image et parole de tout le site.\n4) Les interrupteurs de cartes ne contrôlent que la visibilité sur la scène du rapport ; l’actualisation auto synchronise les plateformes configurées.",
       "frontend": "Paramètres → Données et statistiques. Les données de plateforme alimentent bibliothèque et rapports ; agrégats visiteurs et registre IA sont réservés aux administrateurs.",
       "notes": "Les statistiques de visite ne stockent pas d’IP brutes ; gardez les secrets de plateforme privés. L’usage IA est réservé aux administrateurs."
     },
@@ -306,7 +282,7 @@
     },
     "eventAnalytics": {
       "what": "Fréquence des événements produit dans la plage choisie, et combien de visiteurs les ont déclenchés.",
-      "chain": "1) Partage l’interrupteur de collecte, la plage de dates et les exclusions des statistiques de visite (administrateur/propriétaire non comptés).\n2) Compte = somme dans la plage ; visiteurs = personnes distinctes qui ont déclenché l’événement.\n3) Les intégrés couvrent connexion/OAuth, musique, bibliothèque, Phantasi, étape de rapport, Agent, Tapp, liens d’amis, thème/langue/panneau de contrôle ; passez une cible pour découper par entité (id Tapp, slug de plateforme, …).\n4) Ligne principale = total de l’événement ; sous-lignes = détail par cible (jusqu’à ~20).\n5) Couper la collecte arrête les nouvelles écritures ; l’historique reste lisible.",
+      "chain": "1) Partage l’interrupteur de collecte, la plage de dates et les exclusions des statistiques de visite (administrateur/propriétaire non comptés).\n2) Compte = somme dans la plage ; visiteurs = personnes distinctes qui ont déclenché l’événement.\n3) Les intégrés couvrent connexion/OAuth, musique, bibliothèque, Phantasi, scène du rapport, Agent, Tapp, liens d’amis, thème/langue/panneau de contrôle ; passez une cible pour découper par entité (id Tapp, slug de plateforme, …).\n4) Ligne principale = total de l’événement ; sous-lignes = détail par cible (jusqu’à ~20).\n5) Couper la collecte arrête les nouvelles écritures ; l’historique reste lisible.",
       "frontend": "Données et statistiques → Statistiques de visite → section Événements (à côté des Référents).",
       "notes": "Gardez des noms d’événements personnalisés stables et courts ; trop d’événements fréquents encombrent le classement. Les sauvegardes export/import incluent les agrégats d’événements et sont scellées par un jeton d’intégrité d’instance : les métriques éditées à la main sont refusées."
     },
@@ -318,7 +294,7 @@
     },
     "aiUsage": {
       "what": "Usage IA de tout le site (y compris administrateurs/propriétaire) : tendance quotidienne, classements par utilisateur/modèle/source, avec filtres.",
-      "chain": "1) Chaque appel fournisseur (texte, image, parole) écrit tapp_ai_cost_ledger. Tapp / tâches planifiées règlent encore le quota sur le chemin gouverné ; Agent, rapports, persona Agent, atelier et parole sont étiquetés ; les appels sans étiquette tombent en interne.\n2) GET /api/analytics/ai-usage administrateur agrège par jour calendaire local du serveur et n’exclut pas le personnel.\n3) Barres = appels (axe gauche), ligne = jetons (axe droit, échelle indépendante) ; listes par utilisateur, modèle et source.\n4) Indépendant de l’interrupteur de collecte des statistiques de visite.",
+      "chain": "1) Chaque appel fournisseur (texte, image, parole) écrit ai_cost_ledger. Tapp / tâches planifiées règlent encore le quota sur le chemin gouverné ; Agent, rapports, persona Agent, atelier et parole sont étiquetés ; les appels sans étiquette tombent en interne.\n2) GET /api/analytics/ai-usage administrateur agrège par jour calendaire local du serveur et n’exclut pas le personnel.\n3) Barres = appels (axe gauche), ligne = jetons (axe droit, échelle indépendante) ; listes par utilisateur, modèle et source.\n4) Indépendant de l’interrupteur de collecte des statistiques de visite.",
       "frontend": "Paramètres → Données et statistiques → « Statistiques d’usage IA » (KPI, graphique, par utilisateur / modèle / source).",
       "notes": "Les jetons sont souvent des estimations (images par résolution, parole par longueur texte/audio). Panneau réservé aux administrateurs."
     },
@@ -348,25 +324,25 @@
     },
     "connected": {
       "what": "Connecter des comptes externes et configurer l’actualisation auto des plateformes configurées.",
-      "chain": "1) Ouvrez une carte de plateforme → remplissez compte/clés et enregistrez (configuré suffit pour synchroniser).\n2) L’interrupteur de la carte ne contrôle que l’apparition de cette plateforme sur la page de rapports — pas l’actualisation ni la lecture.\n3) L’actualisation auto ci-dessous planifie la synchronisation de toutes les plateformes configurées.\n4) Glissez les cartes pour l’ordre des cartes de la page de rapports.",
+      "chain": "1) Ouvrez une carte de plateforme → remplissez compte/clés et enregistrez (configuré suffit pour synchroniser).\n2) L’interrupteur de la carte ne contrôle que l’apparition du rapport de cette plateforme sur la scène du rapport (lecture enchaînée comprise) — pas l’actualisation ni la lecture des données.\n3) L’actualisation auto ci-dessous planifie la synchronisation de toutes les plateformes configurées.\n4) Glissez les cartes pour l’ordre des plateformes sur la scène (les sources de la bibliothèque le suivent aussi).",
       "frontend": "Entrées de bibliothèque, matière de rapports (si activée), widgets dépendant de la plateforme, et zone de gestion des données de chaque plateforme.",
-      "notes": "Remplissez les champs obligatoires avant de synchroniser ; l’interrupteur ne fait que basculer la visibilité de la page de rapports."
+      "notes": "Remplissez les champs obligatoires avant de synchroniser ; l’interrupteur ne fait que basculer la visibilité sur la scène du rapport."
     },
     "autoRefresh": {
       "what": "À quelle fréquence tirer automatiquement les données des plateformes déjà configurées.",
-      "chain": "1) Activez et choisissez un intervalle.\n2) La synchronisation en arrière-plan couvre toutes les plateformes configurées selon le planning (indépendant de l’interrupteur de la page de rapports ; décalé pour éviter de saturer les API).\n3) Bibliothèque et rapports paraissent plus frais à la prochaine ouverture.\n4) Sans plateforme configurée, l’actualisation auto n’a rien d’utile à faire.\n5) Un intervalle trop court peut vous faire limiter temporairement par l’autre plateforme.",
+      "chain": "1) Activez et choisissez un intervalle.\n2) La synchronisation en arrière-plan couvre toutes les plateformes configurées selon le planning (indépendant de l’interrupteur de la scène du rapport ; décalé pour éviter de saturer les API).\n3) Bibliothèque et rapports paraissent plus frais à la prochaine ouverture.\n4) Sans plateforme configurée, l’actualisation auto n’a rien d’utile à faire.\n5) Un intervalle trop court peut vous faire limiter temporairement par l’autre plateforme.",
       "frontend": "Données et statistiques → Plateformes connectées → « Fréquence d’actualisation ». Vérifiez les heures de mise à jour sur la page de détail de la plateforme ou dans la bibliothèque.",
       "notes": "La synchronisation manuelle sur la page de détail fonctionne encore à côté. Ne mettez pas des intervalles trop courts en production."
     },
     "platformCard": {
-      "what": "Champs de connexion plus l’interrupteur de visibilité de la page de rapports ; ouvrir pour config et opérations de données.",
-      "chain": "1) Les champs obligatoires doivent être remplis avant que l’interrupteur puisse s’activer.\n2) Une fois configuré, vous pouvez actualiser/traiter sur la page de détail et rejoindre l’actualisation auto.\n3) L’interrupteur ne montre/masque que la carte de la page de rapports ; le couper n’arrête pas la synchronisation des données.\n4) L’ordre de glisser affecte l’ordre des cartes de la page de rapports.",
+      "what": "Champs de connexion plus l’interrupteur de visibilité sur la scène du rapport ; ouvrir pour config et opérations de données.",
+      "chain": "1) Les champs obligatoires doivent être remplis avant que l’interrupteur puisse s’activer.\n2) Une fois configuré, vous pouvez actualiser/traiter sur la page de détail et rejoindre l’actualisation auto.\n3) L’interrupteur ne montre/masque que le rapport de cette plateforme sur la scène du rapport ; le couper n’arrête pas la synchronisation des données.\n4) L’ordre de glisser fixe l’ordre des plateformes sur la scène.",
       "frontend": "Données et statistiques → cartes de la liste Plateformes connectées ; interrupteur sur la carte, clic pour ouvrir le détail et la gestion des données.",
       "notes": "Un interrupteur grisé signifie en général des champs obligatoires incomplets."
     },
     "platformFields": {
       "what": "Nom d’utilisateur, clés secrètes, et autres détails de connexion.",
-      "chain": "1) Suivez les étapes à l’écran pour copier les clés depuis le site officiel → collez ici → enregistrez.\n2) Une fois configuré, vous pouvez synchroniser sans activer l’interrupteur de la page de rapports.\n3) Synchronisation réussie → les modules en aval ont des données ; fausse ou expirée → échec, bibliothèque/rapports peuvent rester vieux ou vides.\n4) Certaines plateformes se lient aussi à la connexion tierce — les étapes le diront.",
+      "chain": "1) Suivez les étapes à l’écran pour copier les clés depuis le site officiel → collez ici → enregistrez.\n2) Une fois configuré, vous pouvez synchroniser sans activer l’interrupteur de la scène du rapport.\n3) Synchronisation réussie → les modules en aval ont des données ; fausse ou expirée → échec, bibliothèque/rapports peuvent rester vieux ou vides.\n4) Certaines plateformes se lient aussi à la connexion tierce — les étapes le diront.",
       "frontend": "Indirect : si des données apparaissent et si des erreurs s’affichent. Après synchronisation, vérifiez la bibliothèque ou la zone de gestion des données de cette plateforme.",
       "notes": "Ne partagez pas les clés secrètes ; après rotation d’une clé, revenez la mettre à jour ici."
     },
@@ -448,33 +424,33 @@
   "ai": {
     "llm": {
       "what": "Les trois paliers de modèles texte : Standard pour le quotidien, Lite pour économiser, Pro pour les tâches difficiles.",
-      "chain": "1) Les clés vivent dans Fournisseurs ci-dessus ; ici vous ne choisissez qu’une source et un nom de modèle.\n2) Standard est le défaut. Pro se rabat sur Standard s’il est coupé. Les tâches Lite s’arrêtent si Lite est coupé — elles ne se rabattent pas.\n3) La persona Agent a besoin de Pro. Lite choisit le mouvement et écrit les phrases proactives et indices d’humeur.\n4) Autorisations et quota s’appliquent encore.",
+      "chain": "1) Les clés vivent dans Fournisseurs ci-dessus ; ici vous ne choisissez qu’une source et un nom de modèle.\n2) Standard est le défaut. Pro se rabat sur Standard s’il est coupé. Les tâches Lite s’arrêtent si Lite n’a pas de modèle — elles ne se rabattent pas.\n3) La persona Agent a besoin de Pro. Lite choisit le mouvement et écrit les phrases proactives et indices d’humeur.\n4) Autorisations et quota s’appliquent encore.",
       "frontend": "Chat de l’assistant, rapports et tâches texte d’arrière-plan utilisent ces paliers. Envoyez une ligne dans l’assistant pour tester d’abord Standard.",
       "notes": "Faites d’abord marcher Standard avant d’activer les deux autres."
     },
     "standard": {
       "what": "Le réglage intelligent par défaut pour le chat quotidien, l’analyse et la génération de rapports.",
-      "chain": "1) Choisissez un fournisseur, remplissez la clé secrète (et adresse/modèle si besoin) → enregistrez en bas.\n2) Chat de l’assistant, génération de rapports et fonctions intelligentes de certaines petites applications utilisent cet ensemble par défaut.\n3) Si « Lite / Haute qualité » est coupé ou inutilisable, le travail se rabat aussi sur cet ensemble.\n4) Dépend aussi de « Autorisations » qui autorisent l’IA et du quota restant.\n5) Si le serveur a besoin d’un proxy pour Internet, réglez-le sous « Avancé », sinon les services intelligents peuvent ne pas se connecter.",
+      "chain": "1) Choisissez un des fournisseurs ci-dessus et renseignez le modèle → enregistrez en bas. Clés et adresses sont sur le fournisseur.\n2) Chat de l’assistant, génération de rapports et fonctions intelligentes de certaines petites applications utilisent cet ensemble par défaut.\n3) Si Pro est coupé ou sans modèle, son travail vient aussi à cet ensemble.\n4) Dépend aussi de « Autorisations » qui autorisent l’IA et du quota restant.\n5) Si le serveur a besoin d’un proxy pour Internet, réglez-le sous « Avancé », sinon les services intelligents peuvent ne pas se connecter.",
       "frontend": "Si le panneau assistant peut répondre normalement, et si les rapports peuvent se générer.\nEnvoyez d’abord un message simple dans l’assistant comme test de connectivité.",
       "notes": "Faites d’abord marcher Standard, puis activez les autres paliers. Ne divulguez pas les clés secrètes."
     },
     "lite": {
       "what": "Un réglage moins cher pour des tâches simples et répétitives (facultatif).",
-      "chain": "1) Activez Lite et configurez-le (si la clé secrète est vide, il emprunte celle de Standard).\n2) Les tâches marquées « lite » préfèrent ce réglage.\n3) Coupé → utilise encore Standard.\n4) Les mêmes limites d’autorisation et de quota s’appliquent.",
+      "chain": "1) Renseignez un modèle et Lite est utilisé ; il n’y a pas d’interrupteur à part (jamais choisi, son fournisseur est celui de Standard).\n2) Les tâches marquées « lite » préfèrent ce réglage.\n3) Modèle vide → Lite n’est pas utilisé : ces tâches s’arrêtent au lieu de retomber sur Standard. La persona Agent fonctionne quand même, mais les phrases proactives restent courtes et les indices d’humeur restent off.\n4) Les mêmes limites d’autorisation et de quota s’appliquent.",
       "frontend": "Les utilisateurs ne voient en général pas de page séparée — surtout quel réglage utilisent les tâches d’arrière-plan simples.",
       "notes": "Peut utiliser un autre fournisseur que Standard ; plus sûr de s’assurer d’abord que Standard marche."
     },
-    "liteEnable": {
-      "what": "Activer ou non le palier Lite.",
-      "chain": "1) Coupé = les tâches Lite s’arrêtent. Elles ne se rabattent pas sur Standard.\n2) Activé = le choix de mouvement et d’autres tâches lite utilisent le réglage Lite.\n3) Couper ne supprime pas ce que vous avez déjà rempli.\n4) La persona Agent peut s’activer sans Lite ; seuls les physiques ambiants locaux restent, les phrases proactives restent courtes, et les indices d’humeur restent coupés.",
-      "frontend": "Affecte indirectement quel modèle est utilisé ; les tâches simples peuvent montrer des différences de coût/vitesse.",
-      "notes": "Si Standard ne marche toujours pas, ne vous précipitez pas à activer Lite."
-    },
     "pro": {
       "what": "Un palier plus fort, en général plus coûteux, pour les tâches plus difficiles.",
-      "chain": "1) Activé et configuré, les tâches qui ont besoin de haute qualité y vont.\n2) Coupé → repli sur Standard.\n3) En général plus cher ; mêmes limites d’autorisation et de quota.",
+      "chain": "1) Activé et configuré, les tâches qui ont besoin de haute qualité y vont.\n2) Coupé ou sans modèle → repli sur Standard.\n3) En général plus cher ; mêmes limites d’autorisation et de quota.",
       "frontend": "La qualité de génération peut être meilleure. Comparez des questions difficiles dans l’assistant.",
       "notes": "N’activez que si besoin ; toutes les tâches n’ont pas besoin de ce palier."
+    },
+    "aux": {
+      "what": "Sur quel fournisseur tournent ses petits jugements (émotions, parler ou non, quoi retenir) et les vecteurs du rappel.",
+      "chain": "1) Jamais choisi : le fournisseur actuel de Lite, comme avant ; une fois enregistré, il reste.\n2) Une source choisie : les modèles de jugement et de vectorisation y tournent, avec son adresse et sa clé, et restent en place quand Lite change (vers l’Omni de DashScope, par exemple).\n3) Modèle de jugement vide : celui de Lite ; modèle de vectorisation vide : rappel par les mots seulement.\n4) Indépendant de Lite : sans modèle Lite, ils tournent toujours sur cette source ; seul un modèle de jugement vide (celui de Lite) arrête les jugements.",
+      "frontend": "Réglages → IA → Modèles → Jugement et vectorisation.",
+      "notes": "Les noms de modèle doivent être connus de la source, p. ex. openai/gpt-6-luna via OpenRouter."
     },
     "proEnable": {
       "what": "Activer ou non le palier de modèle haute qualité.",
@@ -508,7 +484,7 @@
     },
     "provider": {
       "what": "Quelle entreprise de service intelligent utiliser.",
-      "chain": "1) Changer de fournisseur change les champs ci-dessous.\n2) Les requêtes vont vers ce fournisseur.\n3) Après changement, revérifiez que clé secrète et nom de modèle correspondent encore.",
+      "chain": "1) Changer de fournisseur demande un nom de modèle qu’il connaît.\n2) Les requêtes vont vers ce fournisseur.\n3) Après changement, revérifiez que clé secrète et nom de modèle correspondent encore.",
       "frontend": "Les champs du formulaire de la page de paramètres changent ; un mauvais réglage affiche des erreurs à l’usage.",
       "notes": "Ne changez pas de fournisseur en gardant le nom de modèle d’un autre."
     },
@@ -558,15 +534,21 @@
   "agent": {
     "agentPersona": {
       "what": "Laisser l’Agent parler avec la persona du site, garder humeur et journal par personne, et parler après des événements nommés.",
-      "chain": "1) Coupé par défaut. Coupé = chat et tâches seulement — pas d’écoute d’événements, pas de parole cachée, persona inutilisée.\n2) L’interrupteur a besoin de Pro. Le chat n’injecte la persona que comme texte système ; il utilise les paliers planificateur/réponse.\n3) Lite choisit le mouvement sémantique et écrit phrases proactives et indices d’humeur. Sans Lite, le mouvement sémantique s’arrête et seuls clignement, respiration, cheveux et autres physiques ambiants locaux restent ; pas de repli Standard.\n4) Activé : rédigez la persona sur la page secondaire de cet élément. Tags, nom et persona passent par Pro.\n5) MEROPE_ENABLED peut forcer l’interrupteur enregistré, mais Pro reste nécessaire.\n6) La parole autonome reste cachée ; les événements de valeur notifient aussi si la personne ne discute pas.",
+      "chain": "1) Coupé par défaut. Coupé = chat et tâches seulement — pas d’écoute d’événements, pas de parole cachée, persona inutilisée.\n2) L’interrupteur a besoin de Pro. Le chat n’injecte la persona que comme texte système ; il utilise les paliers planificateur/réponse.\n3) Lite choisit le mouvement sémantique et écrit phrases proactives et indices d’humeur. Sans modèle Lite, le mouvement sémantique s’arrête et seuls clignement, respiration, cheveux et autres physiques ambiants locaux restent ; pas de repli Standard.\n4) Activé : rédigez la persona sur la page secondaire de cet élément. Tags, nom et persona passent par Pro.\n5) MEROPE_ENABLED peut forcer l’interrupteur enregistré, mais Pro reste nécessaire.\n6) La parole autonome reste cachée ; les événements de valeur notifient aussi si la personne ne discute pas.",
       "frontend": "Le chat utilise cette persona. Rédigez-la sur la page de paramètres secondaire de cet élément. La ligne de premier niveau montre votre bande d’humeur et l’activité actuelle. Les invités ne voient pas l’humeur.",
       "notes": "Seul le propriétaire du site peut rédiger la persona. Supprimer la persona efface aussi humeur et journal. Heartbeat n’est jamais bloqué par l’humeur. Parler à voix haute est un interrupteur séparé sur cette carte, coupé par défaut."
     },
     "agentPersonaSpeech": {
       "what": "Si le visage de la persona lit à voix haute les réponses du chat.",
-      "chain": "1) Coupé par défaut. Coupé : les réponses restent du texte ; le visage articule encore la ligne, sans voix.\n2) Activé, avec la parole configurée : les réponses passent par le pipeline vocal ; l’audio réel anime la bouche ; visèmes texte seulement si le TTS échoue.\n3) Nécessite la persona Agent activée, et un fournisseur de parole sur la page IA. L’interrupteur ne compte pas si la persona est coupée.\n4) L’écoute au maintien reste manuelle et séparée.\n5) Le TTS lecteur/podcast utilise le fournisseur de parole, pas cet interrupteur.",
+      "chain": "1) Coupé par défaut. Coupé : les réponses restent du texte ; le visage articule encore la ligne, sans voix.\n2) Activé, avec la parole configurée : les réponses passent par le pipeline vocal ; l’audio réel anime la bouche ; visèmes texte seulement si le TTS échoue.\n3) Activez d’abord la persona ci-dessus. La voix complète (TTS / Agora / Omni) se choisit plus bas sous Sa voix ; tant que la persona n’est pas active, cet interrupteur ne compte pas comme activé.\n4) L’écoute au maintien reste manuelle et séparée.\n5) Le TTS lecteur/podcast utilise le fournisseur de parole, pas cet interrupteur.",
       "frontend": "Paramètres → Agent → Parler. Prend effet au prochain tour de chat après enregistrement.",
       "notes": "La voix utilise du quota. Couper ceci ne coupe pas la persona."
+    },
+    "agentPersonaVoice": {
+      "what": "Quelle voix complète elle a : comment elle écoute, qui pense, comment elle parle.",
+      "chain": "1) TTS : le navigateur enregistre, l’ASR du Service vocal (page IA) transcrit, Lite réfléchit, la TTS du Service vocal lit.\n2) Agora : les conversations vocales passent par Agora (Agora transcrit et parle, Lite entre les deux) ; le chat écrit reste lu par la TTS. Ajoutez d’abord une source Agora sur la page IA.\n3) Omni : tout passe par le modèle Omni de Lite : il entend votre propre voix et parle en pensant, sans Agora, ASR ni TTS. Lite doit utiliser une source DashScope en direct (Singapour) avec un modèle Omni (p. ex. qwen3.8-omni-flash, sans le préfixe qwen/).\n4) Si un mode ne peut être rempli, elle revient à la TTS et cette page dit pourquoi. Sites sans choix : Agora s’il est configuré, sinon TTS.",
+      "frontend": "Réglages → Agent → Parler → Sa voix. La voix ne vaut que pour Omni : vide pour la voix par défaut du modèle, un nom de voix prédéfinie (p. ex. Tina) ou un ID de voix clonée sur DashScope.",
+      "notes": "Le clonage se fait sur DashScope, pas sur ce site : envoyez un enregistrement net de 10 à 60 s (WAV/MP3/M4A) avec qwen-voice-enrollment, target_model réglé sur le modèle de Lite ; la voice renvoyée est l’ID de voix. L’enregistrement doit être une voix que vous avez le droit d’utiliser. Seuls qwen3.5-omni-plus et qwen3.5-omni-flash acceptent les voix clonées (pas les versions instantanées) ; qwen3.8-omni-flash n’a que des voix prédéfinies : pour une voix clonée, passez Lite sur qwen3.5-omni-flash. Les voix de Voice Design ne servent qu’à Qwen-TTS, pas directement à Omni."
     },
     "channels": {
       "what": "Ajouter un bot de travail en message privé pour qu’Agent reçoive une demande depuis QQ, Telegram, Discord ou Feishu.",
@@ -597,6 +579,12 @@
       "chain": "1) Turn on, fill the internal-app AppID / AppSecret, then save. The title tag is messaging: offline / connecting / online / rejected / reconnecting.\n2) Test saved credentials hits the stored values, not unsaved form fields. Treat that separately from messaging being online.\n3) The secret is write-only: reads come back masked, empty clears it, a mask resubmit keeps the stored value.\n4) Off, incomplete credentials, or auth rejects stop the worker. Network jitter reconnects.\n5) After connect succeeds, bind your Feishu here: copy the pairing code and send it in a private chat. Codes expire; regenerate after expiry.\n6) After pairing, send a request. Buttons belong to that step only. You can send 停止 / 新对话 / 当前任务.",
       "frontend": "Paramètres → Agent → Bots. Ajoutez Feishu en haut à droite.",
       "notes": "Use an internal company app, not a group custom-bot webhook. AppSecret never appears in page plaintext or error text."
+    },
+    "onebotBot": {
+      "what": "Send one request through the QQ account connected to SnowLuma and get the result back in the same private chat.",
+      "chain": "① In SnowLuma's WebUI, enable a WebSocket server under OneBot connections (role Universal, message format array). Turn on, paste its URL and access token, then save. The tag is the worker: offline / connecting / online / rejected / reconnecting.\n② There is no separate test button. SnowLuma refuses a bad token when connecting, and the tag shows rejected.\n③ The token is write-only: reads come back masked, empty clears it, and submitting the mask does not overwrite the stored value. The URL can be cleared.\n④ Off, a missing URL, or a rejected token stops the worker. Network drops reconnect.\n⑤ Once online, bind your QQ here: copy the code and send it to that account. Codes expire; generate another.\n⑥ After pairing, send a request. You can send stop, new chat, and current task.",
+      "frontend": "Settings → Agent → Bots. Add OneBot from the top right.",
+      "notes": "This is not the official QQ bot and it is not QQ login. The URL and token do not appear in errors. The token is never read back in clear text. Groups stay off until enabled; a group allowlist keeps her to the groups you name, and groups outside it are neither recorded nor answered."
     },
     "heartbeat": {
       "what": "Laisser l’Agent exécuter une tâche selon un planning sans que vous regardiez.",
@@ -865,6 +853,12 @@
       "chain": "1) Les hôtes de la liste sont joints par le serveur directement.\n2) Souvent utilisé pour des services nationaux afin d’éviter un long détour.\n3) Fonctionne avec l’interrupteur maître du proxy : interrupteur coupé, la liste compte à peine.",
       "frontend": "Aucun. Une synchronisation de plateforme nationale plus fluide peut venir de ceci.",
       "notes": "Séparez plusieurs entrées par des virgules ; peut inclure des adresses locales."
+    },
+    "outboundFakeIpRanges": {
+      "what": "Plages DNS fake-IP personnalisées admises par les contrôles des requêtes sortantes.",
+      "chain": "1) Saisissez les CIDR IPv4/IPv6 attribués par votre proxy, un par ligne ou séparés par des virgules.\n2) Seules les réponses DNS correspondantes sont admises ; les adresses non publiques non listées restent bloquées.\n3) L’enregistrement prend effet immédiatement ; vider la liste rétablit les contrôles par défaut.",
+      "frontend": "Le proxy d'images ne renvoie plus « Cannot proxy unsafe URLs ».",
+      "notes": "Un proxy de confiance doit gérer ces plages. La plateforme ne peut pas vérifier la destination finale ; laissez vide sans proxy fake-IP. Les plages chevauchant les adresses de bouclage, locales au lien, de multidiffusion ou réservées sont refusées. Les IP non publiques dans les URL restent bloquées."
     },
     "geminiBaseUrl": {
       "what": "URL racine des appels API Google Gemini (la plupart des gens laissent vide).",

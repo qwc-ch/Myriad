@@ -137,7 +137,7 @@ pub fn register(registry: &mut CapabilityRegistry) {
                 "pageName": { "type": "string", "description": "Page name" },
                 "pageType": { 
                     "type": "string", 
-                    "enum": ["home", "library", "platform", "phantasi", "tapp", "report", "settings", "profile", "other"],
+                    "enum": ["home", "library", "platform", "phantasi", "tapp", "settings", "profile", "other"],
                     "description": "Page type"
                 },
                 "context": {
@@ -177,7 +177,7 @@ pub fn register(registry: &mut CapabilityRegistry) {
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "Target route, e.g. /journal, /library, /tapp"
+                    "description": "Target route, e.g. /blog, /studio, /library, /tapp"
                 },
                 "params": {
                     "type": "object",

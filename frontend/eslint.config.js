@@ -62,6 +62,38 @@ export default antfu(
     rules: {
       // Lock ES2024+ clone; JSON.parse(JSON.stringify) drops undefined and dates.
       'unicorn/prefer-structured-clone': 'error',
+      // 前两条沿用基础配置；最后一条：文字/图标色用 --cfg-accent，--color-primary 是壁纸原色，可能和底色同色（#602）。
+      'no-restricted-syntax': [
+        'error',
+        'TSEnumDeclaration[const=true]',
+        'TSExportAssignment',
+        // 前景属性的值里出现 var(--color-primary)（含兜底值、三元、模板字符串、带引号的键）。
+        {
+          selector: "Property[key.name=/^(color|caretColor|outlineColor|textDecorationColor|stroke|fill|WebkitTextFillColor)$/] Literal[value=/var\\(--color-primary[,)]/]",
+          message: '前景色用 var(--cfg-accent)：--color-primary 是壁纸原色，可能和底色同色（#602）',
+        },
+        {
+          selector: "Property[key.value=/^(color|caretColor|outlineColor|textDecorationColor|stroke|fill|WebkitTextFillColor)$/] Literal[value=/var\\(--color-primary[,)]/]",
+          message: '前景色用 var(--cfg-accent)：--color-primary 是壁纸原色，可能和底色同色（#602）',
+        },
+        {
+          selector: "Property[key.name=/^(color|caretColor|outlineColor|textDecorationColor|stroke|fill|WebkitTextFillColor)$/] TemplateElement[value.raw=/var\\(--color-primary[,)]/]",
+          message: '前景色用 var(--cfg-accent)：--color-primary 是壁纸原色，可能和底色同色（#602）',
+        },
+      ],
+    },
+  },
+  {
+    // Merope grew several 1500-line files before; a warning here asks for a
+    // split while the seams are still obvious. Vendored upstream is exempt.
+    files: ['src/features/merope/**/*.{ts,tsx}'],
+    ignores: [
+      '**/*.test.{ts,tsx}',
+      '**/*.fixture.ts',
+      'src/features/merope/anime25drig/upstream/**',
+    ],
+    rules: {
+      'max-lines': ['warn', { max: 600, skipBlankLines: true, skipComments: true }],
     },
   },
 )

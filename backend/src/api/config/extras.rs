@@ -22,7 +22,7 @@ pub async fn update_dashboard_config(
 ) -> (StatusCode, Json<Value>) {
     // Same origin set as the wallpaper, settings restore and the media upgrade,
     // so absolute sticker URLs under this site are protected as local media.
-    let origins = crate::services::media::upgrade::configured_origins().await;
+    let origins = crate::services::media::configured_origins().await;
     save_dashboard_config(&db, payload, &origins).await
 }
 
@@ -250,28 +250,7 @@ pub async fn update_tapp_window_schemes(
 // 一言（Hitokoto）配置 API
 
 pub(crate) const HITOKOTO_CONFIG_KEY: &str = "hitokoto_config";
-/// Config UI source ids — keep in sync with frontend `BUILTIN_HITOKOTO_SOURCES`
-/// (+ `"custom"`) in `frontend/src/utils/quote.ts`.
-pub const HITOKOTO_SOURCE_IDS: [&str; 5] = [
-    "hitokoto-cn",
-    "hitokoto-anime",
-    "quotable-en",
-    "meigen-ja",
-    "custom",
-];
-
-/// Builtin quote API hosts (no port) matching FE `BUILTIN_HITOKOTO_SOURCES` URLs.
-/// Proxy SSRF policy is still `outbound_security`; this list is catalog alignment.
-pub const HITOKOTO_BUILTIN_HOSTS: [&str; 3] =
-    ["v1.hitokoto.cn", "api.quotable.io", "meigen.doodlenote.net"];
-
-/// Default literary-category URL on the first builtin host (FE `hitokoto-cn`).
-pub fn default_hitokoto_url() -> String {
-    format!(
-        "https://{}/?c=d&c=i&c=k&encode=json",
-        HITOKOTO_BUILTIN_HOSTS[0]
-    )
-}
+pub use crate::services::hitokoto::{HITOKOTO_SOURCE_IDS, default_hitokoto_url};
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -431,29 +410,29 @@ impl ReportSettings {
 }
 
 pub async fn load_report_settings(db: &DatabaseConnection) -> ReportSettings {
-    let sql = "SELECT value FROM configurations WHERE key = $1";
-    let result = db
-        .query_one_raw(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            sql,
-            vec![REPORT_SETTINGS_KEY.into()],
-        ))
-        .await;
+    stored_report_settings(
+        crate::services::config_service::ConfigService::load_values_on(db, &[REPORT_SETTINGS_KEY])
+            .await,
+    )
+}
 
-    match result {
-        Ok(Some(row)) => match row.try_get::<Value>("", "value") {
-            Ok(value) => serde_json::from_value::<ReportSettings>(value)
+/// Settings out of a [`ConfigService::load_values_on`] result that asked for
+/// [`REPORT_SETTINGS_KEY`]. A missing, unreadable or failed row is the default.
+///
+/// [`ConfigService::load_values_on`]: crate::services::config_service::ConfigService::load_values_on
+pub(crate) fn stored_report_settings(
+    loaded: anyhow::Result<std::collections::HashMap<String, Value>>,
+) -> ReportSettings {
+    match loaded {
+        Ok(mut values) => match values.remove(REPORT_SETTINGS_KEY) {
+            Some(value) => serde_json::from_value::<ReportSettings>(value)
                 .map(ReportSettings::normalized)
                 .unwrap_or_else(|e| {
                     tracing::warn!("Invalid report settings, using defaults: {}", e);
                     ReportSettings::default()
                 }),
-            Err(e) => {
-                tracing::warn!("Failed to read report settings: {}", e);
-                ReportSettings::default()
-            }
+            None => ReportSettings::default(),
         },
-        Ok(None) => ReportSettings::default(),
         Err(e) => {
             tracing::warn!("Failed to load report settings: {}", e);
             ReportSettings::default()
@@ -510,8 +489,44 @@ pub async fn update_report_settings(
 }
 
 #[cfg(test)]
+mod report_settings_read_tests {
+    use super::{REPORT_SETTINGS_KEY, ReportSettings, stored_report_settings};
+    use serde_json::json;
+
+    #[test]
+    fn stored_report_settings_read_back_normalized() {
+        let row = |value| {
+            Ok([(REPORT_SETTINGS_KEY.to_string(), value)]
+                .into_iter()
+                .collect())
+        };
+        let read = stored_report_settings(row(json!({
+            "expiryEnabled": true,
+            "autoRegenerate": true,
+            "expiryDays": 999
+        })));
+        assert!(read.expiry_enabled && read.auto_regenerate);
+        assert_eq!(read.expiry_days, 365);
+        assert_eq!(
+            stored_report_settings(row(json!("bad"))),
+            ReportSettings::default()
+        );
+        assert_eq!(
+            stored_report_settings(Ok(Default::default())),
+            ReportSettings::default()
+        );
+        assert_eq!(
+            stored_report_settings(Err(anyhow::anyhow!("db down"))),
+            ReportSettings::default()
+        );
+    }
+}
+
+#[cfg(test)]
 mod hitokoto_catalog_tests {
-    use super::{HITOKOTO_BUILTIN_HOSTS, HITOKOTO_SOURCE_IDS, default_hitokoto_url};
+    use crate::services::hitokoto::{
+        HITOKOTO_BUILTIN_HOSTS, HITOKOTO_SOURCE_IDS, default_hitokoto_url,
+    };
 
     /// Must stay aligned with frontend `BUILTIN_HITOKOTO_SOURCES` + `custom`
     /// (`frontend/src/utils/quote.ts`).

@@ -34,10 +34,10 @@ test('Work interrupt cannot abort Chat SSE, and session ids stay per mode', () =
   assert.doesNotMatch(engine, /SpeechSegmenter/)
   assert.doesNotMatch(engine, /turnSpeechPipeline/)
   const face = readFileSync(
-    new URL('../../features/merope/engineFace.ts', import.meta.url),
+    new URL('../../features/merope/presence/engineFace.ts', import.meta.url),
     'utf8',
   )
-  assert.match(face, /setLiveMotionGeneration/)
+  assert.match(face, /figureChannel\.setGeneration/)
   assert.match(face, /agentFace\.setGeneration/)
   assert.match(face, /function openTurnSpeech/)
   assert.match(engine, /cancelChatTurn/)
@@ -70,7 +70,7 @@ test('Work interrupt cannot abort Chat SSE, and session ids stay per mode', () =
     new URL('./AgentPanel.tsx', import.meta.url),
     'utf8',
   )
-  assert.match(panel, /agentStatusForLane\(island\.status, laneLoading\)/)
+  assert.match(panel, /agentStatusForLane\(island, laneLoading\)/)
   assert.doesNotMatch(engine, /if \(mode === 'chat'\) return/)
   assert.match(engine, /mode !== 'chat'/)
   assert.match(engine, /chatPagePayload\(/)

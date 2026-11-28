@@ -3,7 +3,7 @@
 use std::{sync::Arc, time::Duration};
 
 use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
-use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection};
+use sea_orm::{ConnectOptions, Database, DatabaseConnection};
 use serde_json::json;
 use tokio::sync::watch;
 
@@ -61,9 +61,16 @@ pub async fn run() -> anyhow::Result<()> {
         drift.summary()
     );
     crate::SCHEMA_READY.store(true, Ordering::Release);
-    crate::services::tapp_registry::set_process_database(db.clone());
-    *crate::GLOBAL_DYNAMIC_CONFIG.write().await =
-        ConfigService::new(db.clone()).load_config().await?;
+    crate::services::process_db::set_process_database(db.clone());
+    let dynamic_config = ConfigService::new(db.clone()).load_config().await?;
+    crate::services::config_service::install_dynamic_config(
+        &crate::GLOBAL_DYNAMIC_CONFIG,
+        dynamic_config,
+    )
+    .await;
+    // This process's own clock check: the routes it answers read the
+    // site's clock (after the outbound proxy is loaded).
+    crate::services::server_clock::start();
     crate::services::agent::notifications::init_notification_publisher(db.clone()).await;
 
     let configured = Arc::new(AtomicBool::new(true));
@@ -87,6 +94,9 @@ pub async fn run() -> anyhow::Result<()> {
         .layer(axum::middleware::from_fn(
             crate::middleware::security::security_headers_middleware,
         ))
+        .layer(axum::middleware::from_fn(
+            crate::middleware::cookie_secure::cookie_secure_middleware,
+        ))
         .layer(axum::extract::DefaultBodyLimit::max(50 * 1024 * 1024))
         .layer(crate::router::http_cors_layer())
         .layer(axum::middleware::from_fn_with_state(
@@ -97,6 +107,8 @@ pub async fn run() -> anyhow::Result<()> {
         db: db.clone(),
         configured: configured.clone(),
     };
+    #[cfg(feature = "hotpath")]
+    let domain = domain.layer(hotpath::AxumLayer::new());
     let address = format!("{}:{}", config.server_host, config.server_port);
     let listener = tokio::net::TcpListener::bind(&address).await?;
     let (shutdown, mut stopped) = watch::channel(false);
@@ -125,13 +137,17 @@ pub async fn run() -> anyhow::Result<()> {
             interval.tick().await;
             // Public domain changes persist in the shared read-only data mount.
             // Reload both origin and DB settings independently of the web process.
-            crate::api::site_domain::load_durable_site_public_env();
+            crate::services::site_public_env::load_durable_site_public_env();
             let core = AppConfig::from_env()?;
             crate::middleware::cors_runtime::set_cors_origins(core.cors_origins.clone());
             *crate::GLOBAL_CONFIG.write().await = core;
             match ConfigService::new(db.clone()).load_config().await {
                 Ok(config) => {
-                    *crate::GLOBAL_DYNAMIC_CONFIG.write().await = config;
+                    crate::services::config_service::install_dynamic_config(
+                        &crate::GLOBAL_DYNAMIC_CONFIG,
+                        config,
+                    )
+                    .await;
                     configured.store(true, Ordering::Release);
                 }
                 Err(error) => {
@@ -223,7 +239,7 @@ async fn health(State(state): State<HealthState>) -> (StatusCode, Json<serde_jso
         },
         Json(json!({
             "role": "federation-worker", "ready": ready, "database": database,
-            "version": crate::api::build_version(), "commit_sha": crate::api::build_commit_sha(),
+            "version": myriad_process_info::build_version(), "commit_sha": myriad_process_info::build_commit_sha(),
             "federation_gate": crate::services::federation_gate::status(),
         })),
     )

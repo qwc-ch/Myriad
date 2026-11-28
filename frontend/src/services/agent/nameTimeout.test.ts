@@ -34,7 +34,7 @@ function tsMs(ts: string, name: string): number {
 
 test('the browser waits longer for a name than the backend waits upstream', () => {
   const backend = rustSeconds(
-    source('../../../../backend/src/services/agent/merope/onboarding_ai.rs'),
+    source('../../../../backend/src/services/agent/merope/onboarding_ai/names.rs'),
     'NAME_CALL_TIMEOUT',
   )
   const frontend = tsMs(source('./agentApi.ts'), 'NAME_SUGGEST_TIMEOUT_MS')
@@ -97,7 +97,7 @@ test('dev proxy long-timeouts cover model3d downloads, agent process, and SSE', 
 })
 
 test('TapSDK AI host round-trip is at least 5 minutes', () => {
-  const sdk = source('../../tapp/runtime/sandbox/sdkShared.ts')
+  const sdk = source('../../../../tapp/runtime/src/sandbox/sdkShared.ts')
   const aiMs = tsMs(sdk, 'SDK_AI_REQUEST_TIMEOUT_MS')
   assert.ok(
     aiMs >= 5 * 60 * 1000,

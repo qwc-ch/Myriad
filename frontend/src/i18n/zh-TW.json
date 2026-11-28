@@ -41,7 +41,6 @@
   "nav": {
     "home": "首頁",
     "library": "資料庫",
-    "reports": "平臺報告",
     "config": "配置",
     "login": "登入",
     "backToHome": "返回主頁",
@@ -63,8 +62,9 @@
     "book": "書籍",
     "showBook": "顯示書籍",
     "expandFilters": "點選展開篩選",
-    "phantasi": "手帳",
-    "phantasiReading": "手帳",
+    "phantasi": "部落格",
+    "phantasiReading": "部落格",
+    "studio": "創作臺",
     "agent": "Agent",
     "tapp": "Tapp 應用",
     "openTapp": "開啟 Tapp 應用"
@@ -131,7 +131,7 @@
     "steps": {
       "nav": {
         "title": "導航",
-        "body": "切換首頁、資料庫、手帳、平臺報告與 Tapp 應用。"
+        "body": "切換首頁、資料庫、部落格、平臺報告與 Tapp 應用。"
       },
       "home-grid": {
         "title": "宮格",
@@ -181,22 +181,6 @@
         "title": "控制面板",
         "body": "外觀、動效與語言。可進入系統配置。可播放站內音樂。可切換「控制」與通知。"
       },
-      "journal-search": {
-        "title": "搜尋",
-        "body": "輸入關鍵字篩選目前內容。點擊鍵盤圖示查看快捷鍵。"
-      },
-      "journal-sources": {
-        "title": "訂閱來源",
-        "body": "在這裡瀏覽訂閱或友鄰來源，點擊來源查看內容。"
-      },
-      "journal-articles": {
-        "title": "文章",
-        "body": "點擊文章卡片進入閱讀器。"
-      },
-      "journal-notes": {
-        "title": "筆記",
-        "body": "在這裡瀏覽筆記，點擊卡片開啟。"
-      },
       "library-filters": {
         "title": "分類",
         "body": "按全部、遊戲、影片、音樂、追番、追劇、書籍篩選。收起後再次點選資料庫即可展開。"
@@ -216,22 +200,6 @@
       "library-canvas": {
         "title": "畫布",
         "body": "縮放無限畫布，或重置到中心。"
-      },
-      "reports-status": {
-        "title": "狀態條",
-        "body": "輪播本頁各平臺與播放狀態。"
-      },
-      "reports-play": {
-        "title": "播放",
-        "body": "按順序播放已有報告。"
-      },
-      "reports-cards": {
-        "title": "平臺卡",
-        "body": "每個平臺一張。開啟已有報告。"
-      },
-      "reports-cards-owner": {
-        "title": "平臺卡",
-        "body": "每個平臺一張。開啟已有報告，或在此生成。"
       },
       "tapp-store-entry": {
         "title": "商店",
@@ -543,19 +511,15 @@
     "tappShortcut": "Tapp 快捷方式",
     "gamePresence": "米哈遊遊戲卡片",
     "visitorStats": "訪客統計",
-    "phantasiFeatured": "手帳精選",
     "githubRepos": "GitHub 倉庫",
     "githubReposField": "倉庫",
     "githubReposFieldHint": "GitHub 地址或 owner/repo",
     "library": "資料庫",
-    "dataReport": "平臺報告",
     "multiPlatformAggregation": "多平臺內容聚合",
-    "dualLayerAnalysis": "各平臺畫像與資料洞察",
     "libraryFeature": "遊戲、影視、音樂收在一處",
-    "platformProfile": "平臺畫像與報告生成",
-    "phantasiReading": "手帳",
-    "phantasiDesc": "RSS 訂閱管理",
-    "phantasiFeature": "多源聚合，AI 輔助",
+    "phantasiReading": "部落格",
+    "phantasiDesc": "公開筆記",
+    "phantasiFeature": "文章與友鏈",
     "tappApps": "Tapp 應用",
     "tappDesc": "擴充套件應用",
     "tappFeature": "小元件、工具、擴充套件"
@@ -563,9 +527,9 @@
   "friendLinksWidget": {
     "siteCount": "{count} 個站點",
     "emptyTitle": "還沒有友情連結",
-    "emptyDescription": "前往手帳新增",
+    "emptyDescription": "前往創作臺新增",
     "loadFailed": "友情連結暫時不可用",
-    "openPhantasi": "在手帳中檢視友情連結",
+    "openPhantasi": "在部落格中檢視友情連結",
     "visitSite": "訪問 {name}",
     "samplePersonalBlog": "朋友的部落格",
     "sampleLifeAndNotes": "生活與隨筆",
@@ -667,8 +631,8 @@
     "emptyLibrary": "資料庫為空，請先在配置頁面獲取平臺資料",
     "loadFailed": "資料庫沒能載入。",
     "emptyCategory": "此分類暫無內容，試試切換其他分類",
-    "canvasPanHint": "拖動卡片或空白處移動 · 方向鍵平移 · + / - 縮放 · 0 復位",
-    "canvasPanHintMobile": "拖動卡片或空白處移動 · 右側按鈕縮放與復位",
+    "canvasPanHint": "拖動卡片或空白處移動 · 方向鍵平移 · + / - 或 Ctrl/⌘+滾輪縮放 · 0 復位",
+    "canvasPanHintMobile": "拖動卡片或空白處移動 · 雙指縮放 · 右側按鈕縮放與復位",
     "canvasDismissHint": "本次會話不再顯示操作提示",
     "canvasResetView": "回到中心",
     "canvasZoomIn": "放大畫布",
@@ -692,10 +656,21 @@
     "statusOnHold": "擱置",
     "statusDropped": "拋棄"
   },
-  "reports": {
-    "title": "資料包告"
-  },
   "agentPanel": {
+    "away": {
+      "toWork": "改用辦事模式",
+      "elsewhere": "她住在「{name}」上，在那台 Mac 上和她說話。這裡的辦事模式照常能用：那是不帶她的普通助手。",
+      "elsewhereUnknown": "她住在另一台裝置上，在那裡和她說話。這裡的辦事模式照常能用：那是不帶她的普通助手。",
+      "moving": "她正在搬家：搬完或取消之前哪一端都沒有她。",
+      "vacant": "她現在不在這個站點上。",
+      "movedOut": "她已經從這個站點搬走了。",
+      "member": "她現在不在這個站點上。",
+      "mindElsewhere": "她現在在「{name}」那邊。",
+      "mindElsewhereUnknown": "她現在在你的另一台裝置上。",
+      "mindElsewhereLeave": "她現在在「{name}」那邊，在這裡說的話她在那邊看得到。",
+      "mindElsewhereLeaveUnknown": "她現在在你的另一台裝置上，在這裡說的話她在那邊看得到。",
+      "mindBack": "她剛回到這裡，正在接上另一台裝置那邊寫下的內容，一會兒就好。"
+    },
     "status": {
       "idle": "待命",
       "listening": "在聽",
@@ -715,10 +690,9 @@
       "routes": {
         "home": "首頁",
         "library": "庫",
-        "phantasi": "資訊",
-        "reports": "報告",
         "config": "設定",
         "tapp": "Tapp",
+        "studio": "創作臺",
         "other": "這一頁"
       }
     },
@@ -734,19 +708,36 @@
       "translateSelection": "把這段翻譯成中文：“{text}”"
     },
     "inputPlaceholder": "問點什麼…",
+    "residentPlaceholder": "說說這篇要怎麼改…",
     "chatPlaceholder": "跟它說…",
     "mode": {
-      "label": "模式",
-      "work": "做事",
-      "chat": "聊天",
-      "shortcut": "Tab"
+      "work": "做事"
+    },
+    "pieces": {
+      "title": "交出去的事",
+      "label": "第 {number} 件：{asked}",
+      "kicker": "做",
+      "doing": "在辦",
+      "confirming": "等你確認",
+      "waiting": "等你回答",
+      "done": "辦完了",
+      "stopped": "已停下",
+      "failed": "沒辦成",
+      "stop": "停下這件",
+      "answer": "回答",
+      "answerPlaceholder": "回答這一件",
+      "backToHer": "回到對話"
     },
     "intention": {
       "kicker": "我注意到一件事",
       "accept": "交給你",
       "continue": "繼續處理",
       "dismiss": "不用",
-      "failed": "剛才沒有處理成功，請再試一次。"
+      "failed": "剛才沒有處理成功，請再試一次。",
+      "onMac": "在你的 Mac 上辦",
+      "sentToMac": "已交給你的 Mac 去辦",
+      "macUnavailable": "你的 Mac 沒連著，或沒在那台 Mac 上打開「允許站點讓這台 Mac 辦事」。",
+      "macBusy": "Mac 正在辦別的，等它辦完再交給它。"
     },
     "workOffer": {
       "kicker": "做事",
@@ -758,6 +749,12 @@
       "kicker": "心情"
     },
     "send": "傳送",
+    "search": {
+      "label": "站內搜尋",
+      "placeholder": "搜尋站內內容…",
+      "posts": "文章",
+      "library": "收藏庫"
+    },
     "attach": {
       "kind": "附件",
       "add": "新增附件",
@@ -768,15 +765,30 @@
       "fallback": "附上了 {names}"
     },
     "expand": "展開對話",
+    "collapse": "收起對話",
+    "confirm": {
+      "run": "要執行「{name}」嗎？",
+      "saveNote": "把這些修改存進「{title}」？",
+      "untitled": "未命名筆記",
+      "yes": "確認",
+      "no": "不用了",
+      "before": "原文",
+      "after": "改為",
+      "title": "標題",
+      "topic": "分類",
+      "body": "正文",
+      "empty": "（空）",
+      "more": "還有 {count} 處修改，確認後一併儲存",
+      "noChange": "這次儲存不會改動內容",
+      "details": "查看具體參數"
+    },
     "accessDenied": "沒有權限執行這次操作。",
     "answerFailed": "回答失敗：{error}",
-    "askArael": "問 Agent",
     "cancelFailed": "沒能取消這個任務。",
     "errorWithDetail": "出錯了：{error}",
     "executionFailed": "執行失敗",
     "failReason": "失敗原因: {reason}",
     "interrupted": "已中斷",
-    "loginRequiredHint": "登入後即可與 Agent 對話。遊客模式僅可瀏覽。",
     "requestTimeout": "請求超時或已中斷",
     "streamError": "無法讀取響應流",
     "taskCompleted": "任務已完成",
@@ -789,8 +801,36 @@
     "confirmRemoveSession": "刪掉這段對話？",
     "copy": "複製",
     "copied": "好了",
+    "typing": "正在輸入…",
     "retry": "再試一次",
     "zoomImage": "看大圖",
+    "saidOn": "在「{name}」上",
+    "saidOnUnknown": "在你的另一台裝置上",
+    "leftRead": "已讀",
+    "reacted": "給這句點了 {emoji}",
+    "pictures": "（發了 {count} 張圖）",
+    "forgetLine": "忘掉",
+    "confirmForgetLine": "她會忘掉這句話和由它記下的事；同步著的話，兩端都會刪掉。",
+    "card": {
+      "moved": "這張卡已更新，在下面",
+      "chose": "選了「{label}」",
+      "answered": "已經回答過了",
+      "failed": "沒送出去，再試一次",
+      "closed": "這張卡已經結束了",
+      "stale": "卡剛更新過，這是最新的",
+      "because": "依據第 {n} 條",
+      "view": "看法",
+      "states": {
+        "working": "進行中",
+        "waiting_owner": "等你決定",
+        "finished": "已完成",
+        "stuck": "卡住了",
+        "waiting_checks": "等檢查跑完",
+        "waiting_program": "等別的程式",
+        "waiting_session": "等著回報",
+        "quiet": "很久沒動靜"
+      }
+    },
     "closeImage": "關掉",
     "newSession": "換個話題",
     "stop": "停下",
@@ -840,7 +880,15 @@
       "refreshDesc": "重新拉取列表",
       "enableTask": "開啟或關閉「{name}」",
       "memoryContent": "內容",
-      "confirmRemoveMemory": "刪除這條記憶？刪掉後它不會再按這條來行事",
+      "confirmRemoveMemory": "刪除這條記憶？它以前的版本、它來自的原話（那幾句對話，或那一天的聊天）會一起刪掉，刪了就找不回來",
+      "confirmMemory": "確認",
+      "confirmMemoryHint": "以後辦事按這條來",
+      "memoryScopes": { "her": "她自己的", "person": "關於別人的", "group": "群裡的" },
+      "memoryCategories": { "experience": "她的經歷", "view": "她的看法", "day": "她的日子", "chat": "聊天裡記下的", "note": "這幾天聊到的", "event": "發生的事", "lookup": "查到的", "import": "匯入", "playing": "在玩什麼", "game": "一起玩過", "bit": "梗", "thread": "心裡掛著的事", "work": "工作經驗", "done": "幫對方辦過的事", "tried": "還在試的辦事經驗", "stranger": "外人小筆記", "learned": "群裡記下的", "self": "這陣子的她", "corrected": "說錯被糾正", "question": "想弄明白的事", "other": "其他" },
+      "memoryOwnerHer": "她自己",
+      "memoryOwnerUser": "使用者 {id}",
+      "memoryOwnerGroup": "{platform} 群 {id}",
+      "memoryAbout": "關於 {name}",
       "taskName": "名稱",
       "taskAction": "要做的事",
       "taskActionHint": "到點時交給它執行的那句話，跟你平時吩咐它一樣",
@@ -880,6 +928,40 @@
       "did": {
         "navigate": "剛跳了一次頁面",
         "phantasi_open_article": "剛開啟了一篇文章"
+      }
+    },
+    "herTime": {
+      "listening": "在聽《{title}》",
+      "reading": "在讀《{title}》",
+      "join": "一起聽",
+      "together": "一起在聽",
+      "daydream": "在發呆",
+      "wander_the_site": "在站裡閒逛",
+      "reread_old_chats": "在翻以前的聊天"
+    },
+    "her": {
+      "title": "她最近",
+      "lately": "最近在做的",
+      "wants": "她想要的",
+      "puzzles": "她出的湯",
+      "play": "來一局",
+      "playedByYou": "你玩過了",
+      "playedCount": "{played} 人玩過，{solved} 人猜中",
+      "unplayed": "還沒人玩過",
+      "empty": "她最近還沒做什麼",
+      "loadFailed": "沒能看到她最近在做什麼",
+      "askToPlay": "來玩你出的這道湯：{surface}",
+      "foundOut": "查了：{title}",
+      "kinds": {
+        "song": "聽了 {title}",
+        "note": "讀了 {title}",
+        "chapter": "讀了 {title}"
+      },
+      "reactions": {
+        "moved": "被打動了",
+        "liked": "喜歡",
+        "fine": "還行",
+        "not_for_me": "不合口味"
       }
     }
   },
@@ -1061,7 +1143,6 @@
       "portraitEditFailed": "按對話調整失敗，請重試",
       "portraitEditNeedsNotes": "先說要改的地方，再交給模型調整這張圖。",
       "portraitGenerateFailed": "主立繪生成失敗，請重試",
-      "imageProviderInvalidResponse": "圖片源返回了無法解析的結果。",
       "portraitLoadFailed": "讀取主立繪失敗",
       "portraitFinish": "下一步：讓她動起來"
     }
@@ -1346,6 +1427,21 @@
     "feishuUnpair": "解除配對",
     "feishuUnpairConfirm": "解除後這個飛書號不能再驅動你的 Agent。確定解除？",
     "feishuUnpairFailed": "飛書配對未能解除。",
+    "onebotPairingTitle": "OneBot 辦事",
+    "onebotPairingHint": "生成一次性配對碼，發到已接入 SnowLuma 的 QQ 號私聊。這不是 QQ 登入。",
+    "onebotPairingLoadFailed": "OneBot 配對狀態沒能載入。",
+    "onebotPairingIssueFailed": "配對碼沒能生成。",
+    "onebotPairingCopyFailed": "配對碼沒能複製。",
+    "onebotPairingGenerateHint": "還沒配對。生成碼後發到那個 QQ 號。",
+    "onebotPairingSendCode": "把這串碼發到那個 QQ 號的私聊。",
+    "onebotGenerateCode": "生成配對碼",
+    "onebotRefreshCode": "重新生成",
+    "onebotCopyCode": "複製",
+    "onebotPaired": "已配對",
+    "onebotNotPaired": "未配對",
+    "onebotUnpair": "解除",
+    "onebotUnpairConfirm": "解除後這個 QQ 號不能再驅動你的 Agent。確定解除？",
+    "onebotUnpairFailed": "OneBot 配對沒能解除。",
     "pairingExpiresAt": "有效至 {time}",
     "pairingExpired": "配對碼已過期，請重新產生。",
     "pairingOpenBot": "開啟機器人",
@@ -1365,6 +1461,10 @@
     "canPlace": "可以放置",
     "prevPage": "上一頁",
     "nextPage": "下一頁",
+    "pagerLabel": "切換內容",
+    "goToPage": "第 {page} 頁，共 {total} 頁",
+    "pauseRotation": "暫停自動切換",
+    "resumeRotation": "繼續自動切換",
     "widgetSettings": "小元件設定",
     "longPressToEdit": "長按小元件進行設定",
     "createSticker": "建立貼紙"
@@ -1403,70 +1503,22 @@
       "AWSL",
       "爺青回",
       "淚目"
-    ]
-  },
-  "reportsPage": {
-    "neteaseMusic": "網易雲",
-    "bilibili": "Bilibili",
-    "steam": "Steam",
-    "github": "GitHub",
-    "casualPlayer": "休閒玩家",
-    "core": "核心",
-    "active": "活躍",
+    ],
     "library": "資料庫",
     "playtime": "遊玩時長",
     "commits": "提交",
     "repos": "倉庫",
-    "stars": "Star",
     "fans": "粉絲",
     "lists": "歌單",
-    "noPlatformReports": "沒有可用的平臺報告",
-    "allPlaybackComplete": "所有平臺播放完畢",
-    "getTokenFailed": "獲取安全令牌失敗",
-    "refreshingReport": "正在重新整理 {platform} 報告...",
-    "reportRefreshSuccess": "{platform} 報告重新整理成功！",
-    "reportRefreshNoData": "報告重新整理完成，但未找到更新資料",
-    "refreshReportFailed": "重新整理 {platform} 報告失敗",
-    "adminOnlyGenerate": "僅管理員可生成報告",
-    "generateFailed": "生成失敗",
-    "generateFailedRetry": "生成失敗,請稍後重試",
-    "generateNeedData": "該平臺還沒有可用資料。請先成功抓取後再生成報告。",
-    "generateEmptySummary": "平臺資料太少，無法生成報告。請先同步更多內容。",
-    "close": "關閉",
-    "aiSummary": "AI 總結",
-    "noEnabledPlatforms": "還沒有啟用任何資料平臺",
-    "noEnabledPlatformsDesc": "請先在設定中開啟至少一個資料平臺，報告頁才會顯示對應的平臺卡片。",
-    "platformReport": "平臺報告",
-    "stagePlaying": "舞臺模式播放中",
-    "stagePaused": "舞臺已暫停",
-    "heroStage": "Stage",
-    "tipNoReports": "還沒有報告",
-    "tipNoReportsSub": "先生成一份平臺報告",
-    "playAllReports": "播放所有平臺報告",
-    "refreshing": "正在重新整理...",
-    "refreshCurrentReport": "重新整理當前報告",
-    "continuePlay": "繼續播放",
-    "pause": "暫停",
-    "closeStage": "關閉舞臺",
-    "clickToGenerate": "點選生成",
-    "noReport": "無報告",
-    "anime": "追番",
-    "tvSeries": "追劇",
-    "video": "影片",
-    "game": "遊戲",
-    "music": "音樂",
-    "content": "內容",
-    "dataEcho": "資料迴響",
-    "deepInsight": "深度洞察",
-    "unknownPlatform": "未知平臺",
-    "generate": "生成",
     "tenThousandSuffix": "萬",
     "bangumiDone": "看過",
     "bangumiDoing": "在看",
     "bangumiWish": "想看",
     "malDone": "完成",
     "malDoing": "在看",
-    "malWish": "計劃"
+    "malWish": "計劃",
+    "generateNeedData": "該平臺還沒有可用資料。請先成功抓取後再生成報告。",
+    "generateEmptySummary": "平臺資料太少，無法生成報告。請先同步更多內容。"
   },
   "dataManagement": {
     "fetchResult": {
@@ -1510,6 +1562,8 @@
     "clearCache": "清除快取",
     "dataManagementTitle": "資料管理",
     "dataManagementDesc": "管理平臺資料和智慧過濾快取",
+    "platformReport": "平台報告",
+    "platformReportDesc": "用現有資料產生這個平台的報告",
     "rawData": "原始資料",
     "noData": "暫無資料",
     "smartFilter": "智慧過濾",
@@ -1658,7 +1712,7 @@
   },
   "platformCard": {
     "clickToSocial": "開啟社交主頁",
-    "clickToReport": "進入報告頁",
+    "clickToReport": "播放報告",
     "settingsTitle": "點選行為",
     "longPressHint": "長按設定"
   },
@@ -1754,6 +1808,115 @@
     "ytViews": "觀看",
     "ytVideos": "影片",
     "ytEmptyChannel": "公開頻道已繫結，暫無上傳影片"
+  },
+  "reportStage": {
+    "title": "報告舞臺",
+    "play": "播放",
+    "pause": "暫停",
+    "replay": "重播",
+    "playAll": "連播全部平台",
+    "playAllOn": "連播中",
+    "chapterOf": "第 {current} 幕 / 共 {total} 幕",
+    "echo": "數據回響",
+    "insight": "深度洞察",
+    "empty": "這個平台還沒有報告",
+    "generate": "產生報告",
+    "regenerate": "重新產生",
+    "generating": "正在產生…",
+    "generateFailed": "報告沒有產生出來",
+    "generated": "{platform} 的報告已更新",
+    "finished": "播完了",
+    "nextLine": "點一下看下一句",
+    "playWork": "播放《{title}》",
+    "openWork": "在原站打開《{title}》",
+    "platforms": "平台",
+    "styleStale": "風格改過了，重新產生才會套用",
+    "settings": "報告設定",
+    "expiryEnabled": "啟用報告過期",
+    "expiryEnabledDesc": "關閉後已有和新生成的報告均不會因過期而隱藏",
+    "autoRegenerate": "過期後自動重新生成",
+    "autoRegenerateDesc": "訪問過期的平臺報告時先顯示舊內容，並在後臺重新生成",
+    "expiryDays": "過期時間",
+    "expiryDaysUnit": "天",
+    "expiryDaysHint": "可設定 1–365 天，新生成的報告將使用此有效期",
+    "settingsSaved": "報告設定已儲存",
+    "settingsLoadFailed": "載入報告設定失敗",
+    "settingsSaveFailed": "報告設定沒能儲存。",
+    "style": "報告風格",
+    "styleHint": "只管文字怎麼寫：誰在說、語氣、長短、幕的先後。改了以後要重新生成才會用上。",
+    "styleCurrent": "使用中",
+    "styleUse": "使用",
+    "styleNew": "新建風格",
+    "styleEdit": "編輯",
+    "styleCopy": "複製",
+    "styleDelete": "刪除",
+    "styleDeleteConfirm": "再點一次刪除",
+    "styleSaved": "風格已儲存",
+    "styleSaveFailed": "風格沒能儲存",
+    "styleDeleted": "已刪除「{name}」",
+    "styleSwitched": "已改用「{name}」，重新生成後生效",
+    "styleLoadFailed": "風格沒能讀出來",
+    "styleName": "名字",
+    "styleVoice": "誰在說",
+    "voiceNarrator": "旁觀者",
+    "voiceOwner": "站長自己",
+    "styleLength": "長短",
+    "lengthShort": "短",
+    "lengthStandard": "適中",
+    "lengthLong": "長",
+    "styleChapters": "分幾幕、誰先誰後",
+    "styleChaptersHint": "至少留一幕，用箭頭調順序",
+    "moveUp": "上移",
+    "moveDown": "下移",
+    "styleTone": "語氣",
+    "styleTonePlaceholder": "比如：平靜一點，不用驚嘆號",
+    "styleAvoid": "不想出現的說法",
+    "styleAvoidHint": "一行一條",
+    "styleSample": "示例段落",
+    "styleSampleHint": "只學節奏，不會照抄",
+    "styleTry": "試寫一幕",
+    "styleTrying": "正在試寫…",
+    "styleTryHint": "按目前平台寫一幕看看，不儲存，會用一次模型額度",
+    "styleTryResult": "試寫結果",
+    "styleSave": "儲存",
+    "styleCancel": "取消",
+    "copyOf": "{name} 副本",
+    "styleLimit": "自訂風格最多 {n} 套",
+    "charCount": "{n}/{max}",
+    "builtinStyles": {
+      "default": {
+        "name": "預設",
+        "desc": "按各平台原來的口味寫"
+      },
+      "plain": {
+        "name": "平實",
+        "desc": "像展籤一樣平實，不開玩笑"
+      },
+      "diary": {
+        "name": "自述",
+        "desc": "站長用第一人稱給來訪者留的一段話"
+      },
+      "sketch": {
+        "name": "速寫",
+        "desc": "短句速寫，一句一個點，帶點調侃"
+      }
+    },
+    "chapters": {
+      "portrait": "畫像",
+      "taste": "口味",
+      "rhythm": "節奏",
+      "highlight": "高光",
+      "contrast": "反差",
+      "closing": "尾聲"
+    },
+    "chapterMeanings": {
+      "portrait": "一筆畫出這是誰",
+      "taste": "喜歡什麼，說出真名",
+      "rhythm": "多常、多深、多久",
+      "highlight": "最突出的那一件",
+      "contrast": "和其他不搭的地方",
+      "closing": "一句短短的收尾，不複述"
+    }
   },
   "socialNetworkWidget": {
     "fillPlatformName": "請填寫平臺名稱",

@@ -30,7 +30,6 @@ BEGIN
             ('fk_fed_follows_user', 'federation_follows', 'user_id', 'users', 'id', 'CASCADE'),
             ('fk_fed_activities_user', 'federation_activities', 'user_id', 'users', 'id', 'CASCADE'),
             ('fk_fed_channels_user', 'federation_channels', 'user_id', 'users', 'id', 'CASCADE'),
-            ('fk_fed_channel_messages_channel', 'federation_channel_messages', 'channel_id', 'federation_channels', 'channel_id', 'CASCADE'),
             ('fk_fed_published_user', 'federation_published_content', 'user_id', 'users', 'id', 'CASCADE'),
             ('fk_fed_timeline_user', 'federation_timeline', 'user_id', 'users', 'id', 'CASCADE'),
             ('fk_fed_room_members_local_user', 'federation_room_members', 'local_user_id', 'users', 'id', 'SET NULL')
@@ -82,12 +81,12 @@ BEGIN
        OR scheduled_task_id IN (SELECT id FROM tapp_scheduled_tasks WHERE user_id = OLD.id);
     DELETE FROM tapp_scheduled_tasks WHERE user_id = OLD.id;
     DELETE FROM tapp_user_activities WHERE user_id = OLD.id;
-    DELETE FROM tapp_quota_usage WHERE user_id = OLD.id;
+    DELETE FROM ai_quota_usage WHERE user_id = OLD.id;
     DELETE FROM tapp_storage WHERE user_id = OLD.id;
     DELETE FROM tapp_widgets WHERE user_id = OLD.id;
     DELETE FROM tapps WHERE user_id = OLD.id;
-    DELETE FROM tapp_runtime_registry WHERE subject_id = OLD.id OR owner_id = OLD.id;
-    DELETE FROM tapp_ai_cost_ledger WHERE subject_id = OLD.id OR owner_id = OLD.id;
+    DELETE FROM runtime_registry WHERE subject_id = OLD.id OR owner_id = OLD.id;
+    DELETE FROM ai_cost_ledger WHERE subject_id = OLD.id OR owner_id = OLD.id;
     DELETE FROM phantasi_user_states WHERE user_id = OLD.id;
     -- Items (and their states/comments) cascade from their source.
     DELETE FROM phantasi_sources WHERE user_id = OLD.id;
@@ -119,7 +118,6 @@ DO $$
 DECLARE
     guard record;
 BEGIN
-    DROP TRIGGER IF EXISTS trg_users_delete_subject_rows ON users;
     IF NOT EXISTS (
         SELECT 1 FROM pg_trigger
         WHERE tgname = 'trg_users_after_delete_subject_rows' AND tgrelid = to_regclass('users')
@@ -135,12 +133,12 @@ BEGIN
             ('tapp_task_executions', ARRAY['user_id']),
             ('tapp_scheduled_tasks', ARRAY['user_id']),
             ('tapp_user_activities', ARRAY['user_id']),
-            ('tapp_quota_usage', ARRAY['user_id']),
+            ('ai_quota_usage', ARRAY['user_id']),
             ('tapp_storage', ARRAY['user_id']),
             ('tapp_widgets', ARRAY['user_id']),
             ('tapps', ARRAY['user_id']),
-            ('tapp_runtime_registry', ARRAY['subject_id', 'owner_id']),
-            ('tapp_ai_cost_ledger', ARRAY['subject_id', 'owner_id']),
+            ('runtime_registry', ARRAY['subject_id', 'owner_id']),
+            ('ai_cost_ledger', ARRAY['subject_id', 'owner_id']),
             ('phantasi_user_states', ARRAY['user_id']),
             ('phantasi_sources', ARRAY['user_id'])
         ) AS t(tbl, cols)

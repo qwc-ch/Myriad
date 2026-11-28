@@ -198,13 +198,14 @@ impl UninstallScope<'_> {
                              AND COALESCE(u.is_admin, false) = false
                              AND COALESCE(u.is_owner, false) = false
                              AND COALESCE(u.last_login_at, u.last_seen_at, u.created_at)
-                                 < NOW() - make_interval(days => $4::int)
+                                 < $5::timestamptz - make_interval(days => $4::int)
                            FOR UPDATE OF t FOR SHARE OF u"#,
                         [
                             (*row_id).into(),
                             (*user_id).into(),
                             (*tapp_id).into(),
                             (*inactivity_days).into(),
+                            crate::clock::now().into(),
                         ],
                     ))
                     .one(txn)
@@ -400,7 +401,7 @@ async fn uninstall_install(
         })?;
         txn.execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            r#"DELETE FROM tapp_runtime_registry AS registry
+            r#"DELETE FROM runtime_registry AS registry
                WHERE registry.tapp_id = $1
                  AND NOT EXISTS (
                    SELECT 1 FROM tapps AS remaining
@@ -414,7 +415,7 @@ async fn uninstall_install(
         ))
         .await
         .map_err(|error| {
-            tracing::error!(tapp_id, user_id, %error, "Failed to clean tapp_runtime_registry rows on uninstall");
+            tracing::error!(tapp_id, user_id, %error, "Failed to clean runtime_registry rows on uninstall");
             HttpError(AppError::internal("Database error"))
         })?;
         Ok(())
@@ -494,9 +495,9 @@ pub async fn prune_stale_private_tapps(
             WHERE COALESCE(u.is_admin, false) = false
               AND COALESCE(u.is_owner, false) = false
               AND COALESCE(u.last_login_at, u.last_seen_at, u.created_at)
-                  < NOW() - make_interval(days => $1::int)
+                  < $2::timestamptz - make_interval(days => $1::int)
             "#,
-            [days.into()],
+            [days.into(), crate::clock::now().into()],
         ))
         .await
         .map_err(|e| e.to_string())?;
@@ -599,7 +600,7 @@ mod tests {
             "registry cleanup must keep rows for remaining installs"
         );
         assert!(
-            !src.contains("DELETE FROM tapp_runtime_registry WHERE tapp_id = $1"),
+            !src.contains("DELETE FROM runtime_registry WHERE tapp_id = $1"),
             "unscoped tapp_id registry delete would wipe other owners"
         );
     }
@@ -608,7 +609,7 @@ mod tests {
     async fn stale_prune_confirms_eligibility_inside_the_delete_transaction() {
         use super::{UninstallScope, prune_stale_private_tapps, uninstall_install};
         use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
-        let Ok(url) = std::env::var("TAPP_TEST_DATABASE_URL") else {
+        let Some(url) = crate::db::test_url(&["TAPP_TEST_DATABASE_URL"]) else {
             return;
         };
         let isolated = crate::db::IsolatedSchema::migrated(&url, "stale_prune_test").await;

@@ -81,14 +81,21 @@ pub struct SpeechTestResult {
 }
 
 pub async fn configured_provider() -> SpeechProviderKind {
-    let config = GLOBAL_DYNAMIC_CONFIG.read().await;
-    if let Some(source) = config.find_vendor_source(&config.speech_source) {
+    provider_of(&*GLOBAL_DYNAMIC_CONFIG.read().await)
+}
+
+/// The speech service's provider in `config`: its TTS model and voice are
+/// that provider's names.
+pub fn provider_of(config: &crate::config::DynamicConfig) -> SpeechProviderKind {
+    let slug = config.speech_source_slug();
+    if let Some(source) = config.find_vendor_source(&slug) {
         if is_minimax_vendor(&source) {
             return SpeechProviderKind::MiniMax;
         }
         return SpeechProviderKind::parse(&source.kind);
     }
-    SpeechProviderKind::parse(&config.speech_provider)
+    // A built-in slug with no source row of its own names its vendor.
+    SpeechProviderKind::parse(&slug)
 }
 
 pub async fn speech_probe() -> SpeechProbe {
@@ -249,6 +256,34 @@ pub async fn synthesize_minimax_tts(
     Ok((audio?, resolved.voice))
 }
 
+/// Whether `provider` is given audio in `format` at all. QQ's amr/silk go
+/// only to Tencent; the others are sent the common containers their APIs list.
+pub fn provider_accepts_format(provider: SpeechProviderKind, format: &str) -> bool {
+    let format = format.to_ascii_lowercase();
+    match provider {
+        SpeechProviderKind::Tencent => {
+            matches!(
+                format.as_str(),
+                "wav" | "mp3" | "m4a" | "ogg" | "amr" | "silk"
+            )
+        }
+        SpeechProviderKind::OpenAi | SpeechProviderKind::OpenRouter => {
+            matches!(
+                format.as_str(),
+                "wav" | "mp3" | "m4a" | "ogg" | "flac" | "webm"
+            )
+        }
+        SpeechProviderKind::Gemini => matches!(format.as_str(), "wav" | "mp3" | "ogg" | "flac"),
+        // MiniMax has no ASR; which fallback runs is decided later, so only
+        // what every fallback takes.
+        SpeechProviderKind::MiniMax => matches!(format.as_str(), "wav" | "mp3" | "ogg"),
+    }
+}
+
+pub async fn accepts_format(format: &str) -> bool {
+    provider_accepts_format(configured_provider().await, format)
+}
+
 pub async fn transcribe_bytes(
     audio: Vec<u8>,
     format: &str,
@@ -271,7 +306,7 @@ pub async fn transcribe_bytes(
             let request = AsrRequest {
                 eng_ser_vice_type: engine.to_string(),
                 source_type: 1,
-                voice_format: format.to_string(),
+                voice_format: tencent_voice_format(format),
                 data: Some(BASE64.encode(&audio)),
                 data_len: Some(audio.len() as i32),
                 ..Default::default()
@@ -346,9 +381,7 @@ pub(crate) fn stt_ledger_provider(
     executed: Option<SpeechProviderKind>,
 ) -> &'static str {
     match configured {
-        SpeechProviderKind::MiniMax => executed
-            .map(SpeechProviderKind::as_str)
-            .unwrap_or("none"),
+        SpeechProviderKind::MiniMax => executed.map(SpeechProviderKind::as_str).unwrap_or("none"),
         other => other.as_str(),
     }
 }
@@ -503,11 +536,7 @@ struct ResolvedGeminiSpeech {
 
 async fn resolve_gemini_speech() -> Result<ResolvedGeminiSpeech, GeminiMediaError> {
     let config = GLOBAL_DYNAMIC_CONFIG.read().await;
-    let source = if config.speech_source.trim().is_empty() {
-        None
-    } else {
-        config.find_vendor_source(&config.speech_source)
-    };
+    let source = config.find_vendor_source(&config.speech_source_slug());
     let api_key = source
         .as_ref()
         .map(|item| config.resolve_source_credential(item).api_key)
@@ -529,12 +558,12 @@ async fn resolve_gemini_speech() -> Result<ResolvedGeminiSpeech, GeminiMediaErro
         })
         .unwrap_or_else(|| "https://generativelanguage.googleapis.com".to_string());
     let stt_model = if config.speech_stt_model.trim().is_empty() {
-        "gemini-3.6-flash".to_string()
+        "gemini-3.8-flash".to_string()
     } else {
         config.speech_stt_model.trim().to_string()
     };
     let tts_model = if config.speech_tts_model.trim().is_empty() {
-        "gemini-2.5-flash-preview-tts".to_string()
+        "gemini-3.8-flash-tts".to_string()
     } else {
         config.speech_tts_model.trim().to_string()
     };
@@ -560,11 +589,7 @@ struct ResolvedMiniMaxSpeech {
 
 async fn resolve_minimax_speech() -> Result<ResolvedMiniMaxSpeech, MiniMaxSpeechError> {
     let config = GLOBAL_DYNAMIC_CONFIG.read().await;
-    let source = if config.speech_source.trim().is_empty() {
-        None
-    } else {
-        config.find_vendor_source(&config.speech_source)
-    };
+    let source = config.find_vendor_source(&config.speech_source_slug());
     let source = source.filter(|item| is_minimax_vendor(item)).or_else(|| {
         config
             .ai_vendor_sources
@@ -623,7 +648,7 @@ async fn fallback_transcribe_bytes(
         let request = AsrRequest {
             eng_ser_vice_type: engine.to_string(),
             source_type: 1,
-            voice_format: format.to_string(),
+            voice_format: tencent_voice_format(format),
             data: Some(BASE64.encode(&audio)),
             data_len: Some(audio.len() as i32),
             ..Default::default()
@@ -633,7 +658,11 @@ async fn fallback_transcribe_bytes(
             .await
             .map(|response| response.result.unwrap_or_default())
             .map_err(|e| tencent_message(&e));
-        return (Some(SpeechProviderKind::Tencent), engine.to_string(), result);
+        return (
+            Some(SpeechProviderKind::Tencent),
+            engine.to_string(),
+            result,
+        );
     }
     if let Ok(resolved) = fallback_openai_stt().await {
         let filename = format!("speech.{format}");
@@ -707,7 +736,7 @@ async fn fallback_openai_stt() -> Result<FallbackOpenAiStt, OpenAiSpeechError> {
             (
                 key,
                 if base.is_empty() {
-                    config.shared_openai_base_url()
+                    crate::config::OPENAI_API_BASE.to_string()
                 } else {
                     base
                 },
@@ -719,7 +748,7 @@ async fn fallback_openai_stt() -> Result<FallbackOpenAiStt, OpenAiSpeechError> {
     } else if let Some(key) = config.shared_openai_api_key() {
         (
             key,
-            config.shared_openai_base_url(),
+            crate::config::OPENAI_API_BASE.to_string(),
             DEFAULT_OPENAI_STT_MODEL.to_string(),
             None,
             SpeechProviderKind::OpenAi,
@@ -775,7 +804,7 @@ async fn fallback_gemini_stt() -> Result<ResolvedGeminiSpeech, GeminiMediaError>
     Ok(ResolvedGeminiSpeech {
         api_key,
         base_url,
-        stt_model: "gemini-3.6-flash".to_string(),
+        stt_model: "gemini-3.8-flash".to_string(),
         tts_model: String::new(),
         voice: String::new(),
     })
@@ -792,15 +821,11 @@ struct ResolvedOpenAiSpeech {
 
 async fn resolve_openai_speech() -> Result<ResolvedOpenAiSpeech, OpenAiSpeechError> {
     let config = GLOBAL_DYNAMIC_CONFIG.read().await;
-    let source = if config.speech_source.trim().is_empty() {
-        None
-    } else {
-        config.find_vendor_source(&config.speech_source)
-    };
+    let source = config.find_vendor_source(&config.speech_source_slug());
     let provider = if let Some(source) = source.as_ref() {
         SpeechProviderKind::parse(&source.kind)
     } else {
-        SpeechProviderKind::parse(&config.speech_provider)
+        SpeechProviderKind::parse(&config.speech_source_slug())
     };
     let stt_override = config.speech_stt_model.trim().to_string();
     let tts_override = config.speech_tts_model.trim().to_string();
@@ -820,7 +845,7 @@ async fn resolve_openai_speech() -> Result<ResolvedOpenAiSpeech, OpenAiSpeechErr
     let openai_key = source_key
         .unwrap_or_else(|| config.shared_openai_api_key())
         .unwrap_or_default();
-    let openai_base = source_base.unwrap_or_else(|| config.shared_openai_base_url());
+    let openai_base = source_base.unwrap_or_else(|| crate::config::OPENAI_API_BASE.to_string());
     drop(config);
 
     let (api_key, base_url, default_stt, default_tts, default_voice, referer) = match provider {
@@ -889,6 +914,14 @@ fn normalize_model_slug(provider: SpeechProviderKind, model: &str) -> String {
     format!("openai/{trimmed}")
 }
 
+/// Tencent ASR names Ogg Opus `ogg-opus`; other containers keep their name.
+fn tencent_voice_format(format: &str) -> String {
+    match format.to_ascii_lowercase().as_str() {
+        "ogg" | "opus" => "ogg-opus".to_string(),
+        other => other.to_string(),
+    }
+}
+
 fn audio_mime(format: &str) -> &'static str {
     match format.to_ascii_lowercase().as_str() {
         "mp3" | "mpeg" | "mpga" => "audio/mpeg",
@@ -955,6 +988,24 @@ fn fail(provider: SpeechProviderKind, error: String) -> SpeechTestResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qq_voice_containers_go_only_to_tencent() {
+        assert!(provider_accepts_format(SpeechProviderKind::Tencent, "silk"));
+        assert!(provider_accepts_format(SpeechProviderKind::Tencent, "AMR"));
+        assert!(!provider_accepts_format(SpeechProviderKind::OpenAi, "silk"));
+        assert!(!provider_accepts_format(SpeechProviderKind::Gemini, "amr"));
+        assert!(!provider_accepts_format(
+            SpeechProviderKind::MiniMax,
+            "silk"
+        ));
+        assert!(provider_accepts_format(
+            SpeechProviderKind::OpenRouter,
+            "ogg"
+        ));
+        assert_eq!(tencent_voice_format("ogg"), "ogg-opus");
+        assert_eq!(tencent_voice_format("silk"), "silk");
+    }
 
     #[test]
     fn parses_provider_kinds() {

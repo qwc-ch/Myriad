@@ -8,7 +8,6 @@ use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
 };
-use chrono::Utc;
 use futures::StreamExt;
 use reqwest::Url;
 use sea_orm::{
@@ -66,20 +65,21 @@ const PULSE_MAX_POINTS: i64 = 60;
 
 /// 节律查询 SQL：一次 LATERAL 查询覆盖全部源，禁止 N+1。
 ///
-/// `source_count` 决定 `$1..$n` 占位符个数。返回「距今天数」不是时间戳。
+/// `source_count` 决定 `$1..$n` 占位符个数，`$n+1` 是现在。返回「距今天数」不是时间戳。
 pub(crate) fn build_pulses_sql(source_count: usize) -> String {
     let src_ph = (1..=source_count)
         .map(|i| format!("${i}"))
         .collect::<Vec<_>>()
         .join(", ");
+    let now_ph = source_count + 1;
     format!(
         "SELECT source.id AS source_id,
-                GREATEST(0, (EXTRACT(EPOCH FROM (now() - i.published_at)) / 86400)::int) AS days_ago
+                GREATEST(0, (EXTRACT(EPOCH FROM (${now_ph}::timestamptz - i.published_at)) / 86400)::int) AS days_ago
          FROM phantasi_sources source
          CROSS JOIN LATERAL (
              SELECT published_at FROM phantasi_items
              WHERE source_id = source.id
-               AND published_at > now() - INTERVAL '{PULSE_WINDOW_DAYS} days'
+               AND published_at > ${now_ph}::timestamptz - INTERVAL '{PULSE_WINDOW_DAYS} days'
              ORDER BY published_at DESC NULLS LAST, id DESC LIMIT {PULSE_MAX_POINTS}
          ) i
          WHERE source.id IN ({src_ph})
@@ -119,65 +119,29 @@ pub struct ListSourcesQuery {
     board: Option<String>,
 }
 
+use crate::services::public_site::listed_board_keeps;
+use crate::services::public_site::source_matches_listed_category;
+
 fn is_catalog_view(view: Option<&str>) -> bool {
     view == Some("catalog")
 }
 
-fn normalize_listed_category_token(token: &str) -> String {
-    let trimmed = token.trim();
-    match trimmed.to_lowercase().as_str() {
-        "friends" | "friend" | "friendlink" | "friend-link" | "friend_link" | "friend-links"
-        | "friend_links" | "friend links" | "友链" | "友情連結" | "友情链接" => {
-            "友情链接".to_string()
-        }
-        "mine" | "me" | "我的" | "我" => "我".to_string(),
-        _ => trimmed.to_string(),
-    }
+pub(crate) fn source_affects_blog(source: &phantasi_sources::Model) -> bool {
+    source.source_type == phantasi_sources::SourceType::Note
+        || listed_board_keeps(
+            &source.source_type,
+            source.category.as_deref(),
+            source.admin_only,
+            "sites",
+        )
 }
 
-fn source_matches_listed_category(
-    category: Option<&str>,
-    source_type: &phantasi_sources::SourceType,
-    wanted: &str,
-) -> bool {
-    let want = normalize_listed_category_token(wanted);
-    if want.is_empty() {
-        return false;
-    }
-    let hit = category
-        .unwrap_or("")
-        .split(',')
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-        .any(|part| normalize_listed_category_token(part) == want);
-    if hit {
-        return true;
-    }
-    want == "友情链接"
-        && *source_type == phantasi_sources::SourceType::Link
-        && category.map(str::trim).unwrap_or("").is_empty()
-}
-
-fn listed_board_keeps(
-    source_type: &phantasi_sources::SourceType,
-    category: Option<&str>,
-    admin_only: bool,
-    board: &str,
-) -> bool {
-    match board {
-        "feeds" => {
-            *source_type != phantasi_sources::SourceType::Link
-                && *source_type != phantasi_sources::SourceType::Note
-        }
-        "notes" => {
-            *source_type == phantasi_sources::SourceType::Note
-                || (!admin_only && source_matches_listed_category(category, source_type, "我"))
-        }
-        "sites" => {
-            *source_type == phantasi_sources::SourceType::Link
-                || source_matches_listed_category(category, source_type, "友情链接")
-        }
-        _ => true,
+fn rebuild_blog_if_source_changed(
+    before: Option<&phantasi_sources::Model>,
+    after: Option<&phantasi_sources::Model>,
+) {
+    if before.is_some_and(source_affects_blog) || after.is_some_and(source_affects_blog) {
+        crate::services::blog::request_rebuild();
     }
 }
 
@@ -363,10 +327,11 @@ pub(crate) async fn list_sources(
                 std::collections::HashMap::new();
             if !source_ids.is_empty() {
                 let sql = build_pulses_sql(source_ids.len());
-                let values: Vec<sea_orm::Value> = source_ids
+                let mut values: Vec<sea_orm::Value> = source_ids
                     .iter()
                     .map(|&id| sea_orm::Value::Int(Some(id)))
                     .collect();
+                values.push(crate::clock::now().into());
                 let stmt = Statement::from_sql_and_values(DatabaseBackend::Postgres, &sql, values);
                 match db.query_all_raw(stmt).await {
                     Ok(rows) => {
@@ -632,7 +597,7 @@ pub(crate) async fn add_source(
     let feed_type =
         overlay_requested_feed_type(feed_type, req.feed_type.as_deref(), source_type.clone());
 
-    let now = Utc::now();
+    let now = crate::clock::now();
 
     // 对于 RSSHub 类型，提取路由路径
     let rsshub_route = if feed_type == phantasi_sources::FeedType::RssHub {
@@ -712,6 +677,7 @@ pub(crate) async fn add_source(
                 .map_err(|error| phantasi_store_http("reload source", error))?
                 .ok_or_else(|| phantasi_store_http("reload source", "missing after save"))?;
 
+            rebuild_blog_if_source_changed(None, Some(&updated_source));
             let response: phantasi_sources::SourceResponse = updated_source.into();
             Ok(Json(json!({ "success": true, "source": response })))
         }
@@ -730,6 +696,7 @@ pub(crate) async fn update_source(
 
     match source {
         Ok(Some(source)) => {
+            let previous = source.clone();
             let source_is_note = source.source_type == phantasi_sources::SourceType::Note;
             let requested_type = req.source_type.as_deref();
             let changes_note_transport = req.url.is_some()
@@ -850,10 +817,11 @@ pub(crate) async fn update_source(
             if let Some(admin_only) = req.admin_only {
                 active.admin_only = Set(admin_only);
             }
-            active.updated_at = Set(Utc::now().into());
+            active.updated_at = Set(crate::clock::now().into());
 
             match active.update(&db).await {
                 Ok(updated) => {
+                    rebuild_blog_if_source_changed(Some(&previous), Some(&updated));
                     let response: phantasi_sources::SourceResponse = updated.into();
                     Ok(Json(json!({ "success": true, "source": response })))
                 }
@@ -909,6 +877,7 @@ pub(crate) async fn delete_source(
                     txn.commit()
                         .await
                         .map_err(|e| phantasi_store_http("commit source delete", e))?;
+                    rebuild_blog_if_source_changed(Some(&source), None);
                     Ok(Json(json!({ "success": true })))
                 }
                 Err(e) => {
@@ -1093,7 +1062,7 @@ pub(crate) async fn create_category(
     // 创建分类需要管理员权限
     let user_id = admin_user_id(&admin)?;
 
-    let now = Utc::now();
+    let now = crate::clock::now();
     let new_cat = phantasi_categories::ActiveModel {
         user_id: Set(user_id),
         name: Set(req.name),
@@ -1182,15 +1151,14 @@ pub(crate) async fn delete_category(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        listed_board_keeps, normalize_listed_category_token, source_matches_listed_category,
-    };
+    use super::{listed_board_keeps, source_matches_listed_category};
     use crate::models::entities::phantasi_sources::SourceType;
+    use crate::services::public_site::normalize_listed_category_token;
 
     #[tokio::test]
     async fn postgres_source_previews_and_pulses_are_bounded_index_reads() {
         use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
-        let Ok(url) = std::env::var("MYRIAD_MEDIA_TEST_DATABASE_URL") else {
+        let Some(url) = crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"]) else {
             return;
         };
         let mut options = sea_orm::ConnectOptions::new(url);
@@ -1232,7 +1200,8 @@ INSERT INTO phantasi_user_states VALUES (2000, 42, true, true), (4000, 99, true,
         assert_eq!(rows[16].try_get::<i32>("", "id").unwrap(), 4002);
         assert!(rows[0].try_get::<String>("", "summary").unwrap().len() < 10000);
         let pulse_sql = super::build_pulses_sql(3);
-        let pulse_values: Vec<sea_orm::Value> = vec![1.into(), 2.into(), 3.into()];
+        let pulse_values: Vec<sea_orm::Value> =
+            vec![1.into(), 2.into(), 3.into(), crate::clock::now().into()];
         let pulses = db
             .query_all_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,

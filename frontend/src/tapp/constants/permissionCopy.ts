@@ -1,6 +1,6 @@
 /** 权限文案键。不要依赖 @lib/icons，以便 node:test。 */
 
-import type { TappPermission } from '../types'
+import type { TappPermission } from '@myriad/tapp-runtime'
 
 export const PERMISSION_COPY: Record<
   TappPermission,
@@ -101,6 +101,10 @@ export const PERMISSION_COPY: Record<
   'media:audio': {
     labelKey: 'permMediaAudio',
     descriptionKey: 'permMediaAudioDesc',
+  },
+  'media:remote': {
+    labelKey: 'permMediaRemote',
+    descriptionKey: 'permMediaRemoteDesc',
   },
   'component:theme': {
     labelKey: 'permRegisterTheme',

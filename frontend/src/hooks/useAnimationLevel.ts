@@ -113,7 +113,11 @@ export function resolveAnimationConfig(
     wantHigh = autoWantHigh
   }
 
-  if (capable) {
+  // 只是读不到硬件信号（如 Firefox 没有 deviceMemory）时不替用户下结论：
+  // auto 仍按低配保守处理，用户明确选了高档就给高档。
+  const trusted =
+    capable || (userPref === 'standard' && perf.hardwareUncertain)
+  if (trusted) {
     return wantHigh ? CONFIG_STANDARD : CONFIG_LIGHT
   }
   return wantHigh ? CONFIG_LIGHT : CONFIG_EXLIGHT
@@ -151,6 +155,13 @@ export function getCurrentAnimationConfig(): AnimationConfig {
 function syncPerfModeToDocument(level: AnimationLevel): void {
   if (typeof document === 'undefined') return
   document.documentElement.dataset.perfMode = level
+  // 从博客回主站的换页在主站模块加载前就要定放不放（utils/siteTransitionScript.ts），记一份给它读。
+  try {
+    if (localStorage.getItem('myriad-perf-mode') !== level)
+      localStorage.setItem('myriad-perf-mode', level)
+  } catch {
+    /* ignore */
+  }
 }
 
 // 模块加载立刻写 data-perf-mode，避免 useEffect 前按 standard 画毛玻璃。

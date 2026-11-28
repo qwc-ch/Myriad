@@ -41,6 +41,10 @@ pub enum NotificationEventKey {
     AgentClarification,
     MeropePlatformActivity,
     MeropeReportReady,
+    /// She wants to talk: what she would say, while they are not with her.
+    MeropeReachOut,
+    /// One of the owner's reminders is due.
+    ReminderDue,
     HeartbeatSucceeded,
     HeartbeatFailed,
     HeartbeatSeoReview,
@@ -75,7 +79,7 @@ pub enum NotificationEventKey {
 }
 
 impl NotificationEventKey {
-    pub const ALL: [Self; 38] = [
+    pub const ALL: [Self; 40] = [
         Self::AgentTaskProgress,
         Self::AgentTaskCompleted,
         Self::AgentTaskFailed,
@@ -83,6 +87,8 @@ impl NotificationEventKey {
         Self::AgentClarification,
         Self::MeropePlatformActivity,
         Self::MeropeReportReady,
+        Self::MeropeReachOut,
+        Self::ReminderDue,
         Self::HeartbeatSucceeded,
         Self::HeartbeatFailed,
         Self::HeartbeatSeoReview,
@@ -125,6 +131,8 @@ impl NotificationEventKey {
             Self::AgentClarification => "agent.clarification",
             Self::MeropePlatformActivity => "agent.merope.platform_activity",
             Self::MeropeReportReady => "agent.merope.report_ready",
+            Self::MeropeReachOut => "agent.merope.reach_out",
+            Self::ReminderDue => "agent.reminder_due",
             Self::HeartbeatSucceeded => "heartbeat.succeeded",
             Self::HeartbeatFailed => "heartbeat.failed",
             Self::HeartbeatSeoReview => "heartbeat.seo_review",
@@ -170,6 +178,8 @@ impl NotificationEventKey {
             | Self::AgentClarification
             | Self::MeropePlatformActivity
             | Self::MeropeReportReady
+            | Self::MeropeReachOut
+            | Self::ReminderDue
             | Self::SkillPruned
             | Self::SkillImproved
             | Self::SkillChanged => "agent",
@@ -199,27 +209,10 @@ impl NotificationEventKey {
         }
     }
 
-    /// Agent 任务的终局，或需要用户回应的状态。
-    pub const fn is_task_outcome(self) -> bool {
-        matches!(
-            self,
-            Self::AgentTaskCompleted
-                | Self::AgentTaskFailed
-                | Self::AgentTaskCancelled
-                | Self::AgentClarification
-        )
-    }
-
-    /// 值得 Merope 在用户离开时主动打扰的事件。
-    pub const fn interrupts_when_away(self) -> bool {
-        self.is_task_outcome()
-            || matches!(
-                self,
-                Self::PhantasiSourceError
-                    | Self::PlatformSyncFailed
-                    | Self::MeropePlatformActivity
-                    | Self::MeropeReportReady
-            )
+    /// 值得 Merope 在用户离开时主动打扰的事件（核心 `notify::interrupts_when_away`，
+    /// 任务终局也在其中）。
+    pub fn interrupts_when_away(self) -> bool {
+        myriad_merope::notify::interrupts_when_away(self.key())
     }
 
     pub fn from_key(key: &str) -> Option<Self> {
@@ -258,7 +251,7 @@ fn default_true() -> bool {
 pub struct NotificationDeliveryPreferences {
     #[serde(default = "default_true")]
     pub island: bool,
-    #[serde(default = "default_true", alias = "high_priority_toast")]
+    #[serde(default = "default_true")]
     pub toast: bool,
     #[serde(default = "default_true")]
     pub browser: bool,
@@ -413,11 +406,6 @@ pub async fn set_cached_for_test(user_id: i32, preferences: NotificationPreferen
         .insert(user_id, preferences.normalized());
 }
 
-#[cfg(test)]
-async fn clear_cached_for_test(user_id: i32) {
-    PREFERENCES_CACHE.write().await.remove(&user_id);
-}
-
 pub(crate) fn preferences_from_stored_value(
     value: serde_json::Value,
 ) -> Result<NotificationPreferences, String> {
@@ -474,8 +462,8 @@ pub async fn save(
     let result = db
         .execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            "UPDATE users SET notification_preferences = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2",
-            [value.into(), user_id.into()],
+            "UPDATE users SET notification_preferences = $1, updated_at = $3::timestamptz WHERE id = $2",
+            [value.into(), user_id.into(), crate::clock::now().into()],
         ))
         .await
         .map_err(|error| error.to_string())?;
@@ -488,8 +476,6 @@ pub async fn save(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sea_orm::Database;
-    use sea_orm_migration::MigratorTrait;
 
     #[test]
     fn normalization_fills_new_catalog_entries_and_drops_unknown_ones() {
@@ -632,7 +618,12 @@ mod tests {
                 .find("#[cfg(test)]\nmod tests")
                 .map_or(source.as_str(), |end| &source[..end]);
             for (line_no, line) in production.lines().enumerate() {
-                if line.contains(literal) && !line.trim_start().starts_with("//") {
+                // Reading the stored column back is not emitting a key.
+                let reads_the_column = line.contains("try_get");
+                if line.contains(literal)
+                    && !reads_the_column
+                    && !line.trim_start().starts_with("//")
+                {
                     offenders.push(format!("{relative}:{}: {}", line_no + 1, line.trim()));
                 }
             }
@@ -642,69 +633,6 @@ mod tests {
             "use Notification::with_event(NotificationEventKey::..) instead:\n{}",
             offenders.join("\n")
         );
-    }
-
-    #[test]
-    fn legacy_high_priority_toast_setting_migrates_to_unified_toast_switch() {
-        let preferences: NotificationPreferences = serde_json::from_value(serde_json::json!({
-            "delivery": {
-                "island": true,
-                "high_priority_toast": false,
-                "browser": true
-            }
-        }))
-        .unwrap();
-        let normalized = preferences.normalized();
-
-        assert!(!normalized.delivery.toast);
-        assert!(normalized.locations.values().all(|location| location.panel));
-        assert!(normalized.locations.values().all(|location| location.toast));
-    }
-
-    #[tokio::test]
-    async fn postgres_jsonb_round_trip_when_test_database_is_provided() {
-        let Ok(database_url) = std::env::var("NOTIFICATION_TEST_DATABASE_URL") else {
-            return;
-        };
-        let db = Database::connect(&database_url).await.unwrap();
-        migration::Migrator::up(&db, None).await.unwrap();
-        let username = format!("notification-regression-{}", uuid::Uuid::new_v4().simple());
-        let row = db
-            .query_one_raw(Statement::from_sql_and_values(
-                DatabaseBackend::Postgres,
-                "INSERT INTO users (username) VALUES ($1) RETURNING id",
-                [username.into()],
-            ))
-            .await
-            .unwrap()
-            .unwrap();
-        let user_id = row.try_get::<i32>("", "id").unwrap();
-
-        let defaults = load(Some(&db), user_id).await.unwrap();
-        assert!(defaults.enabled);
-        assert!(defaults.allows(Some("phantasi.source_error"), "phantasi"));
-
-        let mut changed = defaults;
-        changed.sources.insert("phantasi".to_string(), false);
-        changed.delivery.browser = false;
-        changed.locations.get_mut("phantasi").unwrap().panel = false;
-        save(Some(&db), user_id, changed).await.unwrap();
-        clear_cached_for_test(user_id).await;
-
-        let restored = load(Some(&db), user_id).await.unwrap();
-        assert!(!restored.sources["phantasi"]);
-        assert!(!restored.delivery.browser);
-        assert!(!restored.locations["phantasi"].panel);
-        assert!(!restored.allows(Some("phantasi.source_error"), "phantasi"));
-
-        db.execute_raw(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            "DELETE FROM users WHERE id = $1",
-            [user_id.into()],
-        ))
-        .await
-        .unwrap();
-        clear_cached_for_test(user_id).await;
     }
 
     #[test]

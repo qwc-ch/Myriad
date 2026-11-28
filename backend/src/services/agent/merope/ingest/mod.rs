@@ -10,28 +10,46 @@
 //!
 //! Produce does not write a sentence. Redeem does not call `consider_event`.
 
-mod delivery_claim;
+mod compose;
+mod in_person;
 mod produce;
 mod redeem;
+mod screen;
+#[cfg(test)]
+pub(in crate::services::agent) use compose::proactive_prompt;
+mod told;
 
 use sea_orm::DatabaseConnection;
 
 use super::gates::IngestSight;
 use super::is_logged_in_addressee;
-use super::store::{insert_diary, insert_remembered_if_new, latest_open_session};
+use super::store::{insert_remembered_from, insert_remembered_if_new, latest_open_session};
 use super::{activity_is_busy, current_activity, effective_do_not_disturb};
 use crate::models::entities::agent_addressee_state;
-use crate::services::agent::consciousness::last_live_presence;
 use crate::services::agent::run_hub;
 
-pub use produce::{
-    ingest, spawn, spawn_diary, spawn_presence, stable_consciousness_event_id, work_outcome_parent,
-};
-pub use redeem::{fallback_line, tick_speak_intents};
+pub use myriad_merope::diary::{compact_summary, redact_event_text};
+pub use produce::{ingest, spawn, spawn_presence};
+pub use told::{Told, spawn_told};
+#[cfg(test)]
+pub(crate) use produce::apply_task_mood;
+pub use redeem::tick_speak_intents;
+pub(crate) use in_person::{InPerson, in_person, say_first_on_app};
+#[cfg(test)]
+pub(crate) use in_person::say_on_app;
 
 const SAME_EVENT_MINUTES: i64 = 15;
 
 pub async fn is_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(away) = crate::services::channel_group::g0::away() {
+        return !away;
+    }
+    // She is not on the site (moving, living on another end, moved out):
+    // nothing of her runs here, as with her switch off (H3e-9).
+    if !crate::services::persona_sync::lease::place().here() {
+        return false;
+    }
     crate::GLOBAL_DYNAMIC_CONFIG
         .read()
         .await
@@ -39,7 +57,7 @@ pub async fn is_enabled() -> bool {
 }
 
 pub async fn latest_session_id_for(user_id: i32) -> Option<String> {
-    let db = crate::services::tapp_registry::database().ok()?;
+    let db = crate::services::process_db::database().ok()?;
     latest_open_session(&db, user_id)
         .await
         .ok()
@@ -65,13 +83,36 @@ pub(crate) async fn current_sight(
     user_id: i32,
     state: &agent_addressee_state::Model,
 ) -> IngestSight {
-    let live = last_live_presence(user_id);
+    // Here on any surface: on the Mac app as much as on a page.
+    let here = crate::services::agent::consciousness::owner_here(user_id);
     IngestSight {
-        on_page: live.page_visible,
-        panel_open: live.panel_visible,
+        on_page: here.present,
+        panel_open: here.panel_open,
         executing: run_hub::user_has_executing_run(user_id).await,
         working: activity_is_busy(current_activity(state)),
         do_not_disturb: effective_do_not_disturb(state),
+    }
+}
+
+/// What she said to them lately unasked, newest first, as her line is shown
+/// it: when, whether they wrote back since, her words.
+pub(crate) async fn said_lately_block(db: &DatabaseConnection, user_id: i32) -> String {
+    let lines: Vec<String> =
+        crate::services::agent::consciousness::said_unasked_lately(db, user_id)
+            .await
+            .into_iter()
+            .map(|said| {
+                super::speaking_prompts::said_lately_line(
+                    said.minutes_ago,
+                    said.they_wrote_since,
+                    &said.line,
+                )
+            })
+            .collect();
+    if lines.is_empty() {
+        "(no prior lines to this person)".to_string()
+    } else {
+        lines.join("\n")
     }
 }
 
@@ -97,91 +138,30 @@ pub fn persona_remember_insert(candidate: &str, existing: &[String]) -> Option<S
     if duplicate { None } else { Some(compact) }
 }
 
+/// `event` is what happened, kept as where she gathered it from; `origin`
+/// is the device that told her, when a child end did.
 pub(crate) async fn persist_persona_remember(
     db: &DatabaseConnection,
     user_id: i32,
     candidate: Option<&str>,
+    event: &str,
+    origin: Option<&str>,
 ) {
     let Some(candidate) = candidate else {
         return;
     };
-    if let Err(error) = insert_remembered_if_new(db, user_id, candidate).await {
+    let written = match origin {
+        None => insert_remembered_if_new(db, user_id, candidate, Some(event)).await,
+        Some(origin) => insert_remembered_from(db, user_id, candidate, Some(event), origin).await,
+    };
+    if let Err(error) = written {
         tracing::debug!(%error, user_id, "[Merope] persona memory write skipped");
     }
-}
-
-pub fn compact_summary(summary: &str) -> String {
-    redact_event_text(summary)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(240)
-        .collect()
-}
-
-pub fn redact_event_text(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.starts_with('{') || trimmed.starts_with('[') {
-        return String::new();
-    }
-    let mut skip_next = false;
-    let mut out = Vec::new();
-    for token in trimmed.split_whitespace() {
-        if skip_next {
-            skip_next = false;
-            continue;
-        }
-        let lower = token.to_ascii_lowercase();
-        if lower == "bearer" || lower.starts_with("bearer") {
-            skip_next = lower == "bearer";
-            continue;
-        }
-        if let Some(cleaned) = redact_token(token) {
-            out.push(cleaned);
-        }
-    }
-    out.join(" ")
-}
-
-fn redact_token(token: &str) -> Option<String> {
-    let stripped = if let Some(scheme) = token.find("://") {
-        let after_scheme = &token[scheme + 3..];
-        if let Some(query) = after_scheme.find('?') {
-            token[..scheme + 3 + query].to_string()
-        } else {
-            token.to_string()
-        }
-    } else {
-        token.to_string()
-    };
-    let lower = stripped.to_ascii_lowercase();
-    if lower.contains("api_key=")
-        || lower.contains("access_token=")
-        || lower.contains("refresh_token=")
-        || lower.contains("secret=")
-        || lower.contains("password=")
-        || lower.starts_with("bearer")
-    {
-        return None;
-    }
-    Some(stripped)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn compact_summary_drops_json_and_secret_shaped_tokens() {
-        assert!(compact_summary("{\"token\":\"abc\"}").is_empty());
-        assert_eq!(
-            compact_summary("Steam 刷新失败 https://api.example/sync?access_token=abcd"),
-            "Steam 刷新失败 https://api.example/sync"
-        );
-        assert_eq!(compact_summary("抓取失败 Bearer eyJhbGciOi"), "抓取失败");
-        assert_eq!(compact_summary("  Steam  解锁了成就  "), "Steam 解锁了成就");
-    }
 
     #[test]
     fn persona_remember_insert_skips_empty_and_duplicate_compact_text() {
@@ -228,9 +208,57 @@ mod tests {
     #[test]
     fn persist_remember_writes_persona_memory_not_event_ledger() {
         let src = include_str!("mod.rs");
-        assert!(src.contains("insert_remembered_if_new(db, user_id, candidate)"));
+        assert!(src.contains("insert_remembered_if_new(db, user_id, candidate, Some(event))"));
         assert!(!src.contains("insert_diary(db, user_id, memory, \"event\")"));
         assert!(!src.contains("insert_diary(db, user_id, &memory, \"event\")"));
+    }
+
+    /// Someone on the Mac app is here for what she says and whether she
+    /// notifies, as on a page (an isolated schema; skipped without a test
+    /// database).
+    #[tokio::test]
+    async fn the_owner_on_the_app_is_in_sight() {
+        use crate::services::agent::consciousness::{
+            forget_native_presence, remember_native_presence,
+        };
+        use sea_orm::ConnectionTrait;
+        let Some(fixture) = crate::federation::test_db::SchemaDb::new_or_media().await else {
+            return;
+        };
+        let user = 1_930_778;
+        fixture
+            .db
+            .execute_unprepared(&format!(
+                "INSERT INTO users (id, username) VALUES ({user}, 'mac{user}')"
+            ))
+            .await
+            .unwrap();
+        let state = super::super::get_or_create_state(&fixture.db, user)
+            .await
+            .unwrap();
+        let away = current_sight(user, &state).await;
+        assert!(!away.on_page && !away.panel_open);
+        let valuable = "agent.merope.mood_floor";
+        assert!(super::super::gates::decide_ingest(valuable, &away).notify);
+
+        let on_the_app = |panel: bool| serde_json::json!({ "presence": { "pageVisible": true, "panelVisible": panel } });
+        remember_native_presence(user, "dev_sight", &on_the_app(true));
+        let looking = current_sight(user, &state).await;
+        assert!(looking.on_page && looking.panel_open);
+        let decision = super::super::gates::decide_ingest(valuable, &looking);
+        assert!(!decision.notify && decision.live, "{decision:?}");
+        // Speaking first stays quiet while her panel is open on the app.
+        assert!(crate::services::agent::consciousness::live_presence_panel_open(user));
+
+        remember_native_presence(user, "dev_sight", &on_the_app(false));
+        let here = current_sight(user, &state).await;
+        assert!(here.on_page && !here.panel_open);
+        assert!(super::super::gates::decide_ingest(valuable, &here).notify);
+        assert!(crate::services::agent::consciousness::present_users().contains(&user));
+
+        forget_native_presence(user, "dev_sight");
+        assert_eq!(current_sight(user, &state).await, away);
+        fixture.close().await;
     }
 
     #[test]
@@ -244,10 +272,10 @@ mod tests {
             .next()
             .unwrap();
         assert!(produce.contains("enqueue_speak_intent"));
-        assert!(!produce.contains("insert_proactive"));
+        assert!(!produce.contains("ledger::write("));
         assert!(!produce.contains("emit_speech_notification"));
         assert!(!produce.contains("direct_motion"));
-        assert!(redeem.contains("insert_proactive"));
+        assert!(redeem.contains("ledger::write("));
         assert!(redeem.contains("emit_speech_notification"));
         assert!(redeem.contains("emit_live_speech"));
         assert!(redeem.contains("direct_motion"));

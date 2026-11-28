@@ -4,9 +4,11 @@
 //! [`crate::services::tapp_store_package`]. This module owns DB source load,
 //! outbound HTTP, and status mapping.
 
-use super::prepared_package::{PreparedTappPackage, PreparedTappResources};
 use super::{TappManifest, WidgetTemplateContents, api_http_error};
 use crate::error::HttpError;
+use crate::services::tapp_packages::prepared_package::{
+    PreparedTappPackage, PreparedTappResources, contract_too_new_error,
+};
 use axum::http::StatusCode;
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use sea_orm::{DatabaseConnection, EntityTrait};
@@ -82,7 +84,7 @@ pub(crate) use crate::services::tapp_store_package::{
 fn with_store_cache_bust(url: &str) -> String {
     let token = format!(
         "{}{}",
-        chrono::Utc::now().timestamp_millis(),
+        crate::clock::now().timestamp_millis(),
         std::process::id()
     );
     append_store_cache_bust(url, &token)
@@ -214,10 +216,19 @@ pub(super) async fn fetch_from_store(
     })?;
 
     let manifest_bytes = read_store_body(manifest_resp, MAX_TAPP_MANIFEST_BYTES).await?;
+    // Before the strict parse, as uploads do: a package for a newer contract
+    // asks for a newer Myriad instead of failing as an unreadable manifest.
+    if let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&manifest_bytes)
+        && let Err(too_new) =
+            myriad_tapp_contract::contract_version::check_min_contract_version(&raw)
+    {
+        return Err(contract_too_new_error(too_new).into());
+    }
     let manifest: TappManifest = serde_json::from_slice(&manifest_bytes).map_err(|e| {
         tracing::error!(error = %e, "upstream fetch failed");
         api_http_error(StatusCode::BAD_GATEWAY, "Upstream fetch failed")
     })?;
+    myriad_tapp_rules::warn_older_category_name(&manifest_bytes, &manifest.id);
     // The manifest is authoritative even when the index omits permissions.
     super::store_policy::ensure_permissions_allowed(&manifest.permissions).await?;
     validate_store_manifest_category(app_info, &manifest)

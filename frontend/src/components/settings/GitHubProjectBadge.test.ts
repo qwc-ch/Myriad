@@ -6,7 +6,7 @@ describe('GitHubProjectBadge wiring', () => {
   it('puts both repo badges under the layered-rig tabs, and on Ollama docs', () => {
     const workbench = readFileSync(
       new URL(
-        '../../features/merope/anime25drig/Anime25DWorkbench.tsx',
+        '../../features/merope/workbench/RigImportPanel.tsx',
         import.meta.url,
       ),
       'utf8',
@@ -18,7 +18,7 @@ describe('GitHubProjectBadge wiring', () => {
     assert.match(workbench, /SEE_THROUGH_PROJECT_NAME/)
     assert.match(
       workbench,
-      /merope-character-home__credit[\s\S]*SEE_THROUGH_PROJECT_URL[\s\S]*ANIME25D_PROJECT_URL[\s\S]*PERSONA_UPSTREAM_THANKS/,
+      /merope-character-home__credit[\s\S]*SEE_THROUGH_PROJECT_URL[\s\S]*ANIME25D_PROJECT_URL[\s\S]*CREDITED_AUTHORS/,
     )
     assert.doesNotMatch(
       workbench,

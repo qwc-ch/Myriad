@@ -41,7 +41,6 @@
   "nav": {
     "home": "首页",
     "library": "资料库",
-    "reports": "平台报告",
     "config": "配置",
     "login": "登录",
     "backToHome": "返回主页",
@@ -63,8 +62,9 @@
     "book": "书籍",
     "showBook": "显示书籍",
     "expandFilters": "点击展开筛选",
-    "phantasi": "手帐",
-    "phantasiReading": "手帐",
+    "phantasi": "博客",
+    "phantasiReading": "博客",
+    "studio": "创作台",
     "agent": "Agent",
     "tapp": "Tapp 应用",
     "openTapp": "打开 Tapp 应用"
@@ -131,7 +131,7 @@
     "steps": {
       "nav": {
         "title": "导航",
-        "body": "切换首页、资料库、手帐、平台报告与 Tapp 应用。"
+        "body": "切换首页、资料库、博客、平台报告与 Tapp 应用。"
       },
       "home-grid": {
         "title": "宫格",
@@ -181,22 +181,6 @@
         "title": "控制面板",
         "body": "外观、动效与语言。可进入系统配置。可播放站内音乐。可切换「控制」与通知。"
       },
-      "journal-search": {
-        "title": "搜索",
-        "body": "输入关键词筛选当前内容。点击键盘图标查看快捷键。"
-      },
-      "journal-sources": {
-        "title": "订阅来源",
-        "body": "在这里浏览订阅或友邻来源，点击来源查看内容。"
-      },
-      "journal-articles": {
-        "title": "文章",
-        "body": "点击文章卡片进入阅读器。"
-      },
-      "journal-notes": {
-        "title": "笔记",
-        "body": "在这里浏览笔记，点击卡片打开。"
-      },
       "library-filters": {
         "title": "分类",
         "body": "按全部、游戏、视频、音乐、追番、追剧、书籍筛选。收起后再次点击资料库即可展开。"
@@ -216,22 +200,6 @@
       "library-canvas": {
         "title": "画布",
         "body": "缩放无限画布，或重置到中心。"
-      },
-      "reports-status": {
-        "title": "状态条",
-        "body": "轮播本页各平台与播放状态。"
-      },
-      "reports-play": {
-        "title": "播放",
-        "body": "按顺序播放已有报告。"
-      },
-      "reports-cards": {
-        "title": "平台卡",
-        "body": "每个平台一张。打开已有报告。"
-      },
-      "reports-cards-owner": {
-        "title": "平台卡",
-        "body": "每个平台一张。打开已有报告，或在此生成。"
       },
       "tapp-store-entry": {
         "title": "商店",
@@ -543,19 +511,15 @@
     "tappShortcut": "Tapp 快捷方式",
     "gamePresence": "米哈游游戏卡片",
     "visitorStats": "访客统计",
-    "phantasiFeatured": "手帐精选",
     "githubRepos": "GitHub 仓库",
     "githubReposField": "仓库",
     "githubReposFieldHint": "GitHub 地址或 owner/repo",
     "library": "资料库",
-    "dataReport": "平台报告",
     "multiPlatformAggregation": "多平台内容聚合",
-    "dualLayerAnalysis": "各平台画像与数据洞察",
     "libraryFeature": "游戏、影视、音乐收在一处",
-    "platformProfile": "平台画像与报告生成",
-    "phantasiReading": "手帐",
-    "phantasiDesc": "RSS 订阅管理",
-    "phantasiFeature": "多源聚合，AI 辅助",
+    "phantasiReading": "博客",
+    "phantasiDesc": "公开笔记",
+    "phantasiFeature": "文章与友链",
     "tappApps": "Tapp 应用",
     "tappDesc": "扩展应用",
     "tappFeature": "小组件、工具、扩展"
@@ -563,9 +527,9 @@
   "friendLinksWidget": {
     "siteCount": "{count} 个站点",
     "emptyTitle": "还没有友情链接",
-    "emptyDescription": "前往手帐添加",
+    "emptyDescription": "前往创作台添加",
     "loadFailed": "友情链接暂时不可用",
-    "openPhantasi": "在手帐中查看友情链接",
+    "openPhantasi": "在博客中查看友情链接",
     "visitSite": "访问 {name}",
     "samplePersonalBlog": "朋友的博客",
     "sampleLifeAndNotes": "生活与随笔",
@@ -667,8 +631,8 @@
     "emptyLibrary": "资料库为空，请先在配置页面获取平台数据",
     "loadFailed": "资料库没能加载。",
     "emptyCategory": "此分类暂无内容，试试切换其他分类",
-    "canvasPanHint": "拖动卡片或空白处移动 · 方向键平移 · + / - 缩放 · 0 复位",
-    "canvasPanHintMobile": "拖动卡片或空白处移动 · 右侧按钮缩放与复位",
+    "canvasPanHint": "拖动卡片或空白处移动 · 方向键平移 · + / - 或 Ctrl/⌘+滚轮缩放 · 0 复位",
+    "canvasPanHintMobile": "拖动卡片或空白处移动 · 双指缩放 · 右侧按钮缩放与复位",
     "canvasDismissHint": "本次会话不再显示操作提示",
     "canvasResetView": "回到中心",
     "canvasZoomIn": "放大画布",
@@ -692,10 +656,21 @@
     "statusOnHold": "搁置",
     "statusDropped": "抛弃"
   },
-  "reports": {
-    "title": "数据报告"
-  },
   "agentPanel": {
+    "away": {
+      "toWork": "改用办事模式",
+      "elsewhere": "她住在「{name}」上，在那台 Mac 上和她说话。这里的办事模式照常能用：那是不带她的普通助手。",
+      "elsewhereUnknown": "她住在另一台设备上，在那里和她说话。这里的办事模式照常能用：那是不带她的普通助手。",
+      "moving": "她正在搬家：搬完或取消之前哪一端都没有她。",
+      "vacant": "她现在不在这个站点上。",
+      "movedOut": "她已经从这个站点搬走了。",
+      "member": "她现在不在这个站点上。",
+      "mindElsewhere": "她现在在「{name}」那边。",
+      "mindElsewhereUnknown": "她现在在你的另一台设备上。",
+      "mindElsewhereLeave": "她现在在「{name}」那边，在这里说的话她在那边看得到。",
+      "mindElsewhereLeaveUnknown": "她现在在你的另一台设备上，在这里说的话她在那边看得到。",
+      "mindBack": "她刚回到这里，正在接上另一台设备那边写下的内容，一会儿就好。"
+    },
     "status": {
       "idle": "待命",
       "listening": "在听",
@@ -715,10 +690,9 @@
       "routes": {
         "home": "首页",
         "library": "库",
-        "phantasi": "资讯",
-        "reports": "报告",
         "config": "设置",
         "tapp": "Tapp",
+        "studio": "创作台",
         "other": "这一页"
       }
     },
@@ -734,19 +708,36 @@
       "translateSelection": "把这段翻译成中文：“{text}”"
     },
     "inputPlaceholder": "问点什么…",
+    "residentPlaceholder": "说说这篇要怎么改…",
     "chatPlaceholder": "跟它说…",
     "mode": {
-      "label": "模式",
-      "work": "做事",
-      "chat": "聊天",
-      "shortcut": "Tab"
+      "work": "做事"
+    },
+    "pieces": {
+      "title": "交出去的事",
+      "label": "第 {number} 件：{asked}",
+      "kicker": "做",
+      "doing": "在办",
+      "confirming": "等你确认",
+      "waiting": "等你回答",
+      "done": "办完了",
+      "stopped": "已停下",
+      "failed": "没办成",
+      "stop": "停下这件",
+      "answer": "回答",
+      "answerPlaceholder": "回答这一件",
+      "backToHer": "回到对话"
     },
     "intention": {
       "kicker": "我注意到一件事",
       "accept": "交给你",
       "continue": "继续处理",
       "dismiss": "不用",
-      "failed": "刚才没有处理成功，请再试一次。"
+      "failed": "刚才没有处理成功，请再试一次。",
+      "onMac": "在你的 Mac 上办",
+      "sentToMac": "已交给你的 Mac 去办",
+      "macUnavailable": "你的 Mac 没连着，或没在那台 Mac 上打开「允许站点让这台 Mac 办事」。",
+      "macBusy": "Mac 正在办别的，等它办完再交给它。"
     },
     "workOffer": {
       "kicker": "做事",
@@ -758,6 +749,12 @@
       "kicker": "心情"
     },
     "send": "发送",
+    "search": {
+      "label": "站内搜索",
+      "placeholder": "搜索站内内容…",
+      "posts": "文章",
+      "library": "收藏库"
+    },
     "attach": {
       "kind": "附件",
       "add": "添加附件",
@@ -768,15 +765,30 @@
       "fallback": "附上了 {names}"
     },
     "expand": "展开对话",
+    "collapse": "收起对话",
+    "confirm": {
+      "run": "要执行「{name}」吗？",
+      "saveNote": "把这些改动存进「{title}」？",
+      "untitled": "未命名笔记",
+      "yes": "确认",
+      "no": "不用了",
+      "before": "原文",
+      "after": "改为",
+      "title": "标题",
+      "topic": "分类",
+      "body": "正文",
+      "empty": "（空）",
+      "more": "还有 {count} 处改动，确认后一并保存",
+      "noChange": "这次保存不会改动内容",
+      "details": "查看具体参数"
+    },
     "accessDenied": "没有权限执行这次操作。",
     "answerFailed": "回答失败：{error}",
-    "askArael": "问 Agent",
     "cancelFailed": "没能取消这个任务。",
     "errorWithDetail": "出错了：{error}",
     "executionFailed": "执行失败",
     "failReason": "失败原因: {reason}",
     "interrupted": "已中断",
-    "loginRequiredHint": "登录后即可与 Agent 对话。游客模式仅可浏览。",
     "requestTimeout": "请求超时或已中断",
     "streamError": "无法读取响应流",
     "taskCompleted": "任务已完成",
@@ -789,8 +801,36 @@
     "confirmRemoveSession": "删掉这段对话？",
     "copy": "复制",
     "copied": "好了",
+    "typing": "正在输入…",
     "retry": "再试一次",
     "zoomImage": "看大图",
+    "saidOn": "在「{name}」上",
+    "saidOnUnknown": "在你的另一台设备上",
+    "leftRead": "已读",
+    "reacted": "给这句点了 {emoji}",
+    "pictures": "（发了 {count} 张图）",
+    "forgetLine": "忘掉",
+    "confirmForgetLine": "她会忘掉这句话和由它记下的事；同步着的话，两端都会删掉。",
+    "card": {
+      "moved": "这张卡已更新，在下面",
+      "chose": "选了「{label}」",
+      "answered": "已经回答过了",
+      "failed": "没送出去，再试一次",
+      "closed": "这张卡已经结束了",
+      "stale": "卡刚更新过，这是最新的",
+      "because": "依据第 {n} 条",
+      "view": "看法",
+      "states": {
+        "working": "进行中",
+        "waiting_owner": "等你决定",
+        "finished": "已完成",
+        "stuck": "卡住了",
+        "waiting_checks": "等检查跑完",
+        "waiting_program": "等别的程序",
+        "waiting_session": "等着回报",
+        "quiet": "很久没动静"
+      }
+    },
     "closeImage": "关掉",
     "newSession": "换个话题",
     "stop": "停下",
@@ -840,7 +880,15 @@
       "refreshDesc": "重新拉取列表",
       "enableTask": "开启或关闭「{name}」",
       "memoryContent": "内容",
-      "confirmRemoveMemory": "删除这条记忆？删掉后它不会再按这条来行事",
+      "confirmRemoveMemory": "删除这条记忆？它以前的版本、它来自的原话（那几句对话，或那一天的聊天）会一起删掉，删了就找不回来",
+      "confirmMemory": "确认",
+      "confirmMemoryHint": "以后办事按这条来",
+      "memoryScopes": { "her": "她自己的", "person": "关于别人的", "group": "群里的" },
+      "memoryCategories": { "experience": "她的经历", "view": "她的看法", "day": "她的日子", "chat": "聊天里记下的", "note": "这几天聊到的", "event": "发生的事", "lookup": "查到的", "import": "导入", "playing": "在玩什么", "game": "一起玩过", "bit": "梗", "thread": "心里挂着的事", "work": "工作经验", "done": "帮对方办过的事", "tried": "还在试的办事经验", "stranger": "外人小笔记", "learned": "群里记下的", "self": "这阵子的她", "corrected": "说错被纠正", "question": "想弄明白的事", "other": "其他" },
+      "memoryOwnerHer": "她自己",
+      "memoryOwnerUser": "用户 {id}",
+      "memoryOwnerGroup": "{platform} 群 {id}",
+      "memoryAbout": "关于 {name}",
       "taskName": "名称",
       "taskAction": "要做的事",
       "taskActionHint": "到点时交给它执行的那句话，跟你平时吩咐它一样",
@@ -880,6 +928,40 @@
       "did": {
         "navigate": "刚跳了一次页面",
         "phantasi_open_article": "刚打开了一篇文章"
+      }
+    },
+    "herTime": {
+      "listening": "在听《{title}》",
+      "reading": "在读《{title}》",
+      "join": "一起听",
+      "together": "一起在听",
+      "daydream": "在发呆",
+      "wander_the_site": "在站里闲逛",
+      "reread_old_chats": "在翻以前的聊天"
+    },
+    "her": {
+      "title": "她最近",
+      "lately": "最近在做的",
+      "wants": "她想要的",
+      "puzzles": "她出的汤",
+      "play": "来一局",
+      "playedByYou": "你玩过了",
+      "playedCount": "{played} 人玩过，{solved} 人猜中",
+      "unplayed": "还没人玩过",
+      "empty": "她最近还没做什么",
+      "loadFailed": "没能看到她最近在做什么",
+      "askToPlay": "来玩你出的这道汤：{surface}",
+      "foundOut": "查了：{title}",
+      "kinds": {
+        "song": "听了 {title}",
+        "note": "读了 {title}",
+        "chapter": "读了 {title}"
+      },
+      "reactions": {
+        "moved": "被打动了",
+        "liked": "喜欢",
+        "fine": "还行",
+        "not_for_me": "不合口味"
       }
     }
   },
@@ -1061,7 +1143,6 @@
       "portraitEditFailed": "按对话调整失败，请重试",
       "portraitEditNeedsNotes": "先说要改的地方，再交给模型调整这张图。",
       "portraitGenerateFailed": "主立绘生成失败，请重试",
-      "imageProviderInvalidResponse": "图片源返回了无法解析的结果。",
       "portraitLoadFailed": "读取主立绘失败",
       "portraitFinish": "下一步：让她动起来"
     }
@@ -1346,6 +1427,21 @@
     "feishuUnpair": "解除",
     "feishuUnpairConfirm": "解除后这个飞书号不能再驱动你的 Agent。确定解除？",
     "feishuUnpairFailed": "飞书配对没能解除。",
+    "onebotPairingTitle": "OneBot 办事",
+    "onebotPairingHint": "生成一次性配对码，发到已接入 SnowLuma 的 QQ 号私聊。这不是 QQ 登录。",
+    "onebotPairingLoadFailed": "OneBot 配对状态没能加载。",
+    "onebotPairingIssueFailed": "配对码没能生成。",
+    "onebotPairingCopyFailed": "配对码没能复制。",
+    "onebotPairingGenerateHint": "还没配对。生成码后发到那个 QQ 号。",
+    "onebotPairingSendCode": "把这串码发到那个 QQ 号的私聊。",
+    "onebotGenerateCode": "生成配对码",
+    "onebotRefreshCode": "重新生成",
+    "onebotCopyCode": "复制",
+    "onebotPaired": "已配对",
+    "onebotNotPaired": "未配对",
+    "onebotUnpair": "解除",
+    "onebotUnpairConfirm": "解除后这个 QQ 号不能再驱动你的 Agent。确定解除？",
+    "onebotUnpairFailed": "OneBot 配对没能解除。",
     "pairingExpiresAt": "有效至 {time}",
     "pairingExpired": "配对码已过期，请重新生成。",
     "pairingOpenBot": "打开机器人",
@@ -1365,6 +1461,10 @@
     "canPlace": "可以放置",
     "prevPage": "上一页",
     "nextPage": "下一页",
+    "pagerLabel": "切换内容",
+    "goToPage": "第 {page} 页，共 {total} 页",
+    "pauseRotation": "暂停自动切换",
+    "resumeRotation": "继续自动切换",
     "widgetSettings": "小组件设置",
     "longPressToEdit": "长按小组件进行设置",
     "createSticker": "创建贴纸"
@@ -1403,70 +1503,22 @@
       "AWSL",
       "爷青回",
       "泪目"
-    ]
-  },
-  "reportsPage": {
-    "neteaseMusic": "网易云",
-    "bilibili": "Bilibili",
-    "steam": "Steam",
-    "github": "GitHub",
-    "casualPlayer": "休闲玩家",
-    "core": "核心",
-    "active": "活跃",
+    ],
     "library": "资料库",
     "playtime": "游玩时长",
     "commits": "提交",
     "repos": "仓库",
-    "stars": "Star",
     "fans": "粉丝",
     "lists": "歌单",
-    "noPlatformReports": "没有可用的平台报告",
-    "allPlaybackComplete": "所有平台播放完毕",
-    "getTokenFailed": "获取安全令牌失败",
-    "refreshingReport": "正在刷新 {platform} 报告...",
-    "reportRefreshSuccess": "{platform} 报告刷新成功！",
-    "reportRefreshNoData": "报告刷新完成，但未找到更新数据",
-    "refreshReportFailed": "刷新 {platform} 报告失败",
-    "adminOnlyGenerate": "仅管理员可生成报告",
-    "generateFailed": "生成失败",
-    "generateFailedRetry": "生成失败,请稍后重试",
-    "generateNeedData": "该平台还没有可用数据。请先成功抓取后再生成报告。",
-    "generateEmptySummary": "平台数据太少，无法生成报告。请先同步更多内容。",
-    "close": "关闭",
-    "aiSummary": "AI 总结",
-    "noEnabledPlatforms": "还没有启用任何数据平台",
-    "noEnabledPlatformsDesc": "请先在设置中开启至少一个数据平台，报告页才会显示对应的平台卡片。",
-    "platformReport": "平台报告",
-    "stagePlaying": "舞台模式播放中",
-    "stagePaused": "舞台已暂停",
-    "heroStage": "Stage",
-    "tipNoReports": "还没有报告",
-    "tipNoReportsSub": "先生成一份平台报告",
-    "playAllReports": "播放所有平台报告",
-    "refreshing": "正在刷新...",
-    "refreshCurrentReport": "刷新当前报告",
-    "continuePlay": "继续播放",
-    "pause": "暂停",
-    "closeStage": "关闭舞台",
-    "clickToGenerate": "点击生成",
-    "noReport": "无报告",
-    "anime": "追番",
-    "tvSeries": "追剧",
-    "video": "视频",
-    "game": "游戏",
-    "music": "音乐",
-    "content": "内容",
-    "dataEcho": "数据回响",
-    "deepInsight": "深度洞察",
-    "unknownPlatform": "未知平台",
-    "generate": "生成",
     "tenThousandSuffix": "万",
     "bangumiDone": "看过",
     "bangumiDoing": "在看",
     "bangumiWish": "想看",
     "malDone": "完成",
     "malDoing": "在看",
-    "malWish": "计划"
+    "malWish": "计划",
+    "generateNeedData": "该平台还没有可用数据。请先成功抓取后再生成报告。",
+    "generateEmptySummary": "平台数据太少，无法生成报告。请先同步更多内容。"
   },
   "dataManagement": {
     "fetchResult": {
@@ -1510,6 +1562,8 @@
     "clearCache": "清除缓存",
     "dataManagementTitle": "数据管理",
     "dataManagementDesc": "管理平台数据和智能过滤缓存",
+    "platformReport": "平台报告",
+    "platformReportDesc": "用已有数据生成这个平台的报告",
     "rawData": "原始数据",
     "noData": "暂无数据",
     "smartFilter": "智能过滤",
@@ -1658,7 +1712,7 @@
   },
   "platformCard": {
     "clickToSocial": "打开社交主页",
-    "clickToReport": "进入报告页",
+    "clickToReport": "播放报告",
     "settingsTitle": "点击行为",
     "longPressHint": "长按设置"
   },
@@ -1754,6 +1808,115 @@
     "ytViews": "观看",
     "ytVideos": "视频",
     "ytEmptyChannel": "公开频道已绑定，暂无上传视频"
+  },
+  "reportStage": {
+    "title": "报告舞台",
+    "play": "播放",
+    "pause": "暂停",
+    "replay": "重播",
+    "playAll": "连播全部平台",
+    "playAllOn": "连播中",
+    "chapterOf": "第 {current} 幕 / 共 {total} 幕",
+    "echo": "数据回响",
+    "insight": "深度洞察",
+    "empty": "这个平台还没有报告",
+    "generate": "生成报告",
+    "regenerate": "重新生成",
+    "generating": "正在生成…",
+    "generateFailed": "报告没生成出来",
+    "generated": "{platform} 的报告已更新",
+    "finished": "播完了",
+    "nextLine": "点一下看下一句",
+    "playWork": "播放《{title}》",
+    "openWork": "在原站打开《{title}》",
+    "platforms": "平台",
+    "styleStale": "风格改过了，重新生成才会用上",
+    "settings": "报告设置",
+    "expiryEnabled": "启用报告过期",
+    "expiryEnabledDesc": "关闭后已有和新生成的报告均不会因过期而隐藏",
+    "autoRegenerate": "过期后自动重新生成",
+    "autoRegenerateDesc": "访问过期的平台报告时先显示旧内容，并在后台重新生成",
+    "expiryDays": "过期时间",
+    "expiryDaysUnit": "天",
+    "expiryDaysHint": "可设置 1–365 天，新生成的报告将使用此有效期",
+    "settingsSaved": "报告设置已保存",
+    "settingsLoadFailed": "加载报告设置失败",
+    "settingsSaveFailed": "报告设置没能保存。",
+    "style": "报告风格",
+    "styleHint": "只管文字怎么写：谁在说、语气、长短、幕的先后。改了以后要重新生成才会用上。",
+    "styleCurrent": "使用中",
+    "styleUse": "使用",
+    "styleNew": "新建风格",
+    "styleEdit": "编辑",
+    "styleCopy": "复制",
+    "styleDelete": "删除",
+    "styleDeleteConfirm": "再点一次删除",
+    "styleSaved": "风格已保存",
+    "styleSaveFailed": "风格没能保存",
+    "styleDeleted": "已删除「{name}」",
+    "styleSwitched": "已改用「{name}」，重新生成后生效",
+    "styleLoadFailed": "风格没能读出来",
+    "styleName": "名字",
+    "styleVoice": "谁在说",
+    "voiceNarrator": "旁观者",
+    "voiceOwner": "站长自己",
+    "styleLength": "长短",
+    "lengthShort": "短",
+    "lengthStandard": "适中",
+    "lengthLong": "长",
+    "styleChapters": "分几幕、谁先谁后",
+    "styleChaptersHint": "至少留一幕，用箭头调顺序",
+    "moveUp": "上移",
+    "moveDown": "下移",
+    "styleTone": "语气",
+    "styleTonePlaceholder": "比如：平静一点，不用感叹号",
+    "styleAvoid": "不想出现的说法",
+    "styleAvoidHint": "一行一条",
+    "styleSample": "示例段落",
+    "styleSampleHint": "只学节奏，不会照抄",
+    "styleTry": "试写一幕",
+    "styleTrying": "正在试写…",
+    "styleTryHint": "按当前平台写一幕看看，不保存，会用一次模型额度",
+    "styleTryResult": "试写结果",
+    "styleSave": "保存",
+    "styleCancel": "取消",
+    "copyOf": "{name} 副本",
+    "styleLimit": "自定义风格最多 {n} 套",
+    "charCount": "{n}/{max}",
+    "builtinStyles": {
+      "default": {
+        "name": "默认",
+        "desc": "按各平台原来的口味写"
+      },
+      "plain": {
+        "name": "平实",
+        "desc": "像展签一样平实，不开玩笑"
+      },
+      "diary": {
+        "name": "自述",
+        "desc": "站长用第一人称给来访者留的一段话"
+      },
+      "sketch": {
+        "name": "速写",
+        "desc": "短句速写，一句一个点，带点调侃"
+      }
+    },
+    "chapters": {
+      "portrait": "画像",
+      "taste": "口味",
+      "rhythm": "节奏",
+      "highlight": "高光",
+      "contrast": "反差",
+      "closing": "尾声"
+    },
+    "chapterMeanings": {
+      "portrait": "一笔画出这是谁",
+      "taste": "喜欢什么，说出真名",
+      "rhythm": "多常、多深、多久",
+      "highlight": "最突出的那一件",
+      "contrast": "和其他不搭的地方",
+      "closing": "一句短短的收尾，不复述"
+    }
   },
   "socialNetworkWidget": {
     "fillPlatformName": "请填写平台名称",

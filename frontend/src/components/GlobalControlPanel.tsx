@@ -16,18 +16,19 @@ import { useNavigate } from 'react-router-dom'
 import { useAnimationPreference } from '../contexts/AnimationPreferenceContext'
 import { useAuth } from '../contexts/AuthContext'
 import { useI18n } from '../contexts/I18nContext'
-import { resetMeropeState } from '../features/merope/meropeAffectState'
+import { figureChannel } from '../features/merope/figureChannel'
 import { setForegroundSurface } from '../features/merope/perception/surface'
 import { useIdleEffect } from '../hooks/animation'
-import { useAnimationLevel } from '../hooks/useAnimationLevel'
 
+import { useAnimationLevel } from '../hooks/useAnimationLevel'
 import { useMusicPlayer } from '../hooks/useMusicPlayer'
 import { usePerformanceProfile } from '../hooks/usePerformanceProfile'
 import { usePublicUiConfig } from '../hooks/usePublicUiConfig'
-import { useThemePreference } from '../hooks/useThemePreference'
 
+import { useThemePreference } from '../hooks/useThemePreference'
 import { useVisibleState } from '../hooks/useVisibleState'
 import { useWallpaper } from '../hooks/useWallpaper'
+import { isFullPageSitePath } from '../services/agent/navigateTarget'
 import { getDynamicContentProvider } from '../services/DynamicContentProvider'
 import { useBackgroundResidents } from '../tapp/runtime/backgroundResidentStore'
 import { emitAppEvent } from '../utils/appEvents'
@@ -97,7 +98,7 @@ const GlobalControlPanel: React.FC = () => {
   }, [], { priority: 'low' })
   const { user } = useAuth()
   useLayoutEffect(() => {
-    resetMeropeState()
+    figureChannel.resetState()
   }, [user?.id])
   const { locale, setLocale, t, format } = useI18n()
   const backgroundResidents = useBackgroundResidents()
@@ -372,6 +373,10 @@ const GlobalControlPanel: React.FC = () => {
       const wasArmed = historyArmedRef.current
       historyArmedRef.current = false
       collapsePanel()
+      if (isFullPageSitePath(path)) {
+        window.location.assign(path)
+        return
+      }
       navigate(path, { replace: wasArmed })
     },
     [collapsePanel, navigate],
@@ -578,6 +583,20 @@ const GlobalControlPanel: React.FC = () => {
               if (isHoverCapablePointer(e.pointerType)) setIsHovering(true)
             }}
             onPointerLeave={() => setIsHovering(false)}
+            onClick={(event) => {
+              // 收起时内容条只占胶囊中间一截，四周内边距也要能点开。
+              // 只认直接点在胶囊本身上的：子元素各有处理，展开后的面板也不归这里。
+              if (event.target !== event.currentTarget || isExpandedRef.current) {
+                return
+              }
+              handleTogglePanel(
+                islandPanelTabForClick({
+                  affordance: 'control',
+                  carouselType: currentContent?.type,
+                  viewport: navLayout,
+                }),
+              )
+            }}
           >
             {hasValidContent && currentContent && (
               <div
@@ -769,7 +788,7 @@ const GlobalControlPanel: React.FC = () => {
                         onNavigate={handleNavigateFromPanel}
                         onOpenAgentManage={handleOpenAgentManage}
                         browserNotificationsEnabled={
-                          notificationPreferences.delivery.browser
+                          !!user && notificationPreferences.delivery.browser
                         }
                       />
                     </Suspense>

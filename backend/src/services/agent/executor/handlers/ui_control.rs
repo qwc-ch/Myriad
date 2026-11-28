@@ -249,7 +249,7 @@ Return JSON:
         user_intent = user_intent,
     );
 
-    let ai_result = analyzer.analyze(&prompt).await.map_err(|error| {
+    let ai_result = analyzer.text(&prompt).await.map_err(|error| {
         tracing::error!(%error, "UI analysis failed");
         classify_outbound_fetch("UI analysis failed", &error.to_string())
     })?;
@@ -315,7 +315,7 @@ async fn execute_tapp_interact(
             "type": "agent_interaction",
             "tappId": tapp_id,
             "interactionId": interaction_id,
-            "timestamp": chrono::Utc::now().timestamp_millis()
+            "timestamp": crate::clock::now().timestamp_millis()
         }
     }))
 }
@@ -920,7 +920,7 @@ async fn execute_tapp_windows_query(
             "type": "query_windows",
             "action": "getWindowState",
             "includeUiAnalysis": include_ui,
-            "timestamp": chrono::Utc::now().timestamp_millis()
+            "timestamp": crate::clock::now().timestamp_millis()
         }
     }))
 }
@@ -978,7 +978,7 @@ async fn execute_tapp_window_open(
             "tappId": tapp.tapp_id,
             "position": position,
             "size": size,
-            "timestamp": chrono::Utc::now().timestamp_millis()
+            "timestamp": crate::clock::now().timestamp_millis()
         }
     }))
 }
@@ -999,7 +999,7 @@ async fn execute_tapp_window_close(
         "frontendAction": {
             "type": "close_window",
             "target": close_target,
-            "timestamp": chrono::Utc::now().timestamp_millis()
+            "timestamp": crate::clock::now().timestamp_millis()
         }
     }))
 }
@@ -1041,7 +1041,7 @@ async fn execute_tapp_window_focus(
         "frontendAction": {
             "type": "focus_window",
             "target": focus_target,
-            "timestamp": chrono::Utc::now().timestamp_millis()
+            "timestamp": crate::clock::now().timestamp_millis()
         }
     }))
 }
@@ -1075,7 +1075,7 @@ async fn execute_router_navigate(params: &HashMap<String, Value>) -> Result<Valu
             "query": query_params,
             "fullPath": full_path,
             "replace": replace,
-            "timestamp": chrono::Utc::now().timestamp_millis()
+            "timestamp": crate::clock::now().timestamp_millis()
         }
     }))
 }
@@ -1095,7 +1095,7 @@ async fn execute_page_interact(params: &HashMap<String, Value>) -> Result<Value,
         "type": "page_interact",
         "action": action,
         "target": target,
-        "timestamp": chrono::Utc::now().timestamp_millis()
+        "timestamp": crate::clock::now().timestamp_millis()
     });
     if let Some(value) = params.get("value") {
         frontend_action["value"] = value.clone();
@@ -1122,6 +1122,17 @@ async fn execute_page_understand(
 ) -> Result<Value, String> {
     let page_context = page_understand_context(params);
     let query = page_understand_query(params);
+    // The editor's DOM is chrome around a blog document; analysing it says nothing about the note.
+    if let Some(meta) = params
+        .get("context")
+        .map(|context| &context["metadata"])
+        .filter(|meta| meta["surface"].as_str() == Some("note_editor"))
+    {
+        return Err(match meta["noteDocId"].as_i64().filter(|id| *id > 0) {
+            Some(id) => format!("This page is the blog note editor. Read the note with blog.note (docId {id}) and edit it with blog.note.update"),
+            None => "This blog note has not been saved to the cloud yet; wait for autosave and try again".into(),
+        });
+    }
 
     if let Some(analyzer) = ctx.ai_analyzer {
         let context_str = serde_json::to_string_pretty(&page_context).unwrap_or_default();
@@ -1146,7 +1157,7 @@ async fn execute_page_understand(
             truncated_context, query
         );
 
-        let result = analyzer.analyze(&prompt).await.map_err(|error| {
+        let result = analyzer.text(&prompt).await.map_err(|error| {
             tracing::error!(%error, "UI analysis failed");
             classify_outbound_fetch("UI analysis failed", &error.to_string())
         })?;
@@ -1212,7 +1223,7 @@ async fn execute_router_state(params: &HashMap<String, Value>) -> Result<Value, 
         "context": context,
         "breadcrumb": breadcrumb,
         "canGoBack": router_can_go_back(current_path),
-        "timestamp": chrono::Utc::now().to_rfc3339()
+        "timestamp": crate::clock::now().to_rfc3339()
     }))
 }
 
@@ -1226,7 +1237,7 @@ async fn execute_music_control(params: &HashMap<String, Value>) -> Result<Value,
     let volume = params.get("volume").and_then(|v| v.as_f64());
     let position = params.get("position").and_then(|v| v.as_f64());
     let normalized = normalize_music_control(action, volume, position)?;
-    let timestamp = chrono::Utc::now().timestamp_millis();
+    let timestamp = crate::clock::now().timestamp_millis();
 
     let mut frontend_action = json!({
         "type": "music_control",
@@ -1247,7 +1258,7 @@ async fn execute_music_control(params: &HashMap<String, Value>) -> Result<Value,
 
 /// 获取音乐播放器状态（请求里带了快照就回快照，否则只发 frontendAction）
 async fn execute_music_status(params: &HashMap<String, Value>) -> Result<Value, String> {
-    let timestamp = chrono::Utc::now().timestamp_millis();
+    let timestamp = crate::clock::now().timestamp_millis();
     let mut body = json!({
         "frontendAction": {
             "type": "music_get_status",
@@ -1295,7 +1306,7 @@ async fn execute_music_playlist(params: &HashMap<String, Value>) -> Result<Value
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
 
-    let timestamp = chrono::Utc::now().timestamp_millis();
+    let timestamp = crate::clock::now().timestamp_millis();
 
     tracing::info!(
         playlist_id = %playlist_id,
@@ -1339,6 +1350,19 @@ async fn execute_page_content(
         .and_then(|v| v.as_str())
         .unwrap_or_else(|| detect_page_type(current_path));
     let context = params.get("context").cloned().unwrap_or(json!({}));
+
+    // In the note editor the page is a blog document, and the editor's DOM is only chrome:
+    // read the document itself, with the revision a later blog.note.update needs.
+    if context["metadata"]["surface"].as_str() == Some("note_editor") {
+        let Some(doc_id) = context["metadata"]["noteDocId"]
+            .as_i64()
+            .filter(|id| *id > 0)
+        else {
+            return Err("This blog note has not been saved to the cloud yet; wait for autosave and try again".into());
+        };
+        let note = HashMap::from([("docId".to_string(), json!(doc_id))]);
+        return super::blog::execute("blog.note", &note, ctx).await;
+    }
 
     if let Some(snapshot) = context
         .get("content")
@@ -1415,7 +1439,6 @@ async fn execute_page_content(
             platform_params.insert("platform".into(), json!(platform));
             super::data_read::execute("platform.read", &platform_params, ctx).await
         }
-        "report" => super::data_read::execute("report.list", params, ctx).await,
         "library" => super::data_read::execute("stats.overview", params, ctx).await,
         _ => Err("Unable to read page content".to_string()),
     }

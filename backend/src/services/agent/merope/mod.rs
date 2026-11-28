@@ -1,47 +1,119 @@
 //! Merope: site persona, per-addressee state, hidden proactive speech.
 
+pub mod api;
 mod appraisal;
-pub mod chat_remember;
-pub mod curiosity;
-pub mod gates;
-pub mod ingest;
-pub(crate) mod inner;
-pub mod life;
-pub mod motion;
-pub mod motion_local;
-pub mod motion_preview;
-pub mod onboarding_ai;
-pub mod onboarding_prompts;
-pub mod outfit_overlay;
+mod asked;
+pub(in crate::services::agent) mod background;
+pub(in crate::services::agent) mod bits;
+mod call;
+pub(crate) mod cards;
+pub(in crate::services::agent) mod chat_days;
+pub(in crate::services::agent) mod chat_lines;
+pub(in crate::services::agent) mod chat_near;
+pub mod clock;
+pub(in crate::services::agent) mod chat_remember;
+pub(crate) mod chat_typing;
+pub(in crate::services::agent) mod curiosity;
+pub(in crate::services::agent) mod doing;
+pub mod draft;
+pub(in crate::services::agent) mod explore;
+pub(in crate::services::agent) mod gates;
+pub mod group;
+pub(in crate::services::agent) mod heard;
+pub(in crate::services::agent) mod hearing;
+pub(in crate::services::agent) mod ingest;
+pub(in crate::services::agent) mod inner;
+pub(in crate::services::agent) mod joining;
+pub(in crate::services::agent) mod jargon;
+pub(in crate::services::agent) mod kept;
+pub(in crate::services::agent) mod left_alone;
+mod library;
+pub(in crate::services::agent) mod life;
+pub mod lifecycle;
+mod likeness;
+mod making;
+pub(in crate::services::agent) mod making_sense;
+pub(in crate::services::agent) mod memes;
+#[cfg(test)]
+mod memory_bench;
+#[cfg(test)]
+mod size_guard_tests;
+pub(in crate::services::agent) mod memory_jobs;
+pub(crate) mod memory_nodes;
+pub(in crate::services::agent) mod motion;
+pub(in crate::services::agent) mod motion_preview;
+pub(in crate::services::agent) mod nodes;
+pub(in crate::services::agent) mod observe;
+mod on_mind;
+pub(in crate::services::agent) mod onboarding_ai;
+mod other_groups;
+pub(in crate::services::agent) mod others;
+mod outfit_overlay;
+mod pace;
+pub(crate) mod past;
+pub(in crate::services::agent) mod playing;
 mod priming;
-pub mod report_dna;
-pub mod self_state;
-pub mod speaking_prompts;
-pub mod state;
-pub mod store;
-pub mod wander;
+pub(in crate::services::agent) mod reach;
+pub(in crate::services::agent) mod recognizing;
+pub(in crate::services::agent) mod remembering;
+pub(in crate::services::agent) mod report_dna;
+pub(in crate::services::agent) mod seeing;
+pub(in crate::services::agent) mod self_state;
+pub(in crate::services::agent) mod self_story;
+mod senses;
+pub(in crate::services::agent) mod serial;
+pub(crate) mod sessions;
+pub(in crate::services::agent) mod sharing;
+pub(in crate::services::agent) mod sore;
+pub(in crate::services::agent) mod soup;
+mod sources;
+mod speaking_context;
+mod speaking_prompts;
+pub(in crate::services::agent) mod stage;
+pub mod standing;
+pub(in crate::services::agent) mod state;
+pub(in crate::services::agent) mod stickers;
+pub(in crate::services::agent) mod store;
+pub(in crate::services::agent) mod strangers;
+pub(in crate::services::agent) mod threads;
+pub(in crate::services::agent) mod timing;
+pub(in crate::services::agent) mod touch;
+mod undertone;
+mod upkeep;
+pub(in crate::services::agent) mod views;
+mod vitals;
+pub(in crate::services::agent) mod wander;
+mod wants;
 
-pub use chat_remember::spawn_chat_remember;
+pub use chat_remember::enqueue_chat_remember;
 pub use curiosity::spawn_curiosity;
 pub use ingest::{
-    allow_existing_notify, is_enabled, spawn as spawn_ingest, spawn_diary, spawn_presence,
+    allow_existing_notify, is_enabled, spawn as spawn_ingest, spawn_presence,
     tick_speak_intents,
 };
+/// How many of her answers of each kind were cut off at their output limit.
+pub(crate) use asked::counts as not_to_keep_counts;
+pub(in crate::services::agent) use asked::{anything as asked_anything, to_keep};
+pub(crate) use call::cut_off as answers_cut_off;
+pub(crate) use remembering::counts as remembering_counts;
+pub(crate) use ingest::{InPerson, Told, in_person, spawn_told};
+#[cfg(test)]
+pub(crate) use ingest::apply_task_mood;
 pub use motion::{
     MotionContext, MotionPhase, PerformanceDirective, direct_motion, local_directive,
     refine_motion, resolve_round_motion_style,
 };
-pub use myriad_merope::RigStateSummary;
 pub use outfit_overlay::{apply_model_wear_directive, chat_wardrobe_section, overlay_outfit_id};
 pub use store::{
-    JsonDocumentUpdate, PersonaContractUpdate, PortraitUpdate, acquire_avatar_generation,
-    acquire_portrait_generation, avatar_generation_is_pending, clear_persona_on,
+    AffectChange, JsonDocumentUpdate, PersonaContractUpdate, PortraitGenerationUpdate,
+    PortraitUpdate, acquire_avatar_generation, acquire_portrait_generation,
+    avatar_generation_is_pending, clear_persona_on, clear_sealed_on,
     complete_avatar_generation, complete_portrait_generation, credit_music_listening,
-    generation_inputs_changed, get_or_create_state, get_persona, get_persona_on, insert_diary,
-    insert_proactive, latest_diary, list_diary_from_sources, normalize_persona_fields,
-    portrait_generation_is_pending, promote_activity, recent_proactive, release_avatar_generation,
-    release_portrait_generation, rewrite_persona_media_urls, set_activity, set_dnd_schedule,
-    set_do_not_disturb, sticker_avatar_asset_id, update_affect, upsert_persona_on,
+    get_or_create_state, get_persona, get_persona_on, insert_diary, latest_diary,
+    list_diary_from_sources, portrait_generation_is_pending, promote_activity,
+    release_avatar_generation, release_portrait_generation, retire_her_on, rewrite_persona_media_urls,
+    set_activity, set_dnd_schedule, set_do_not_disturb, sticker_avatar_asset_id, update_affect,
+    upsert_persona_on,
 };
 
 /// Logged-in users only. Guests use negative ids; heartbeat is `SYSTEM_USER_ID` (0).
@@ -71,15 +143,26 @@ use crate::models::entities::agent_persona;
 
 /// Soul text for user-facing speech: site persona when the flag is on, else SOUL.md.
 pub async fn resolve_speaking_soul() -> Option<String> {
-    let enabled = crate::GLOBAL_DYNAMIC_CONFIG
-        .read()
-        .await
-        .merope_enabled_resolved();
+    // Not on the site: what speaks here is the plain assistant (H3e-9).
+    let (enabled, site) = {
+        let config = crate::GLOBAL_DYNAMIC_CONFIG.read().await;
+        (
+            crate::services::persona_sync::lease::place().here()
+                && config.merope_enabled_resolved(),
+            myriad_merope::speaking::site_name(config.site_title.as_deref()),
+        )
+    };
     if enabled {
-        if let Ok(db) = crate::services::tapp_registry::database() {
+        if let Ok(db) = crate::services::process_db::database() {
             if let Ok(Some(persona)) = get_persona(&db).await {
-                if let Some(text) = format_persona(&persona) {
-                    return Some(text);
+                // Put together once, in the core: she lives on this site,
+                // called by its name.
+                if let Some(soul) = myriad_merope::speaking::soul(
+                    &persona.name,
+                    &persona.personality,
+                    &myriad_merope::speaking::Home::site(&site),
+                ) {
+                    return Some(soul);
                 }
             }
         }
@@ -89,62 +172,60 @@ pub async fn resolve_speaking_soul() -> Option<String> {
         .and_then(|id| id.soul)
 }
 
-pub fn refuse_new_task_message(mood_before: Option<f64>) -> Option<String> {
-    if mood_before.is_some_and(is_extremely_low) {
-        Some(
-            "I'm in a very low mood and don't want to take on anything new. Let's just talk."
-                .to_string(),
-        )
-    } else {
-        None
-    }
-}
-
-pub async fn maybe_refuse_new_task(
-    db: &sea_orm::DatabaseConnection,
-    user_id: i32,
-) -> Option<String> {
-    if !is_logged_in_addressee(user_id) {
-        return None;
-    }
-    if !crate::GLOBAL_DYNAMIC_CONFIG
-        .read()
-        .await
-        .merope_enabled_resolved()
-    {
-        return None;
-    }
-    let state = get_or_create_state(db, user_id).await.ok()?;
-    refuse_new_task_message(Some(state.mood))
-}
-
 /// Returns the persisted mood transition for this utterance, if Merope applied.
+/// Their words only let her settle as they land; how they made her feel is
+/// hers to judge, after ([`appraisal::spawn`]), never read off the words by a
+/// rule.
 pub async fn note_user_turn(
     db: &sea_orm::DatabaseConnection,
     request: &crate::services::agent::UserRequest,
-    utterance_index: u32,
 ) -> Option<(MoodTransition, chrono::DateTime<chrono::FixedOffset>)> {
     let user_id = request.user_id;
     let text = &request.raw_input;
     if !is_logged_in_addressee(user_id) {
         return None;
     }
-    if !crate::GLOBAL_DYNAMIC_CONFIG
-        .read()
-        .await
-        .merope_enabled_resolved()
+    // Her saying something first in a group: no one said anything to her.
+    if request
+        .context
+        .as_ref()
+        .is_some_and(|context| context.nobody_said)
     {
         return None;
     }
-    let (praised, scolded) = detect_mood_cue(text);
-    let (previous, saved) = update_affect(db, user_id, true, |affect| {
-        apply_user_utterance(affect, utterance_index, praised, scolded);
-    })
-    .await
-    .ok()?;
+    // Off, or not on this site (H3e-9: the site's Work runs without her
+    // then, and moves nothing of her).
+    if !is_enabled().await {
+        return None;
+    }
+    let (previous, saved) = update_affect(db, user_id, true, AffectChange::utterance())
+        .await
+        .ok()?;
     let after = store::affect_from_state(&saved);
-    if !praised && !scolded && !text.trim().is_empty() {
+    if !text.trim().is_empty() {
         appraisal::spawn(db.clone(), request, &saved);
+    }
+    // Held for what she keeps of them as they land: a line she does not get
+    // to answer (they said more first) is still gone over.
+    if let Some(input_at) = saved.last_user_message_at {
+        chat_remember::hold_chat_words(
+            db,
+            user_id,
+            text.clone(),
+            input_at,
+            audience_for(request),
+            turn_context(request),
+            request.context.as_ref().is_none_or(|context| {
+                context.interaction_mode != crate::services::agent::AgentInteractionMode::Chat
+            }),
+        )
+        .await;
+    }
+    // What to try to remember is thought of while the words land.
+    if !text.trim().is_empty() {
+        let venue = audience_for(request).venue();
+        remembering::recall_last_heard(db, user_id, &venue).await;
+        remembering::begin(user_id, &venue, text);
     }
     if !is_extremely_low(previous.mood) && is_extremely_low(after.mood) {
         spawn_ingest(
@@ -153,17 +234,10 @@ pub async fn note_user_turn(
             "跟这个人的心情掉到了极低",
         );
     }
-    let cause = if scolded {
-        "user_scold"
-    } else if praised {
-        "user_praise"
-    } else {
-        "user_turn"
-    };
     let transition = MoodTransition::from_affect(
         &previous,
         &store::affect_from_state(&saved),
-        cause,
+        "user_turn",
         saved
             .updated_at
             .with_timezone(&chrono::Utc)
@@ -171,6 +245,68 @@ pub async fn note_user_turn(
     );
     // Carry the actual persisted input anchor, not a later mood revision.
     Some((transition, saved.last_user_message_at?))
+}
+
+/// What surrounded a chat turn, for the calls that follow it: what she said
+/// just before, what was on their screen or playing, whether it was a move in
+/// a game, and how many images came with it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TurnContext {
+    pub before: Option<String>,
+    pub scene: Option<String>,
+    pub in_game: bool,
+    pub images: usize,
+}
+
+pub fn turn_context(request: &crate::services::agent::UserRequest) -> TurnContext {
+    let context = request.context.as_ref();
+    let before = context
+        .and_then(|context| context.conversation_history.as_ref())
+        .and_then(|history| {
+            history
+                .iter()
+                .rev()
+                .find(|message| message.role == "assistant")
+        })
+        .map(|message| {
+            crate::services::agent::chat_prompt::chat_safe_content(&message.content)
+                .chars()
+                .take(300)
+                .collect::<String>()
+        })
+        .filter(|line| !line.trim().is_empty());
+    let custom = context.and_then(|context| context.custom_data.as_ref());
+    let scene = crate::services::agent::chat_prompt::format_chat_scene(
+        custom.and_then(|data| data.get("perception")),
+        None,
+        &request.raw_input,
+    );
+    TurnContext {
+        before,
+        scene: (!scene.trim().is_empty()).then(|| scene.chars().take(600).collect()),
+        in_game: soup::in_game(request),
+        images: context.map(|context| context.images.len()).unwrap_or(0),
+    }
+}
+
+/// After the persona is deleted: nothing of her stays in memory either, so
+/// the next one does not carry on her song, game, state or thoughts.
+/// She is back on the site: what the site's Work did for the owner while
+/// she lived elsewhere reaches her now (H3e-9).
+pub async fn replay_kept_for_her(db: sea_orm::DatabaseConnection) {
+    kept::replay(db).await;
+}
+
+pub fn forget_in_memory() {
+    doing::forget();
+    soup::forget();
+    inner::forget();
+    views::forget();
+    self_story::forget();
+    priming::forget();
+    wander::forget();
+    remembering::forget();
+    past::forget();
 }
 
 /// After a chat reply, let her state catch up with the exchange; the next
@@ -196,21 +332,12 @@ pub async fn note_chat_diary(db: &sea_orm::DatabaseConnection, user_id: i32, tex
     maybe_write_chat_diary(db, user_id, text).await;
 }
 
-const CHAT_DIARY_MIN_CHARS: usize = 8;
-const CHAT_DIARY_GAP_MINUTES: i64 = 20;
-
-pub fn should_write_chat_diary(text: &str, last_chat_age_minutes: Option<i64>) -> bool {
-    let summary = crate::services::agent::merope::ingest::compact_summary(text);
-    if summary.chars().count() < CHAT_DIARY_MIN_CHARS {
-        return false;
-    }
-    last_chat_age_minutes.is_none_or(|age| age >= CHAT_DIARY_GAP_MINUTES)
-}
+pub use myriad_merope::diary::should_write_chat_diary;
 
 async fn maybe_write_chat_diary(db: &sea_orm::DatabaseConnection, user_id: i32, text: &str) {
     let last_age = match latest_diary(db, user_id, store::DIARY_SOURCE_CHAT).await {
         Ok(Some(last)) => {
-            Some((chrono::Utc::now() - last.created_at.with_timezone(&chrono::Utc)).num_minutes())
+            Some((crate::clock::now() - last.created_at.with_timezone(&chrono::Utc)).num_minutes())
         }
         Ok(None) => None,
         Err(_) => return,
@@ -219,6 +346,22 @@ async fn maybe_write_chat_diary(db: &sea_orm::DatabaseConnection, user_id: i32, 
         return;
     }
     let summary = crate::services::agent::merope::ingest::compact_summary(text);
+    // One who asked her not to keep something: not a request about that,
+    // told beside the work, which waits for nothing here.
+    if asked::anything(db, user_id).await {
+        let db = db.clone();
+        let taken = background::spawn("a request's line in her diary", async move {
+            let kept = asked::to_keep(&db, user_id, vec![summary], String::clone).await;
+            if let Some(summary) = kept.and_then(|mut kept| kept.pop()) {
+                let _ = insert_diary(&db, user_id, &summary, store::DIARY_SOURCE_CHAT).await;
+            }
+        });
+        // No room to tell: not written, and counted.
+        if !taken {
+            asked::diary_not_told();
+        }
+        return;
+    }
     let _ = insert_diary(db, user_id, &summary, store::DIARY_SOURCE_CHAT).await;
 }
 
@@ -234,401 +377,63 @@ pub fn public_persona_name(is_enabled: bool, stored_name: Option<&str>) -> Strin
         .to_string()
 }
 
-pub fn format_addressee_label(
-    user_id: i32,
-    display_name: Option<&str>,
-    username: Option<&str>,
-) -> String {
-    if !is_logged_in_addressee(user_id) {
-        return "Guest".to_string();
-    }
-    display_name
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .or_else(|| username.map(str::trim).filter(|name| !name.is_empty()))
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("User#{user_id}"))
-}
-
-pub async fn resolve_addressee_label(db: &sea_orm::DatabaseConnection, user_id: i32) -> String {
-    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, Value as SeaValue};
-
-    let Ok(Some(row)) = db
-        .query_one_raw(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            "SELECT display_name, username FROM users WHERE id = $1",
-            vec![SeaValue::Int(Some(user_id))],
-        ))
-        .await
-    else {
-        return format_addressee_label(user_id, None, None);
-    };
-    let display_name = row
-        .try_get::<Option<String>>("", "display_name")
-        .ok()
-        .flatten();
-    let username = row.try_get::<Option<String>>("", "username").ok().flatten();
-    format_addressee_label(user_id, display_name.as_deref(), username.as_deref())
-}
-
 pub use speaking_prompts::{
-    addressee_speaking_section, format_activity_section, format_brought_to_mind_section,
-    format_curious_section, format_emotion_section, format_found_out_section,
-    format_inner_moment_ago_section, format_mood_section,
-    format_on_your_mind_section, format_own_days_section, format_persona, format_recent_section,
-    format_remembered_section, group_speaking_section, guest_speaking_section,
-    mood_tone_instruction,
+    addressee_speaking_section, format_activity_section, format_bits_section,
+    format_brought_to_mind_section, format_curious_section, format_doing_section,
+    format_emotion_section, format_found_out_section, format_group_days_section,
+    format_inner_moment_ago_section, format_mood_section, format_on_your_mind_section,
+    format_own_days_section, format_persona, format_playing_section, format_recent_section,
+    format_remembered_section, format_self_story_section, format_since_section,
+    format_taste_section, format_us_section, format_views_section, group_speaking_section,
+    guest_speaking_section, mood_tone_instruction,
 };
 
-/// Prompt sections for whoever this turn is speaking to. Empty when Merope is off.
-pub async fn speaking_prompt(user_id: i32) -> Vec<String> {
-    speaking_prompt_with_query(user_id, None).await
-}
-
-pub async fn speaking_prompt_with_query(user_id: i32, query: Option<&str>) -> Vec<String> {
-    let present = crate::services::agent::memory::unified::Audience::private(user_id);
-    speaking_prompt_for_turn(user_id, query, &present).await
-}
-
-/// A turn in a group chat (`venue` such as `telegram:-100123`), answering
-/// `user_id`. Others outside the community may be reading: only what this
-/// group heard is said, never anyone's private matters.
-pub async fn speaking_prompt_in_group(user_id: i32, query: &str, venue: &str) -> Vec<String> {
-    let present = crate::services::agent::memory::unified::Audience::group(venue, user_id);
-    speaking_prompt_for_turn(user_id, Some(query), &present).await
-}
-
-/// Who is present for this request: a group when the server placed the turn
-/// in one, otherwise the person alone.
-pub fn audience_for(
-    request: &crate::services::agent::UserRequest,
-) -> crate::services::agent::memory::unified::Audience {
-    match request
-        .context
-        .as_ref()
-        .and_then(|context| context.venue.as_deref())
-    {
-        Some(venue) => {
-            crate::services::agent::memory::unified::Audience::group(venue, request.user_id)
-        }
-        None => crate::services::agent::memory::unified::Audience::private(request.user_id),
-    }
-}
-
-/// Nothing waits here: this turn's appraisal and her state after it land
-/// for the turns that follow, and the speaking model hears the words itself.
-async fn speaking_prompt_for_turn(
-    user_id: i32,
-    query: Option<&str>,
-    present: &crate::services::agent::memory::unified::Audience,
-) -> Vec<String> {
-    if !is_enabled().await {
-        return Vec::new();
-    }
-    if user_id < 0 {
-        return vec![guest_speaking_section()];
-    }
-    if !is_logged_in_addressee(user_id) {
-        return Vec::new();
-    }
-    let Ok(db) = crate::services::tapp_registry::database() else {
-        return vec![addressee_speaking_section(&format_addressee_label(
-            user_id, None, None,
-        ))];
-    };
-    let turn = match query.filter(|query| !query.trim().is_empty()) {
-        Some(words) => Turn::Chat(words),
-        None => Turn::Plain,
-    };
-    speaking_prompt_from_db(&db, user_id, turn, present).await
-}
-
-/// Sections for speaking up unprompted about `summary`. The same mind as a
-/// chat turn: what she knows about them (recalled against what happened), how
-/// she feels, how she is. It reads the conversation's train of thought but
-/// does not move it; only the person's own words do.
-pub async fn speaking_prompt_for_event(
-    db: &sea_orm::DatabaseConnection,
-    user_id: i32,
-    summary: &str,
-) -> Vec<String> {
-    if user_id <= 0 || !is_logged_in_addressee(user_id) || !is_enabled().await {
-        return Vec::new();
-    }
-    let present = crate::services::agent::memory::unified::Audience::private(user_id);
-    speaking_prompt_from_db(db, user_id, Turn::Event(summary), &present).await
-}
-
-/// Why she is about to speak.
-#[derive(Clone, Copy)]
-enum Turn<'a> {
-    /// Answering the person's words.
-    Chat(&'a str),
-    /// Speaking up about something that happened (untrusted summary).
-    Event(&'a str),
-    /// Anything else that wears the persona, such as Work.
-    Plain,
-}
-
-const REMEMBERED_PROMPT_LIMIT: usize = 8;
-const RECENT_LEDGER_LIMIT: u64 = 4;
-/// Chat diary only. Event diary reaches speaking via Remember, not this ledger.
-const RECENT_SPEAKING_DIARY_SOURCES: &[&str] = &[store::DIARY_SOURCE_CHAT];
-
-/// Things she looked up on her own that a turn carries.
-const FOUND_OUT_LIMIT: usize = 2;
-/// Her own days a conversation carries, most recent last.
-const OWN_DAYS_LIMIT: u64 = 3;
-/// Her own unprompted lines a chat turn should know it said.
-const SAID_UNPROMPTED_LIMIT: u64 = 3;
-const SAID_UNPROMPTED_WITHIN_HOURS: i64 = 6;
-
-/// The conversation as she lived it: what she said to them on her own is
-/// part of it, in its place in time, as her own line. A section beside the
-/// history was ignored in testing; a line in the history is not.
-pub async fn with_said_unprompted(
-    db: &sea_orm::DatabaseConnection,
-    user_id: i32,
-    history: &[crate::services::agent::ConversationMessage],
-) -> Vec<crate::services::agent::ConversationMessage> {
-    if user_id <= 0 || !is_logged_in_addressee(user_id) || !is_enabled().await {
-        return history.to_vec();
-    }
-    let since = chrono::Utc::now() - chrono::Duration::hours(SAID_UNPROMPTED_WITHIN_HOURS);
-    let said: Vec<(chrono::DateTime<chrono::Utc>, String)> =
-        store::recent_proactive(db, user_id, SAID_UNPROMPTED_LIMIT)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|line| {
-                (
-                    line.created_at.with_timezone(&chrono::Utc),
-                    ingest::compact_summary(&line.content),
-                )
-            })
-            .filter(|(at, line)| *at >= since && !line.is_empty())
-            .collect();
-    merge_said_unprompted(history, &said)
-}
-
-/// Put her unprompted lines into the history by time. A line already in the
-/// history is not added twice; history without timestamps keeps its order
-/// and her lines go after it.
-pub fn merge_said_unprompted(
-    history: &[crate::services::agent::ConversationMessage],
-    said: &[(chrono::DateTime<chrono::Utc>, String)],
-) -> Vec<crate::services::agent::ConversationMessage> {
-    let at = |message: &crate::services::agent::ConversationMessage| {
-        message
-            .created_at
-            .as_deref()
-            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
-            .map(|at| at.with_timezone(&chrono::Utc))
-    };
-    let mut merged = history.to_vec();
-    let mut said: Vec<&(chrono::DateTime<chrono::Utc>, String)> = said.iter().collect();
-    said.sort_by_key(|(when, _)| *when);
-    for (when, line) in said {
-        if merged
-            .iter()
-            .any(|message| message.content.trim() == line.trim())
-        {
-            continue;
-        }
-        let position = merged
-            .iter()
-            .position(|message| at(message).is_some_and(|message_at| message_at > *when))
-            .unwrap_or(merged.len());
-        merged.insert(
-            position,
-            crate::services::agent::ConversationMessage {
-                role: "assistant".into(),
-                content: line.clone(),
-                created_at: Some(when.to_rfc3339()),
-            },
-        );
-    }
-    merged
-}
-
-async fn speaking_prompt_from_db(
-    db: &sea_orm::DatabaseConnection,
-    user_id: i32,
-    turn: Turn<'_>,
-    present: &crate::services::agent::memory::unified::Audience,
-) -> Vec<String> {
-    // In a group, people outside the community may be reading: nothing
-    // private to anyone — the person's diary, her unprompted lines to them,
-    // what was on her mind — is brought in, and memory is what the group heard.
-    let group = present.is_group();
-    let addressee = resolve_addressee_label(db, user_id).await;
-    let mut sections = vec![if group {
-        group_speaking_section(&addressee)
-    } else {
-        addressee_speaking_section(&addressee)
-    }];
-    let Ok(state) = get_or_create_state(db, user_id).await else {
-        return sections;
-    };
-    let myself = self_state::current(db).await;
-    // Only a chat turn (it has the person's words) carries its train of
-    // thought to the next turn; other readers see memory without moving it.
-    let remembered = match turn {
-        Turn::Chat(words) | Turn::Event(words) => store::recall_remembered_split(
-            db,
-            user_id,
-            present,
-            Some(words),
-            REMEMBERED_PROMPT_LIMIT,
-            &if group {
-                crate::services::agent::memory::unified::Priming::default()
-            } else {
-                priming::current(user_id)
-            },
-            myself.recall_breadth(),
-        )
-        .await
-        .map(|(recalled, next)| {
-            if matches!(turn, Turn::Chat(_)) && !group {
-                priming::keep(user_id, next);
-            }
-            recalled
-        }),
-        Turn::Plain => store::recall_remembered(db, user_id, None, REMEMBERED_PROMPT_LIMIT)
-            .await
-            .map(|named| store::Recalled {
-                named,
-                brought_to_mind: Vec::new(),
-            }),
-    };
-    if let Ok(recalled) = remembered {
-        if let Some(block) = format_remembered_section(&recalled.named) {
-            sections.push(block);
-        }
-        // What their words brought to mind, apart from what they named: the
-        // stuff of callbacks and unexpected remarks, hers to use or not.
-        if let Some(block) = format_brought_to_mind_section(&recalled.brought_to_mind) {
-            sections.push(block);
-        }
-    }
-    let diary = if group {
-        Ok(Vec::new())
-    } else {
-        list_diary_from_sources(
-            db,
-            user_id,
-            RECENT_SPEAKING_DIARY_SOURCES,
-            RECENT_LEDGER_LIMIT,
-        )
-        .await
-    };
-    if let Ok(notes) = diary {
-        let contents: Vec<String> = notes
-            .into_iter()
-            .map(|note| ingest::compact_summary(&note.content))
-            .filter(|content| !content.is_empty())
-            .collect();
-        if let Some(block) = format_recent_section(&contents) {
-            sections.push(block);
-        }
-    }
-    if let Some(block) = format_activity_section(current_activity(&state)) {
-        sections.push(block);
-    }
-    sections.push(format_mood_section(state.mood, state.arousal));
-    // Her state after the last exchange already weighs how she has been and
-    // how her day went; the raw facts would say it twice.
-    let compiled = match turn {
-        Turn::Chat(_) => inner::current(user_id, present),
-        _ => None,
-    };
-    // Her inner state goes last, nearest their words, so it is what she
-    // answers from; without it, how the words landed stands here instead.
-    let inner_block = compiled
-        .as_deref()
-        .and_then(format_inner_moment_ago_section);
-    if inner_block.is_none() {
-        if let Some(block) = format_emotion_section(state.emotion, state.emotion_arousal) {
-            sections.push(block);
-        }
-    }
-    if !matches!(turn, Turn::Plain) && compiled.is_none() {
-        sections.push(self_state::format_day_section(&myself.facts));
-    }
-    if let Turn::Chat(words) | Turn::Event(words) = turn {
-        let found = crate::services::agent::memory::unified::recall(
-            db,
-            user_id,
-            present,
-            Some(words),
-            &[crate::services::agent::memory::unified::MemoryKind::Knowledge],
-            FOUND_OUT_LIMIT,
-        )
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|note| note.content)
-        .collect::<Vec<_>>();
-        if let Some(block) = format_found_out_section(&found) {
-            sections.push(block);
-        }
-    }
-    if !matches!(turn, Turn::Plain) {
-        if let Some(block) = format_own_days_section(&life::recent_days(db, OWN_DAYS_LIMIT).await) {
-            sections.push(block);
-        }
-    }
-    if matches!(turn, Turn::Chat(_)) {
-        // One mouth: what was on her mind belongs to the conversation she is
-        // now answering in. What she said on her own is in its history
-        // (see `with_said_unprompted`).
-        if let Turn::Chat(words) = turn {
-            // Something they just named that she knows only a little about.
-            // Whether she wants to know more is hers to judge.
-            let gap =
-                crate::services::agent::memory::unified::curiosity_gap(db, user_id, present, words)
-                    .await;
-            if let Some(block) = gap
-                .ok()
-                .flatten()
-                .and_then(|(gap, known)| format_curious_section(&gap, known))
-            {
-                sections.push(block);
-            }
-        }
-        let on_mind = (!group)
-            .then(|| crate::services::agent::consciousness::last_attention(user_id))
-            .flatten();
-        if let Some(segment) = on_mind {
-            if let Some(block) = format_on_your_mind_section(&segment.inner) {
-                sections.push(block);
-            }
-        }
-    }
-    sections.extend(inner_block);
-    sections
-}
-
-pub fn speaking_prompt_plain(sections: &[String]) -> String {
-    sections.join("\n\n")
-}
+pub use speaking_context::{
+    audience_for, her_openers, her_state_for_anyone, resolve_addressee_label, speaking_prompt,
+    speaking_prompt_for_event,
+    speaking_prompt_in_group, speaking_prompt_plain, speaking_prompt_to_reach,
+    speaking_parts_with_query, their_typing, with_said_unprompted,
+    Part,
+};
+#[cfg(test)]
+pub use speaking_context::{format_addressee_label, merge_said_unprompted, said_as_heard};
 
 pub fn has_custom_persona(persona: &agent_persona::Model) -> bool {
     format_persona(persona).is_some()
 }
 
-pub use gates::{IngestDecision, IngestSight, decide_ingest, is_valuable_event};
+#[cfg(test)]
+pub use gates::{IngestSight, decide_ingest};
+#[cfg(test)]
+pub use state::Affect;
 pub use state::{
-    ACTIVITY_STALE_SECS, Affect, AffectBaseline, DEFAULT_AROUSAL, DEFAULT_MOOD, MOOD_FLOOR,
-    MUSIC_LISTENING_MIN_SECS, MoodTransition, ORIGIN, apply_task_outcome, apply_user_utterance,
-    clamp_mood, detect_mood_cue, effective_activity, is_extremely_low, mood_band,
+    MUSIC_LISTENING_MIN_SECS, MoodTransition, clamp_mood, effective_activity,
+    is_extremely_low, mood_band,
 };
 
 /// The activity to act on, with a stale one read as idle.
 pub fn current_activity(state: &crate::models::entities::agent_addressee_state::Model) -> &str {
     let age =
-        (chrono::Utc::now() - state.activity_updated_at.with_timezone(&chrono::Utc)).num_seconds();
+        (crate::clock::now() - state.activity_updated_at.with_timezone(&chrono::Utc)).num_seconds();
     effective_activity(&state.activity, age)
+}
+
+/// Her mood moved outside a run (a run carries its own): the person hears it
+/// wherever they are with her, the site's page or an app's link, whichever
+/// process serves that.
+pub async fn announce_mood(
+    db: &sea_orm::DatabaseConnection,
+    user_id: i32,
+    mood: MoodTransition,
+    saved: &crate::models::entities::agent_addressee_state::Model,
+) {
+    crate::services::agent::notifications::announce_merope_state(
+        db,
+        user_id,
+        mood,
+        current_activity(saved).to_string(),
+    )
+    .await;
 }
 
 pub fn activity_is_busy(activity: &str) -> bool {
@@ -674,7 +479,7 @@ pub fn effective_do_not_disturb(
     match (state.dnd_start_minute, state.dnd_end_minute) {
         (Some(start), Some(end)) if (0..1440).contains(&start) && (0..1440).contains(&end) => {
             use chrono::Timelike;
-            let now = chrono::Local::now();
+            let now = clock::local_now();
             let minute = (now.hour() * 60 + now.minute()) as i32;
             minute_in_window(minute, start, end)
         }
@@ -750,7 +555,9 @@ mod tests {
             avatar_asset_id: None,
             avatar_generation: None,
             updated_by: None,
-            updated_at: chrono::Utc::now().into(),
+            updated_at: crate::clock::now().into(),
+            zone: String::new(),
+            field_revs: serde_json::json!({}),
         };
         assert!(super::format_persona(&blank).is_none());
         assert!(!super::has_custom_persona(&blank));
@@ -777,9 +584,6 @@ mod tests {
 
     #[test]
     fn mood_tone_stays_quiet_about_the_number() {
-        assert!(super::refuse_new_task_message(Some(10.0)).is_some());
-        assert!(super::refuse_new_task_message(Some(10.1)).is_none());
-        assert!(super::refuse_new_task_message(None).is_none());
         assert!(
             super::speaking_prompts::PERSONA_SPEAKING_CONTRACT.contains("Do not name the mood")
         );
@@ -798,7 +602,7 @@ mod tests {
         assert!(super::format_recent_section(&[]).is_none());
         let block = super::format_remembered_section(&["今天晚上想打独立游戏".into()]).unwrap();
         assert!(block.contains("## About this person"));
-        assert!(block.contains("facts you kept"));
+        assert!(block.contains("Facts you kept"));
         assert!(block.contains("- 今天晚上想打独立游戏"));
         assert!(
             super::format_recent_section(&["Steam 解锁了成就".into()])
@@ -810,21 +614,21 @@ mod tests {
     #[test]
     fn speaking_recent_omits_event_diary_and_keeps_remembered() {
         assert_eq!(
-            super::RECENT_SPEAKING_DIARY_SOURCES,
+            super::speaking_context::RECENT_SPEAKING_DIARY_SOURCES,
             &[super::store::DIARY_SOURCE_CHAT]
         );
-        assert!(!super::RECENT_SPEAKING_DIARY_SOURCES.contains(&super::store::DIARY_SOURCE_EVENT));
+        assert!(
+            !super::speaking_context::RECENT_SPEAKING_DIARY_SOURCES
+                .contains(&super::store::DIARY_SOURCE_EVENT)
+        );
         let remembered = super::format_remembered_section(&["晚上想打独立游戏".into()]).unwrap();
         let event_line = "正在收尾一篇文章，还差最后一段";
         let prompt = super::speaking_prompt_plain(&[remembered]);
         assert!(prompt.contains("## About this person"));
         assert!(prompt.contains("晚上想打独立游戏"));
         assert!(!prompt.contains(event_line));
-        let recent_src = include_str!("mod.rs")
-            .split("async fn speaking_prompt_from_db")
-            .nth(1)
-            .and_then(|rest| rest.split("pub fn speaking_prompt_plain").next())
-            .unwrap();
+        // Every section of the speaking prompt is built there.
+        let recent_src = include_str!("speaking_context/sections.rs");
         assert!(recent_src.contains("RECENT_SPEAKING_DIARY_SOURCES"));
         assert!(recent_src.contains("format_remembered_section"));
         assert!(!recent_src.contains("DIARY_SOURCE_EVENT"));
@@ -838,7 +642,7 @@ mod tests {
     /// shared table could actually hurt — so the query cannot express it.
     #[test]
     fn every_diary_read_names_its_source() {
-        let store = include_str!("store.rs");
+        let store = include_str!("store/diary.rs");
         assert!(
             !store.contains("source: Option<&str>"),
             "latest_diary accepts an unscoped read again"
@@ -902,6 +706,21 @@ mod tests {
         }];
         let merged = super::merge_said_unprompted(&untimed, &said[..1]);
         assert_eq!(merged.last().unwrap().content, "周报理好了，放资料库了");
+    }
+
+    /// A line of hers cut off on the app reads as a cut-off reply does.
+    #[test]
+    fn a_line_she_was_cut_off_saying_reads_as_maybe_not_heard() {
+        let cut = serde_json::json!({ "cutOff": "unheard_end", "heardChars": 3 });
+        assert_eq!(
+            super::said_as_heard("嗨，在忙吗？".into(), Some(&cut)),
+            "嗨，在忙吗？ [cut off while saying this: they spoke over you and may not have heard the end]"
+        );
+        assert_eq!(super::said_as_heard("嗨".into(), None), "嗨");
+        assert_eq!(
+            super::said_as_heard("嗨".into(), Some(&serde_json::json!({}))),
+            "嗨"
+        );
     }
 
     #[test]

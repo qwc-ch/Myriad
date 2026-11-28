@@ -4,9 +4,8 @@ use sea_orm::DatabaseConnection;
 
 use super::agent_footer::*;
 use super::agent_header::*;
-use super::motion_overlay::{round_motion_style, utterance_index_in_session};
+use super::motion_overlay::round_motion_style;
 use super::types::*;
-use super::{capability, executor, response_agent, types};
 
 impl Agent {
     /// 创建新的 Agent 实例
@@ -39,23 +38,16 @@ impl Agent {
 
         tracing::info!(
             user_id = user_id,
-            input = %request.raw_input,
+            input_chars = request.raw_input.chars().count(),
             "[Agent] Processing request"
         );
 
-        crate::services::agent::consciousness::remember_live_presence(
-            user_id,
-            crate::services::agent::consciousness::live_presence_from_request(&request),
-        );
+        crate::services::agent::consciousness::remember_turn_presence(&request);
         crate::services::agent::merope::mark_activity(&self.db, user_id, "thinking").await;
-        let (mood_transition, memory_input_at) = crate::services::agent::merope::note_user_turn(
-            &self.db,
-            &request,
-            utterance_index_in_session(&request),
-        )
-        .await
-        .unzip();
-        let mood_before = mood_transition.as_ref().map(|transition| transition.before);
+        let (mood_transition, memory_input_at) =
+            crate::services::agent::merope::note_user_turn(&self.db, &request)
+                .await
+                .unzip();
         let round_motion_style = round_motion_style(&request, mood_transition.as_ref()).await;
 
         // Chat does not consume Pro and must not emit Recipe/tool calls.
@@ -72,7 +64,7 @@ impl Agent {
                 .await;
         }
 
-        self.process_work(request, mood_transition, mood_before, round_motion_style)
+        self.process_work(request, mood_transition, round_motion_style)
             .await
     }
 
@@ -85,14 +77,30 @@ impl Agent {
     ) -> Result<AgentResponse, String> {
         let user_id = request.user_id;
         let task_id = turn_task_id(&request);
-        AgentTurnBudget::run(
-            &self.db,
-            user_id,
-            "agent.process_with_progress",
-            task_id,
-            Box::pin(self.process_with_progress_inner(request, progress_tx)),
-        )
-        .await
+        let handed_off = request
+            .context
+            .as_ref()
+            .is_some_and(|context| context.handed_off);
+        let turn = Box::pin(self.process_with_progress_inner(request, progress_tx));
+        if handed_off {
+            AgentTurnBudget::run_continuation(
+                &self.db,
+                user_id,
+                "agent.process_with_progress",
+                task_id,
+                turn,
+            )
+            .await
+        } else {
+            AgentTurnBudget::run(
+                &self.db,
+                user_id,
+                "agent.process_with_progress",
+                task_id,
+                turn,
+            )
+            .await
+        }
     }
 
     async fn process_with_progress_inner(
@@ -104,29 +112,26 @@ impl Agent {
 
         tracing::info!(
             user_id = user_id,
-            input = %request.raw_input,
+            input_chars = request.raw_input.chars().count(),
             mode = request
                 .context
                 .as_ref()
                 .map(|context| context.interaction_mode.as_str())
                 .unwrap_or("work"),
-            has_history = request.context.as_ref().and_then(|c| c.conversation_history.as_ref()).is_some(),
+            has_history = request
+                .context
+                .as_ref()
+                .and_then(|c| c.conversation_history.as_ref())
+                .is_some(),
             "[Agent] Processing request with progress tracking"
         );
 
-        crate::services::agent::consciousness::remember_live_presence(
-            user_id,
-            crate::services::agent::consciousness::live_presence_from_request(&request),
-        );
+        crate::services::agent::consciousness::remember_turn_presence(&request);
         crate::services::agent::merope::mark_activity(&self.db, user_id, "thinking").await;
-        let (mood_transition, memory_input_at) = crate::services::agent::merope::note_user_turn(
-            &self.db,
-            &request,
-            utterance_index_in_session(&request),
-        )
-        .await
-        .unzip();
-        let mood_before = mood_transition.as_ref().map(|transition| transition.before);
+        let (mood_transition, memory_input_at) =
+            crate::services::agent::merope::note_user_turn(&self.db, &request)
+                .await
+                .unzip();
         let round_motion_style = round_motion_style(&request, mood_transition.as_ref()).await;
 
         if let Some(mood) = mood_transition.clone() {
@@ -155,14 +160,8 @@ impl Agent {
                 .await;
         }
 
-        self.process_work_with_progress(
-            request,
-            progress_tx,
-            mood_transition,
-            mood_before,
-            round_motion_style,
-        )
-        .await
+        self.process_work_with_progress(request, progress_tx, mood_transition, round_motion_style)
+            .await
     }
 
     /// 运行已保存的预设（`POST /presets/{id}/execute`）。

@@ -4,9 +4,11 @@ import type { LucideIcon } from 'lucide-react'
 import type { IconType } from 'react-icons'
 import {
   Activity as LuActivity,
+  ALargeSmall as LuALargeSmall,
   AlertCircle as LuAlertCircle,
   AlertTriangle as LuAlertTriangle,
   AlignJustify as LuAlignJustify,
+  ArrowLeftRight as LuArrowLeftRight,
   ArrowRight as LuArrowRight,
   ArrowUpDown as LuArrowUpDown,
   BarChart3 as LuBarChart3,
@@ -40,6 +42,7 @@ import {
   ExternalLink as LuExternalLink,
   Eye as LuEye,
   EyeOff as LuEyeOff,
+  Feather as LuFeather,
   FileText as LuFileText,
   Folder as LuFolder,
   FolderOpen as LuFolderOpen,
@@ -82,11 +85,13 @@ import {
   Package as LuPackage,
   Palette as LuPalette,
   Pause as LuPause,
+  Pencil as LuPencil,
   Pin as LuPin,
   PinOff as LuPinOff,
   Play as LuPlay,
   Plus as LuPlus,
   Puzzle as LuPuzzle,
+  QrCode as LuQrCode,
   Quote as LuQuote,
   RefreshCw as LuRefreshCw,
   Replace as LuReplace,
@@ -124,6 +129,7 @@ import {
   Transgender as LuTransgender,
   Trash2 as LuTrash2,
   Type as LuType,
+  UnfoldVertical as LuUnfoldVertical,
   Unlink as LuUnlink,
   Upload as LuUpload,
   User as LuUser,
@@ -280,6 +286,7 @@ import {
   FaXbox,
 } from 'react-icons/fa'
 import { FaGrip } from 'react-icons/fa6'
+import { PiPaperPlaneTiltFill } from 'react-icons/pi'
 import {
   SiAnilist as SiAnilistRaw,
   SiApple as SiAppleRaw,
@@ -760,12 +767,15 @@ export {
   FaXbox,
 }
 export { FaGrip }
+export { PiPaperPlaneTiltFill }
 
 export {
   LuActivity,
+  LuALargeSmall,
   LuAlertCircle,
   LuAlertTriangle,
   LuAlignJustify,
+  LuArrowLeftRight,
   LuArrowRight,
   LuArrowUpDown,
   LuBarChart3,
@@ -799,6 +809,7 @@ export {
   LuExternalLink,
   LuEye,
   LuEyeOff,
+  LuFeather,
   LuFileText,
   LuFolder,
   LuFolderOpen,
@@ -841,11 +852,13 @@ export {
   LuPackage,
   LuPalette,
   LuPause,
+  LuPencil,
   LuPin,
   LuPinOff,
   LuPlay,
   LuPlus,
   LuPuzzle,
+  LuQrCode,
   LuQuote,
   LuRefreshCw,
   LuReplace,
@@ -883,6 +896,7 @@ export {
   LuTransgender,
   LuTrash2,
   LuType,
+  LuUnfoldVertical,
   LuUnlink,
   LuUpload,
   LuUser,

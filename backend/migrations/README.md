@@ -26,16 +26,21 @@ sea-orm-cli migrate generate create_new_table
 6. `006_oauth_identities` - OAuth/OIDC identity bindings, plus the user lifecycle (`user_lifecycle.sql`)
 
 Base CREATE tables (001–006) include the current column set for greenfield installs.
-The migrator has no 007+ files. Before SeaORM validates history, leftover
-`digital_life_*` experiment tables (and matching enum / domain / composite
-types, plus `_schema_versions` marks) are dropped by prefix, and any
+The migrator has no 007+ files. Before SeaORM validates history, any
 `seaql_migrations` row without a file is deleted. Fold new structure into
 001–006.
 
+**Support floor:** upgrades start from 0.6.1 or later. An older instance
+upgrades to 0.6.1 first, then to the current release; the renames and heals
+for anything older are gone. `Migrator::up` refuses an existing database
+without the 0.6.1 schema mark (`SUPPORT_FLOOR_SCHEMA_MARK`) instead of
+starting on a shape nothing heals.
+
 Whole tables are created by Migrator (001–006) — the numbered series is the
-**complete greenfield source of truth**. Runtime `schema_check` only heals
-**recent (~1 month) features** plus ongoing data/object jobs (platform seeds,
-single owner, storage-quota trigger).
+**complete greenfield source of truth**. Runtime `schema_check` heals missing
+columns and indexes generically, plus ongoing data/object jobs (platform and
+config seeds, single owner, user lifecycle, the agent task status CHECK, note
+docs whose article was deleted).
 
 **Setup path:** `api/setup::init_database` runs `Migrator::up` then
 `schema_check::ensure_schema` so first-boot seeds/heals do not require a
@@ -54,27 +59,66 @@ those capabilities. Until that isolation exists, classifying drift as
 "non-critical" or adding an operator bypass merely moves a deterministic
 startup failure into partial writes and request-time SQL errors.
 
-Recent tables:
+A new table or structure goes into 001–006 for new databases, and gets an
+`ensure_*` heal (`CREATE IF NOT EXISTS`) for databases already past that
+migration — until the support floor moves past the release that brought it.
+The `_schema_versions` mark does **not** skip the safety check, and is written
+only after the final drift check succeeds.
 
-| Feature | Migration | schema_check |
+| Ongoing | Migration | schema_check |
 |---------|-----------|--------------|
-| agent_persona / addressee / diary / proactive | `004` | `ensure_agent_merope_tables` + TableDef |
-| agent_intentions | `004` | `ensure_agent_intentions_table` + TableDef |
-| agent_intentions unique source event | `004` | `ensure_agent_intentions_table` unique index |
-| agent_autonomy_grants | `004` | `ensure_agent_autonomy_grants_table` + TableDef |
-| agent_memories（统一记忆；旧 `agent_diary` 事实由 `migrate_diary_facts_to_memories` 复制） | `004` | `ensure_agent_memories_table` + TableDef |
-| inbox_receipts | `005` | `ensure_federation_inbox_receipts_table` + TableDef |
-| phantasi_note_docs | `003` | `ensure_phantasi_note_docs_table` + TableDef |
-| phantasi_note_authors | `003` | `ensure_phantasi_note_authors_table` + TableDef |
-| phantasi_source_applications | `003` | `ensure_phantasi_source_applications_table` + TableDef |
-| media_assets | `003` / `media_asset_model.sql` | `ensure_media_assets_table` + TableDef |
-| media_references / media_url_aliases / media_migration_jobs | `003` / `media_asset_model.sql` | `ensure_media_assets_table` + TableDef |
-| note editor history | `003` / `note_editor.sql` | `ensure_note_editor_history` + TableDef |
 | user lifecycle FKs + subject-table guard / delete triggers | `006` / `user_lifecycle.sql` (down: `user_lifecycle_down.sql`) | `ensure_user_lifecycle` (orphans of the listed FKs are removed / set NULL before the constraint is added) |
+| agent task status CHECK | — | `ensure_agent_tasks_status_check` |
 
-Older DBs that already applied a pre-feature migration version get tables via
-`ensure_*` (`CREATE IF NOT EXISTS`). The `_schema_versions` mark does **not**
-skip the safety check, and is written only after the final drift check succeeds.
+### Removed when the floor moves past 0.6.2
+
+These exist only to bring a 0.6.1 database to the current shape, and were
+added after 0.6.1, so 0.6.2 must still carry them. Once the support floor is
+0.6.2 or later (bump `SUPPORT_FLOOR_SCHEMA_MARK` to the mark that release
+writes), delete them together with their tests:
+
+- `src/db/schema_check/old_rows.rs`: rows stored in old shapes, rewritten at
+  startup, and the column constraints it adds to existing databases.
+- `src/services/media/retire.rs`, `REFUSE_UNFINISHED_MEDIA_UPGRADE_SQL` in
+  `lib.rs` and its `MYRIAD_ACCEPT_MISSING_MEDIA` switch: the old media
+  addresses and their two tables.
+- The startup calls of `ConfigService::upgrade_legacy_ai_settings` and
+  `retired_configuration::drop_retired_rows` (`orchestrator.rs`): old
+  settings rows. Their tables and `legacy_ai_settings::upgrade` stay, because
+  restoring a settings backup still reads the old keys (see below).
+
+### Removed when the floor moves past the release that brings persona sync
+
+- `ensure_persona_sync_tables` (`orchestrator.rs`, `ensure_heals.rs`): the
+  device table, her affect's changes and anchor (`agent_affect_events`,
+  `agent_affect_anchor`) and her persona's field history
+  (`agent_persona_field_history`) for databases that ran 004 before it had
+  them. 004 runs the
+  same `persona_sync.sql`; only the heal call goes.
+
+### Removed when the floor moves past the release that retires reading progress
+
+- `drop_retired_columns` (`orchestrator.rs`, `ensure_heals.rs`) and its test
+  `retired_columns_are_dropped_once`: drops `phantasi_user_states.read_progress`
+  from databases whose 003 still made it.
+
+### Kept regardless of the floor
+
+Inputs a newer release still receives from outside the database:
+
+- Settings backups: `legacy_ai_settings::upgrade`, the retired-key lists and
+  the old cache spelling in `media::cite` (`current_cache_spelling`,
+  `is_retired_address`). Backups are kept for years; drop them by the
+  backup's `product_version` when that is wanted, not by the floor.
+- Third-party Tapp packages: the older category names
+  (`TAPP_CATEGORY_ALIASES`); install logs say which packages still use one.
+- Operator environment: `config_service::env_seed`.
+
+Key material, also kept: `rewrap_legacy_private_keys`
+(`src/federation/keys.rs`) and the `MYRIAD_MIGRATE_DATA_KEY_FROM_JWT` path in
+`crates/myriad-data-key`. They guard key material; a key sealed the old way
+that can no longer be opened is data or a federation identity lost for good,
+and a restored backup can still carry one.
 
 ## Applying migrations
 

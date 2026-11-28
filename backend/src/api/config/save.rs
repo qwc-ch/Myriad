@@ -46,6 +46,8 @@ pub async fn update_config(
         }
     }
     tracing::info!("✅ Configuration saved to database");
+    // 博客页的标题、图标、分享图和收录策略都取自站点设置。输入没变时构建器不跑 Hugo。
+    crate::services::blog::request_rebuild();
 
     // Deploy keys to .env (BASE_URL + site-domain FRONTEND_URL / CORS adapt).
     let body = match save_all_configs(&payload).await {
@@ -73,10 +75,8 @@ pub async fn update_config(
     // 3. 更新全局动态配置缓存
     match config_service.load_config().await {
         Ok(new_config) => {
-            // 内存节约档：立即收紧并发/缓存/Argon2；DB 池在下次建连/重启后生效
-            crate::services::memory_profile::apply_from_saver_flag(new_config.memory_saver_enabled);
-            let seo_review_cadence = new_config.site_seo_review_cadence.clone();
-            *dynamic_config.write().await = new_config;
+            crate::services::config_service::install_dynamic_config(&dynamic_config, new_config)
+                .await;
             crate::services::ai_config::invalidate_ai_config_cache().await;
             tracing::info!("✅ Dynamic configuration cache updated");
 
@@ -87,7 +87,6 @@ pub async fn update_config(
             // OAuth redirect URLs follow site origin / provider list; reload after any config save.
             crate::services::oauth::registry::REGISTRY.reload().await;
             tracing::info!("✅ OAuth provider registry reloaded");
-            crate::services::agent::heartbeat::sync_seo_review_cadence(&seo_review_cadence).await;
         }
         Err(e) => {
             tracing::warn!("⚠️ Failed to reload dynamic config into cache: {}", e);
@@ -135,7 +134,7 @@ async fn save_to_database(
         .map_err(|error| ConfigPersistError::Store(error.to_string()))?;
     // Same origin set as the media upgrade backfill. URLs under an older site
     // origin are recognized by the binder when they resolve locally.
-    let origins = crate::services::media::upgrade::configured_origins().await;
+    let origins = crate::services::media::configured_origins().await;
     for key in ["ui_wallpaper_url", "site_og_image", "site_favicon"] {
         let Some(url) = updates.get(key).and_then(Value::as_str) else {
             continue;
@@ -153,26 +152,6 @@ async fn save_to_database(
         .await
         .map_err(|error| ConfigPersistError::Store(error.to_string()))?;
     Ok(())
-}
-
-fn vendor_json_is_agora(value: &serde_json::Value) -> bool {
-    let kind = value
-        .get("kind")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("");
-    let preset = value
-        .get("preset")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("");
-    let slug = value
-        .get("slug")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    kind.eq_ignore_ascii_case("agora")
-        || preset.eq_ignore_ascii_case("agora")
-        || slug == "agora"
-        || slug.starts_with("agora-")
 }
 
 fn merge_vendor_source_secrets_with(
@@ -248,6 +227,7 @@ fn merge_vendor_source_secrets_with(
                     })?,
             );
         }
+        source.settle_credential_mode();
     }
     serde_json::to_value(sources).map_err(|error| error.to_string())
 }
@@ -445,87 +425,21 @@ pub(crate) fn collect_database_updates_with_vendor(
     // 保存 AI 配置
     for field in &config.ai_config.config_fields {
         let (key, json_value) = match field.key.as_str() {
-            "provider" => ("ai_provider", JsonValue::String(field.value.clone())),
-            "gemini_api_key" => ("gemini_api_key", JsonValue::String(field.value.clone())),
-            "gemini_model" => ("gemini_model", JsonValue::String(field.value.clone())),
-            "openai_api_key" => ("openai_api_key", JsonValue::String(field.value.clone())),
-            "openai_model" => ("openai_model", JsonValue::String(field.value.clone())),
-            "openai_base_url" => ("openai_base_url", JsonValue::String(field.value.clone())),
-            // Pro 模型配置
+            // 文本模型：每档一个服务商源加一个模型名
+            "ai_model" => ("ai_model", JsonValue::String(field.value.clone())),
+            "lite_ai_model" => ("lite_ai_model", JsonValue::String(field.value.clone())),
             "pro_enabled" => ("pro_enabled", JsonValue::Bool(field.value == "true")),
-            "pro_provider" => ("pro_ai_provider", JsonValue::String(field.value.clone())),
-            "pro_gemini_api_key" => ("pro_gemini_api_key", JsonValue::String(field.value.clone())),
-            "pro_gemini_model" => ("pro_gemini_model", JsonValue::String(field.value.clone())),
-            "pro_openai_api_key" => ("pro_openai_api_key", JsonValue::String(field.value.clone())),
-            "pro_openai_model" => ("pro_openai_model", JsonValue::String(field.value.clone())),
-            "pro_openai_base_url" => (
-                "pro_openai_base_url",
+            "pro_ai_model" => ("pro_ai_model", JsonValue::String(field.value.clone())),
+            "aux_judge_model" => ("aux_judge_model", JsonValue::String(field.value.clone())),
+            "aux_embedding_model" => (
+                "aux_embedding_model",
                 JsonValue::String(field.value.clone()),
             ),
-            // AI Lite 模型配置
-            "lite_enabled" => ("lite_enabled", JsonValue::Bool(field.value == "true")),
-            "lite_provider" => ("lite_ai_provider", JsonValue::String(field.value.clone())),
-            "lite_gemini_api_key" => (
-                "lite_gemini_api_key",
-                JsonValue::String(field.value.clone()),
-            ),
-            "lite_gemini_model" => ("lite_gemini_model", JsonValue::String(field.value.clone())),
-            "lite_openai_api_key" => (
-                "lite_openai_api_key",
-                JsonValue::String(field.value.clone()),
-            ),
-            "lite_openai_model" => ("lite_openai_model", JsonValue::String(field.value.clone())),
-            "lite_openai_base_url" => (
-                "lite_openai_base_url",
-                JsonValue::String(field.value.clone()),
-            ),
-            "lite_judge_model" => ("lite_judge_model", JsonValue::String(field.value.clone())),
+            "aux_ai_source" => ("aux_ai_source", JsonValue::String(field.value.clone())),
             // AI 图片生成配置
-            "ai_image_provider" => ("ai_image_provider", JsonValue::String(field.value.clone())),
             "ai_image_model" => ("ai_image_model", JsonValue::String(field.value.clone())),
-            "ai_image_openai_api_key" => (
-                "ai_image_openai_api_key",
-                JsonValue::String(field.value.clone()),
-            ),
-            "ai_image_openai_base_url" => (
-                "ai_image_openai_base_url",
-                JsonValue::String(field.value.clone()),
-            ),
-            "ai_image_openrouter_api_key" => (
-                "ai_image_openrouter_api_key",
-                JsonValue::String(field.value.clone()),
-            ),
-            "ai_image_volcengine_api_key" => (
-                "ai_image_volcengine_api_key",
-                JsonValue::String(field.value.clone()),
-            ),
-            "ai_image_volcengine_base_url" => (
-                "ai_image_volcengine_base_url",
-                JsonValue::String(field.value.clone()),
-            ),
-            // 腾讯云语音服务配置 (TTS/ASR)
-            "tencent_secret_id" => ("tencent_secret_id", JsonValue::String(field.value.clone())),
-            "tencent_secret_key" => ("tencent_secret_key", JsonValue::String(field.value.clone())),
-            "tencent_region" => ("tencent_region", JsonValue::String(field.value.clone())),
-            "speech_provider" => ("speech_provider", JsonValue::String(field.value.clone())),
-            "speech_openai_api_key" => (
-                "speech_openai_api_key",
-                JsonValue::String(field.value.clone()),
-            ),
-            "speech_openai_base_url" => (
-                "speech_openai_base_url",
-                JsonValue::String(field.value.clone()),
-            ),
-            "speech_openrouter_api_key" => (
-                "speech_openrouter_api_key",
-                JsonValue::String(field.value.clone()),
-            ),
             "provider_openai_api_key" => (
                 "provider_openai_api_key",
-                JsonValue::String(field.value.clone()),
-            ),
-            "provider_openai_base_url" => (
-                "provider_openai_base_url",
                 JsonValue::String(field.value.clone()),
             ),
             "provider_openrouter_api_key" => (
@@ -544,10 +458,6 @@ pub(crate) fn collect_database_updates_with_vendor(
                 "provider_volcengine_api_key",
                 JsonValue::String(field.value.clone()),
             ),
-            "provider_volcengine_base_url" => (
-                "provider_volcengine_base_url",
-                JsonValue::String(field.value.clone()),
-            ),
             "speech_stt_model" => ("speech_stt_model", JsonValue::String(field.value.clone())),
             "speech_tts_model" => ("speech_tts_model", JsonValue::String(field.value.clone())),
             "speech_tts_voice" => ("speech_tts_voice", JsonValue::String(field.value.clone())),
@@ -556,27 +466,23 @@ pub(crate) fn collect_database_updates_with_vendor(
             "pro_ai_source" => ("pro_ai_source", JsonValue::String(field.value.clone())),
             "ai_image_source" => ("ai_image_source", JsonValue::String(field.value.clone())),
             "speech_source" => ("speech_source", JsonValue::String(field.value.clone())),
-            "agora_convo_enabled" => (
-                "agora_convo_enabled",
-                JsonValue::Bool(field.value == "true"),
-            ),
-            "agora_app_id" => ("agora_app_id", JsonValue::String(field.value.clone())),
-            "agora_app_certificate" => (
-                "agora_app_certificate",
-                JsonValue::String(field.value.clone()),
-            ),
-            "agora_customer_id" => ("agora_customer_id", JsonValue::String(field.value.clone())),
-            "agora_customer_secret" => (
-                "agora_customer_secret",
-                JsonValue::String(field.value.clone()),
-            ),
-            "agora_api_base" => ("agora_api_base", JsonValue::String(field.value.clone())),
             "qq_bot_enabled" => (
                 "qq_bot_enabled",
                 JsonValue::Bool(field.value == "true" || field.value == "1"),
             ),
             "qq_bot_app_id" => ("qq_bot_app_id", JsonValue::String(field.value.clone())),
             "qq_bot_app_secret" => ("qq_bot_app_secret", JsonValue::String(field.value.clone())),
+            "qq_bot_groups_enabled" => (
+                "qq_bot_groups_enabled",
+                JsonValue::Bool(field.value == "true" || field.value == "1"),
+            ),
+            "qq_bot_group_ids" => (
+                "qq_bot_group_ids",
+                JsonValue::String(
+                    crate::services::qq_bot::normalize_group_ids(&field.value)
+                        .map_err(|error| format!("invalid qq_bot_group_ids: {error}"))?,
+                ),
+            ),
             "telegram_bot_enabled" => (
                 "telegram_bot_enabled",
                 JsonValue::Bool(field.value == "true" || field.value == "1"),
@@ -587,6 +493,10 @@ pub(crate) fn collect_database_updates_with_vendor(
                 JsonValue::Bool(field.value == "true" || field.value == "1"),
             ),
             "discord_bot_token" => ("discord_bot_token", JsonValue::String(field.value.clone())),
+            "discord_bot_hear_other_bots" => (
+                "discord_bot_hear_other_bots",
+                JsonValue::Bool(field.value == "true" || field.value == "1"),
+            ),
             "feishu_bot_enabled" => (
                 "feishu_bot_enabled",
                 JsonValue::Bool(field.value == "true" || field.value == "1"),
@@ -594,6 +504,28 @@ pub(crate) fn collect_database_updates_with_vendor(
             "feishu_bot_app_id" => ("feishu_bot_app_id", JsonValue::String(field.value.clone())),
             "feishu_bot_app_secret" => (
                 "feishu_bot_app_secret",
+                JsonValue::String(field.value.clone()),
+            ),
+            "onebot_bot_enabled" => (
+                "onebot_bot_enabled",
+                JsonValue::Bool(field.value == "true" || field.value == "1"),
+            ),
+            "onebot_bot_ws_url" => ("onebot_bot_ws_url", JsonValue::String(field.value.clone())),
+            "onebot_bot_groups_enabled" => (
+                "onebot_bot_groups_enabled",
+                JsonValue::Bool(field.value == "true" || field.value == "1"),
+            ),
+            "onebot_bot_group_ids" => (
+                "onebot_bot_group_ids",
+                JsonValue::String(
+                    myriad_agent_rules::onebot::rules::normalize_onebot_group_allowlist(
+                        &field.value,
+                    )
+                    .map_err(|error| format!("invalid onebot_bot_group_ids: {error}"))?,
+                ),
+            ),
+            "onebot_bot_access_token" => (
+                "onebot_bot_access_token",
                 JsonValue::String(field.value.clone()),
             ),
             "ai_vendor_sources" => {
@@ -610,30 +542,38 @@ pub(crate) fn collect_database_updates_with_vendor(
         // 掩码：保持库里原值。空密钥：写成 null 清除（与平台凭证同一套）。
         let allow_empty = matches!(
             field.key.as_str(),
-            "speech_provider"
-                | "speech_stt_model"
+            "speech_stt_model"
                 | "speech_tts_model"
                 | "speech_tts_voice"
-                | "provider_openai_base_url"
-                | "provider_volcengine_base_url"
                 | "ai_source"
                 | "lite_ai_source"
+                // Cleared: Lite is not used (there is no switch).
+                | "lite_ai_model"
                 // Cleared: judgments go back to Lite's own model.
-                | "lite_judge_model"
+                | "aux_judge_model"
+                // Cleared: recall goes back to words alone.
+                | "aux_embedding_model"
+                // Cleared: judgments and embeddings go back to Lite's source.
+                | "aux_ai_source"
+                // Cleared: with Pro on, its work goes to Standard.
+                | "pro_ai_model"
                 | "pro_ai_source"
                 | "ai_image_source"
                 | "speech_source"
                 | "ai_vendor_sources"
-                | "agora_convo_enabled"
-                | "agora_app_id"
-                | "agora_customer_id"
-                | "agora_api_base"
                 | "qq_bot_enabled"
                 | "qq_bot_app_id"
+                | "qq_bot_groups_enabled"
+                | "qq_bot_group_ids"
                 | "telegram_bot_enabled"
                 | "discord_bot_enabled"
+                | "discord_bot_hear_other_bots"
                 | "feishu_bot_enabled"
                 | "feishu_bot_app_id"
+                | "onebot_bot_enabled"
+                | "onebot_bot_groups_enabled"
+                | "onebot_bot_group_ids"
+                | "onebot_bot_ws_url"
         );
         if is_masked(&field.value) {
             continue;
@@ -648,30 +588,6 @@ pub(crate) fn collect_database_updates_with_vendor(
         }
         updates.insert(key.to_string(), json_value);
     }
-
-    if updates.contains_key("ai_vendor_sources") {
-        let has_agora = updates
-            .get("ai_vendor_sources")
-            .and_then(JsonValue::as_array)
-            .is_some_and(|sources| sources.iter().any(vendor_json_is_agora));
-        if !has_agora {
-            updates.insert("agora_convo_enabled".to_string(), JsonValue::Bool(false));
-            updates.insert("agora_app_id".to_string(), JsonValue::String(String::new()));
-            updates.insert(
-                "agora_app_certificate".to_string(),
-                JsonValue::String(String::new()),
-            );
-            updates.insert(
-                "agora_customer_id".to_string(),
-                JsonValue::String(String::new()),
-            );
-            updates.insert(
-                "agora_customer_secret".to_string(),
-                JsonValue::String(String::new()),
-            );
-        }
-    }
-
     // 保存独立 Tripo 3D 配置。密钥掩码必须保留库中原值。
     for field in &config.tripo_config.config_fields {
         let value = field.value.trim();
@@ -733,16 +649,6 @@ pub(crate) fn collect_database_updates_with_vendor(
         }
     }
 
-    // 保存报告配置
-    for field in &config.report_config.config_fields {
-        if field.key == "topic_style" && !field.value.is_empty() {
-            updates.insert(
-                "topic_style".to_string(),
-                JsonValue::String(field.value.clone()),
-            );
-        }
-    }
-
     // 保存 UI 配置
     for field in &config.ui_config.config_fields {
         let (key, json_value) = match field.key.as_str() {
@@ -798,8 +704,13 @@ pub(crate) fn collect_database_updates_with_vendor(
             }
             "site_title" | "ga_measurement_id" | "umami_website_id" | "music_source"
             | "site_icp" | "site_gongan" | "cloud_sponsors" | "site_footer_custom"
-            | "proxy_bypass" => {
+            | "proxy_bypass" | "merope_voice_voice" => {
                 updates.insert(field.key.clone(), JsonValue::String(field.value.clone()));
+                continue;
+            }
+            "merope_voice_mode" => {
+                let mode = crate::config::DynamicConfig::voice_mode_choice(&field.value);
+                updates.insert(field.key.clone(), JsonValue::String(mode.to_string()));
                 continue;
             }
             "site_visibility_policy" => {
@@ -939,6 +850,15 @@ pub(crate) fn collect_database_updates_with_vendor(
             "precise_location_enabled" => {
                 let enabled = field.value == "true";
                 ("precise_location_enabled", JsonValue::Bool(enabled))
+            }
+            "outbound_fake_ip_ranges" => {
+                let ranges = crate::services::outbound_security::parse_configured_fake_ip_ranges(
+                    &JsonValue::String(field.value.clone()),
+                )?;
+                // Empty is meaningful: clear the exceptions rather than keep
+                // the previous list (or revive the legacy enabled switch).
+                updates.insert("outbound_fake_ip_ranges".to_string(), json!(ranges));
+                continue;
             }
             "merope_enabled" => {
                 let enabled = field.value == "true";
@@ -1184,10 +1104,58 @@ mod tests {
         let persist = src
             .split("async fn save_to_database")
             .nth(1)
-            .and_then(|rest| rest.split("fn vendor_json_is_agora").next())
+            .and_then(|rest| rest.split("fn merge_vendor_source_secrets_with").next())
             .expect("save_to_database");
         assert!(persist.contains("ConfigPersistError::Invalid"));
         assert!(!persist.contains("ErrorKind::InvalidInput"));
+    }
+
+    fn ai_fields(fields: &[(&str, &str)]) -> ConfigResponse {
+        ConfigResponse {
+            ai_config: AiConfig {
+                config_fields: fields
+                    .iter()
+                    .map(|(key, value)| ConfigField {
+                        key: key.to_string(),
+                        value: value.to_string(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn each_tier_saves_one_model_and_lite_can_be_cleared() {
+        let saved = collect_database_updates(&ai_fields(&[
+            ("ai_model", "minimax/minimax-m3"),
+            ("lite_ai_model", ""),
+            ("pro_ai_model", "anthropic/claude-opus-5.5"),
+            ("aux_judge_model", ""),
+            ("aux_embedding_model", "perplexity/pplx-embed-v1-0.6b"),
+        ]))
+        .unwrap();
+        assert_eq!(saved.get("ai_model"), Some(&json!("minimax/minimax-m3")));
+        // Cleared: Lite is not used.
+        assert_eq!(saved.get("lite_ai_model"), Some(&json!("")));
+        assert_eq!(saved.get("aux_judge_model"), Some(&json!("")));
+        assert_eq!(
+            saved.get("aux_embedding_model"),
+            Some(&json!("perplexity/pplx-embed-v1-0.6b"))
+        );
+        // Old field names from a stale page are not saved.
+        let stale = collect_database_updates(&ai_fields(&[
+            ("lite_enabled", "true"),
+            ("lite_openai_model", "lite/model"),
+            ("provider", "openai"),
+        ]))
+        .unwrap();
+        assert!(
+            stale.is_empty(),
+            "stale AI fields must not produce database updates"
+        );
     }
 
     #[test]

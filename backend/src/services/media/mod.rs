@@ -8,55 +8,115 @@
 mod access;
 mod assets;
 mod binding;
+mod cache_import;
 mod cite;
 mod error;
 #[cfg(test)]
 mod integration_tests;
-pub(crate) mod legacy;
 mod maintenance;
-mod migration;
+mod origins;
 mod recovery;
 #[cfg(test)]
 mod reference_tests;
 mod references;
+mod remote;
+mod retire;
 mod scan;
 pub(crate) mod serve;
 mod store;
 #[cfg(test)]
 mod test_support;
 mod types;
-pub(crate) mod upgrade;
+mod upgrade_preflight;
 mod urls;
 mod validate;
 
-pub use access::{can_manage, can_read};
-pub use binding::{Authority, Bound, Citation, Citations, Consumer, Unresolved, Visibility, bind};
+pub use binding::{Authority, Citations, Consumer, Unresolved, bind};
+#[cfg(test)]
+pub use cite::bind_and_publish_wallpaper;
 pub use cite::{
-    bind_ai_task, bind_and_publish_dashboard_layout, bind_and_publish_site_image,
-    bind_and_publish_wallpaper, bind_note_draft, bind_note_published, bind_persona, bind_rss_item,
-    bind_run_input, clear_note_doc, clear_rss_source, extract_registered_paths,
-    normalize_cited_media, normalize_local_url, resolve_asset_id,
+    bind_ai_task, bind_and_publish_dashboard_layout, bind_and_publish_site_image, bind_note_draft,
+    bind_note_published, bind_persona, bind_rss_item, bind_run_input, clear_note_doc,
+    clear_rss_source, normalize_cited_media, normalize_local_url, resolve_asset_id,
 };
 pub(crate) use cite::{
     bind_restored_dashboard_layout, bind_restored_site_image, sync_note_history_refs,
 };
 pub use error::MediaError;
-pub use legacy::{LegacyClass, LegacyPaths};
-pub use maintenance::{maintain, prune_references, start_upgrade_worker};
-pub use recovery::{RecoverPlan, plan_recovery};
-pub use references::{active_count, parse_consumer_type};
+#[cfg(test)]
+pub use maintenance::prune_references;
+pub use maintenance::{cite_sticker_pictures, maintain};
+pub use origins::configured_origins;
+#[cfg(test)]
+pub use references::active_count;
+pub(crate) use retire::retire_legacy_media;
 pub use scan::catalog_labels_for_assets;
 pub use serve::{
-    FileServe, NO_STORE, ServeOutcome, resolve_alias_or_legacy, resolve_authenticated_content,
+    FileServe, NO_STORE, ServeOutcome, resolve_authenticated_content, resolve_cached_image,
     resolve_private_asset, resolve_public_asset,
 };
 pub use store::MediaStore;
+#[cfg(test)]
+pub use types::MediaScope;
 pub use types::{
-    DeleteOutcome, MediaActor, MediaAsset, MediaContext, MediaExposure, MediaScope, MediaSource,
-    MediaState, NewMediaBytes, RecoveryReport, task_media_context,
+    DeleteOutcome, MediaActor, MediaAsset, MediaContext, MediaExposure, MediaSource, MediaState,
+    NewMediaBytes, RecoveryReport, task_media_context,
 };
-pub use urls::{cite_local_path, content_path, public_path, registered_local_path, storage_key};
-pub use validate::{ValidatedPayload, allowed_media_mimes, validate_bytes};
+pub(crate) use upgrade_preflight::prepare_legacy_media_upgrade;
+#[cfg(test)]
+pub use urls::storage_key;
+pub use urls::{cite_local_path, content_path, registered_local_path};
+
+/// Guest-readable media bytes for local-music playback/covers (public exposure only).
+pub async fn resolve_guest_media_bytes(
+    db: &DatabaseConnection,
+    media_id: i32,
+) -> Result<(String, Vec<u8>), MediaError> {
+    use sea_orm::EntityTrait;
+    let row = crate::models::entities::media_assets::Entity::find_by_id(media_id)
+        .one(db)
+        .await
+        .map_err(|_| MediaError::StoreFailed)?
+        .ok_or_else(|| MediaError::invalid("Media not found"))?;
+    if row.exposure.as_deref() != Some("public") {
+        return Err(MediaError::invalid("Media is not public"));
+    }
+    if row.state.as_deref() != Some("ready") {
+        return Err(MediaError::invalid("Media is not ready"));
+    }
+    let key = row.storage_key.ok_or(MediaError::StoreFailed)?;
+    let store = MediaStore::new(crate::services::data_paths::paths().media.clone());
+    let path = store.final_path(&key)?;
+    let bytes = tokio::fs::read(path)
+        .await
+        .map_err(|_| MediaError::StoreFailed)?;
+    Ok((row.mime, bytes))
+}
+pub use validate::{
+    allowed_media_mimes, audio_mime_from_filename, canonical_mime_alias, validate_bytes,
+};
+
+/// Resolve a multipart audio MIME for storage: alias-canonicalize, then filename fallback.
+pub fn resolve_upload_audio_mime(claimed: &str, filename: &str) -> String {
+    let canonical = canonical_mime_alias(claimed);
+    if allowed_media_mimes().any(|allowed| allowed == canonical) {
+        return canonical;
+    }
+    if let Some(from_name) = audio_mime_from_filename(filename) {
+        return from_name.to_string();
+    }
+    if canonical.is_empty() || canonical == "application/octet-stream" {
+        if let Some(from_name) = audio_mime_from_filename(filename) {
+            return from_name.to_string();
+        }
+    }
+    // Keep claimed for the error path (normalize_mime will reject with a clear message).
+    if canonical.is_empty() {
+        claimed.trim().to_ascii_lowercase()
+    } else {
+        canonical
+    }
+}
 
 use sea_orm::{DatabaseConnection, TransactionTrait};
 use uuid::Uuid;
@@ -172,7 +232,7 @@ impl MediaService {
             || row.write_token != Some(token)
             || row
                 .write_lease_until
-                .is_none_or(|until| until <= chrono::Utc::now())
+                .is_none_or(|until| until <= crate::clock::now())
         {
             return Err(MediaError::NotReady);
         }
@@ -221,6 +281,23 @@ impl MediaService {
             )
             .await?;
         Ok(asset)
+    }
+
+    /// The ready asset `ctx`'s producer key already made, if there is one.
+    pub async fn ready_by_producer(
+        &self,
+        db: &DatabaseConnection,
+        ctx: &MediaContext,
+    ) -> Result<Option<MediaAsset>, MediaError> {
+        match assets::find_by_producer(db, ctx).await? {
+            Some(existing)
+                if MediaState::parse(existing.state.as_deref().unwrap_or("")).ok()
+                    == Some(MediaState::Ready) =>
+            {
+                Ok(Some(assets::to_domain(existing, 0)?))
+            }
+            _ => Ok(None),
+        }
     }
 
     /// Persist bytes as a ready asset. `created` is false when `producer_key` hits.
@@ -427,10 +504,12 @@ mod tests {
             include_str!("access.rs"),
             include_str!("assets.rs"),
             include_str!("error.rs"),
-            include_str!("legacy.rs"),
-            include_str!("migration.rs"),
+            include_str!("cache_import.rs"),
+            include_str!("origins.rs"),
             include_str!("recovery.rs"),
+            include_str!("retire.rs"),
             include_str!("references.rs"),
+            include_str!("remote.rs"),
             include_str!("cite.rs"),
             include_str!("scan.rs"),
             include_str!("serve.rs"),
@@ -463,6 +542,8 @@ mod tests {
 
     #[test]
     fn allowed_mimes_keep_current_upload_surface() {
+        // Product intent: the shared media catalog accepts images, video, and
+        // local-music audio (mp3/flac/ogg) through the same upload surface.
         let mimes: Vec<_> = allowed_media_mimes().collect();
         assert_eq!(
             mimes,
@@ -474,6 +555,12 @@ mod tests {
                 "video/mp4",
                 "video/webm",
                 "video/quicktime",
+                "audio/mpeg",
+                "audio/mp4",
+                "audio/flac",
+                "audio/wav",
+                "audio/ogg",
+                "audio/aac",
             ]
         );
     }

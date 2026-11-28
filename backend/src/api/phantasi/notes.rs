@@ -10,7 +10,7 @@
 //!
 //! 渲染只在写入这一侧发生。读路径永远读 `content`，绝不在渲染一次 ——
 //! 否则阅读器、RSS、联邦三处会各自拿到一份不同的 HTML。
-//! 对外订阅走 `GET /journal/notes.xml`（`/api/phantasi/notes.xml` 同一份）。
+//! 对外订阅走 `GET /api/phantasi/notes.xml`。
 //! 默认关；站长在工作台打开，且 Phantasi 对访客开放，地址才存在。
 
 use axum::{
@@ -30,6 +30,7 @@ use crate::models::entities::{phantasi_items, phantasi_sources};
 
 /// 笔记落在「我」分类下 —— 这是站内唯一可做文章级 SEO 的分类。
 /// 直接引用 `api::seo` 的那份取值，不另抄一个字面量。
+#[cfg(test)]
 use crate::api::seo::PHANTASI_MINE_CATEGORY as NOTE_SOURCE_CATEGORY;
 
 #[derive(Debug, Deserialize)]

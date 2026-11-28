@@ -1,16 +1,17 @@
-use axum::{
-    Json,
-    extract::Request,
-    http::{HeaderMap, Method, StatusCode, header},
-    middleware::Next,
-    response::{IntoResponse, Response},
-};
+use axum::Json;
+use axum::extract::Request;
+#[cfg(test)]
+use axum::http::header;
+use axum::http::{HeaderMap, Method, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, KeyInit, Mac};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+#[cfg(test)]
 use std::env;
 use subtle::ConstantTimeEq;
 
@@ -90,7 +91,7 @@ fn configured_csrf_key() -> Option<[u8; 32]> {
 }
 
 fn unix_now() -> i64 {
-    chrono::Utc::now().timestamp()
+    crate::clock::now().timestamp()
 }
 
 fn sign_csrf_body(key: &[u8; 32], signed_body: &str) -> Option<[u8; 32]> {
@@ -434,7 +435,6 @@ pub(crate) fn is_csrf_exempt(path: &str) -> bool {
         || path.starts_with("/api/ai/") // AI 推荐等公开接口
         // 仅公开写入埋点；export/import/summary 需会话 + CSRF（admin）
         || path.starts_with("/api/analytics/collect")
-        || path.starts_with("/api/analytics/pageview")
         // HMAC-authenticated inbound routes ignore cookies; other programs
         // must not need a browser CSRF token.
         || path.starts_with("/tapi/")
@@ -518,7 +518,7 @@ mod tests {
     fn mint_test_jwt_with_epoch(sub: &str, username: &str, epoch: i64) -> String {
         ensure_jwt_secret();
         let secret = env::var("JWT_SECRET").expect("JWT_SECRET");
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::clock::now().timestamp();
         let claims = Claims {
             sub: sub.to_string(),
             username: username.to_string(),
@@ -753,7 +753,6 @@ mod tests {
         assert!(is_csrf_exempt("/health"));
         assert!(is_csrf_exempt("/api/proxy/image"));
         assert!(is_csrf_exempt("/api/analytics/collect"));
-        assert!(is_csrf_exempt("/api/analytics/pageview"));
         assert!(is_csrf_exempt("/tapi/com.example.app/sponsors"));
         assert!(!is_csrf_exempt("/api/analytics/summary"));
         assert!(!is_csrf_exempt("/api/analytics/export"));
@@ -1037,7 +1036,7 @@ mod tests {
         use axum::Router;
         use axum::body::Body;
         use axum::middleware::from_fn;
-        use axum::routing::{get, post};
+        use axum::routing::get;
         use tower::ServiceExt;
 
         async fn ok() -> &'static str {

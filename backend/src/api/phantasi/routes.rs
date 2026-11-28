@@ -11,7 +11,7 @@ use crate::services::data_paths::paths;
 
 use super::{
     applications, comments, feeds_list, feeds_opml, feeds_sources, note_docs, notes, reading_item,
-    reading_mark, reading_stats, reading_sync, reading_sync_ws,
+    reading_mark, reading_stats,
 };
 
 /// 创建 Phantasi API 路由
@@ -43,8 +43,6 @@ pub fn create_phantasi_routes(app_state: crate::state::AppState) -> Router<crate
             "/categories/{id}",
             put(feeds_sources::update_category).delete(feeds_sources::delete_category),
         )
-        .route("/topics", get(feeds_list::list_subscription_topics))
-        .route("/topics/cards", put(feeds_list::put_feed_topic_cards))
         // 笔记（站长自写内容；写路径一律管理员）
         .route(
             "/notes/rss",
@@ -118,11 +116,6 @@ pub fn create_phantasi_routes(app_state: crate::state::AppState) -> Router<crate
         // 文章获取
         .route("/items", get(feeds_list::list_items))
         .route("/items/{id}", get(reading_item::get_item))
-        .route("/items/{id}/topic", put(feeds_list::update_item_topic))
-        .route(
-            "/items/{id}/suggest-topic",
-            post(feeds_list::suggest_item_topic),
-        )
         // 阅读状态
         .route("/items/{id}/read", post(reading_mark::mark_read))
         .route("/items/{id}/unread", post(reading_mark::mark_unread))
@@ -159,8 +152,6 @@ pub fn create_phantasi_routes(app_state: crate::state::AppState) -> Router<crate
             "/comments/{id}/replies",
             get(comments::list_comment_replies),
         )
-        // 离线同步
-        .route("/sync-states", post(reading_sync::sync_states))
         // 统计信息
         .route("/stats", get(reading_stats::get_stats))
         // RSSHub 实例管理
@@ -190,7 +181,7 @@ pub fn create_phantasi_routes(app_state: crate::state::AppState) -> Router<crate
             crate::middleware::auth::optional_current_admin_auth_middleware,
         ));
 
-    // 不读凭据的路由（RSS、静态图标、图片缓存）和自带必需认证的 WebSocket
+    // 不读凭据的路由（RSS、静态图标、图片缓存）和自带必需认证的协同编辑 WebSocket
     // 不挂可选认证：过期 cookie 不能让订阅器或图片请求 401。
     Router::<crate::state::AppState>::new()
         .merge(api)
@@ -201,14 +192,6 @@ pub fn create_phantasi_routes(app_state: crate::state::AppState) -> Router<crate
             get(note_docs::note_doc_websocket).route_layer(from_fn_with_state(
                 app_state.clone(),
                 crate::middleware::auth::admin_middleware,
-            )),
-        )
-        // WebSocket（通知）
-        .route(
-            "/ws",
-            get(reading_sync_ws::phantasi_websocket).route_layer(from_fn_with_state(
-                app_state.clone(),
-                crate::middleware::auth::auth_middleware,
             )),
         )
         // 图标静态文件：Cache-Control max-age=86400；本层无 CompressionLayer
@@ -230,11 +213,6 @@ pub fn create_phantasi_routes(app_state: crate::state::AppState) -> Router<crate
         ))
 }
 
-/// Leftover `/api/brew/image-cache/*` URLs from pre-rename persona assets.
-pub fn legacy_brew_image_cache_routes() -> Router<crate::state::AppState> {
-    crate::api::media_public::brew_image_cache_routes()
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
@@ -247,10 +225,7 @@ mod tests {
         assert!(routes.contains("reading_stats::get_stats"));
         assert!(routes.contains("comments::list_comments"));
         assert!(routes.contains("super::rsshub::list_rsshub_instances"));
-        assert!(routes.contains("legacy_brew_image_cache_routes"));
-        assert!(include_str!("../../router/authenticated.rs").contains("/api/brew"));
         assert!(include_str!("reading_item.rs").contains("pub(crate) async fn get_item"));
-        assert!(!include_str!("reading_sync_ws.rs").contains("pub(crate) async fn get_item"));
         let comments = include_str!("comments.rs")
             .split("#[cfg(test)]")
             .next()
@@ -286,7 +261,6 @@ mod tests {
                 .with_state(state);
             for path in [
                 "/api/phantasi/notes.xml",
-                "/api/phantasi/ws",
                 "/api/phantasi/notes/docs/1/ws",
                 "/api/phantasi/icons/example.png",
                 "/api/phantasi/image-cache/a/b.png",
@@ -400,7 +374,6 @@ mod tests {
                 (Method::GET, "/api/phantasi/notes/docs"),
                 (Method::POST, "/api/phantasi/rsshub/health-check-all"),
                 // admin_middleware
-                (Method::POST, "/api/phantasiai/notes/edit"),
                 (
                     Method::POST,
                     "/api/phantasiai/items/1/annotations/regenerate",
@@ -408,8 +381,6 @@ mod tests {
                 (Method::POST, "/api/phantasiai/items/1/podcast/regenerate"),
                 (Method::POST, "/api/phantasiai/sources/1/style-tags"),
                 (Method::GET, "/api/phantasi/notes/docs/1/ws"),
-                // auth_middleware
-                (Method::GET, "/api/phantasi/ws"),
             ] {
                 let (status, body) = call(&app, method, path, None).await;
                 assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
@@ -424,7 +395,6 @@ mod tests {
                 (Method::GET, "/api/phantasi/items"),
                 (Method::GET, "/api/phantasi/stats"),
                 (Method::GET, "/api/phantasi/notes/docs"),
-                (Method::POST, "/api/phantasiai/notes/edit"),
                 (Method::POST, "/api/phantasiai/sources/1/style-tags"),
             ] {
                 let (_, body) = call(&app, method, path, Some("not-a-jwt")).await;

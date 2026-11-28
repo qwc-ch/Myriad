@@ -51,7 +51,6 @@ import {
   CONFIG_TOURS,
   HOME_TOURS,
   LIBRARY_TOURS,
-  REPORTS_TOURS,
   TAPP_DETAIL_TOURS,
   TAPP_PLAYGROUND_TOURS,
   TAPP_TOURS,
@@ -321,7 +320,7 @@ describe('tour hint copy', () => {
     home: '首页',
     library: '资料库',
     phantasi: 'Phantasi',
-    reports: '报告',
+    studio: '工作台',
     tapp: 'Tapp',
     config: '配置',
     agent: 'Agent',
@@ -331,6 +330,7 @@ describe('tour hint copy', () => {
     assert.equal(pageNameForPath('/', nav, '编辑模式', true), '编辑模式')
     assert.equal(pageNameForPath('/', nav, '编辑模式', false), '首页')
     assert.equal(pageNameForPath('/agent/settings', nav, '编辑模式', false), 'Agent')
+    assert.equal(pageNameForPath('/studio/notes', nav, '编辑模式', false), '工作台')
   })
 
   it('keeps library tour surfaces independent of settings pages', () => {
@@ -389,7 +389,6 @@ describe('tour hint copy', () => {
     assert.equal(tourMeasureWatchesHost('library-grid'), false)
     assert.equal(tourMeasureWatchesHost('home-grid'), true)
     assert.equal(tourMeasureWatchesHost('tapp-grid'), true)
-    assert.equal(tourMeasureWatchesHost('reports-cards'), true)
     assert.equal(tourMeasureWatchesHost('library-card'), true)
     assert.equal(tourMeasureWatchesScroll(true), false)
     assert.equal(tourMeasureWatchesScroll(false), true)
@@ -565,9 +564,9 @@ describe('tour hint copy', () => {
 })
 
 describe('page tours', () => {
-  it('registers library, reports, tapp, and owner-only config', () => {
+  it('registers library, tapp, and owner-only config', () => {
     assert.equal(pickTour(LIBRARY_TOURS, '/library', false)?.id, 'library-visitor')
-    assert.equal(pickTour(REPORTS_TOURS, '/reports', true)?.id, 'reports-owner')
+    assert.equal(pickTour(TOURS, '/reports', true), null)
     assert.equal(pickTour(TAPP_TOURS, '/tapp', false)?.id, 'tapp-visitor')
     assert.equal(pickTour(TOURS, '/tapp/store', true), null)
     assert.equal(pickTour(TOURS, '/tapp/store', false), null)
@@ -596,13 +595,18 @@ describe('page tours', () => {
     assert.equal(pickTour(TOURS, '/config', true)?.id, 'config-owner')
   })
 
-  it('registers journal boards without including readers or workbench', () => {
-    for (const route of ['/journal', '/journal/feeds', '/journal/notes', '/journal/friends']) {
-      assert.equal(pickTour(TOURS, route, true)?.id, 'journal-owner')
-      assert.equal(pickTour(TOURS, route, false)?.id, 'journal-visitor')
+  it('does not register tours for the retired journal routes', () => {
+    for (const route of [
+      '/journal',
+      '/journal/feeds',
+      '/journal/notes',
+      '/journal/friends',
+      '/journal/workbench',
+      '/journal/articles/1',
+    ]) {
+      assert.equal(pickTour(TOURS, route, true), null)
+      assert.equal(pickTour(TOURS, route, false), null)
     }
-    assert.equal(pickTour(TOURS, '/journal/workbench', true), null)
-    assert.equal(pickTour(TOURS, '/journal/articles/1', true), null)
     assert.equal(pickTour(TOURS, '/phantasi', true), null)
     assert.equal(pickTour(TOURS, '/phantasi/item/1', true), null)
   })
@@ -695,14 +699,6 @@ describe('page tours', () => {
         'tapp-install',
         'tapp-grid-owner',
       ],
-    )
-    assert.equal(
-      pickTour(REPORTS_TOURS, '/reports', false)?.steps.at(-1)?.id,
-      'reports-cards',
-    )
-    assert.equal(
-      pickTour(REPORTS_TOURS, '/reports', true)?.steps.at(-1)?.id,
-      'reports-cards-owner',
     )
     assert.equal(
       pickTour(CONFIG_TOURS, '/config', true)?.steps.some(

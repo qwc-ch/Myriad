@@ -7,18 +7,19 @@
 //! - terminal retention and waiting-input timeout decisions
 //! - in-memory status count aggregation
 
+#[cfg(test)]
+pub use myriad_agent_rules::session_id_from_lane_key;
 pub use myriad_agent_rules::{
-    TERMINAL_RETENTION_HOURS, WAITING_INPUT_TIMEOUT_HOURS, is_cancellable_task_status,
-    is_terminal_past_retention, is_waiting_input_timed_out, lane_id_from_user_session,
-    session_id_from_lane_id, session_id_from_lane_key, status_counts_from_iter,
-    task_status_from_db_str, task_status_to_db_str, waiting_input_timeout_error,
+    is_cancellable_task_status, is_terminal_past_retention, is_waiting_input_timed_out,
+    session_id_from_lane_id, status_counts_from_iter, task_status_from_db_str,
+    task_status_to_db_str, waiting_input_timeout_error,
 };
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::services::agent::types::TaskStatus;
-    use chrono::{Duration, Utc};
+    use chrono::Duration;
 
     #[test]
     fn cancellable_statuses_include_active_and_wait() {
@@ -67,17 +68,11 @@ mod tests {
             session_id_from_lane_id(Some("user:1:session:s1")),
             Some("s1".into())
         );
-        assert_eq!(
-            lane_id_from_user_session(7, "ses_x"),
-            Some("user:7:session:ses_x".into())
-        );
-        assert_eq!(lane_id_from_user_session(7, "  "), None);
-        assert_eq!(lane_id_from_user_session(7, ""), None);
     }
 
     #[test]
     fn retention_and_waiting_timeout() {
-        let now = Utc::now();
+        let now = crate::clock::now();
         assert!(!is_terminal_past_retention(now - Duration::hours(23), now));
         assert!(is_terminal_past_retention(now - Duration::hours(25), now));
         assert!(!is_waiting_input_timed_out(now - Duration::hours(2), now));

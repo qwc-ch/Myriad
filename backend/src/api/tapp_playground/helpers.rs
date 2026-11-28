@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::api::tapp_store::{TappAiOperation, TappAiOutputFormat};
+#[cfg(test)]
 use serde_json::json;
 use std::collections::HashSet;
 
@@ -759,7 +760,7 @@ pub(super) fn validate_sdk_namespaces(fields: &[(&str, &str)]) -> Result<(), Str
 ///
 /// Manifest `permissions` are declared names. Preview only warns on names
 /// outside this allowlist; it does not grant. Keep in sync with frontend
-/// `PREVIEW_PERMISSIONS` in `frontend/src/tapp/utils/previewGrants.ts`.
+/// `PREVIEW_PERMISSIONS` in `tapp/runtime/src/previewGrants.ts`.
 pub(super) const PREVIEW_PERMISSIONS: &[&str] = &[
     "storage:read",
     "storage:write",
@@ -767,6 +768,7 @@ pub(super) const PREVIEW_PERMISSIONS: &[&str] = &[
     "ui:confirm",
     "ui:fullscreen",
     "ui:openUrl",
+    "media:remote",
 ];
 
 pub(super) fn preview_warnings(permissions: &[String]) -> Vec<String> {

@@ -1,0 +1,867 @@
+/*
+ * 伴读画在博客页上的样子，在宿主节点的 Shadow DOM 里，主题的样式进不来。
+ * 照改版前阅读器的两侧浮动：半透明的胶囊、细边、1rem 圆角，按钮 36px。
+ * 颜色从胶囊背后那块页面取（pagePalette.ts），写在宿主节点的 --p-* 上，深浅写在 data-scheme：
+ * 底色和文字色是主题的，强调色是主站的。取不到时用这里的后备值。
+ */
+:host {
+  all: initial;
+  color-scheme: light dark;
+}
+
+:host([data-scheme='dark']) {
+  color-scheme: dark;
+}
+
+:host([data-scheme='light']) {
+  color-scheme: light;
+}
+
+.companion {
+  --fg: var(--p-fg, light-dark(#2c2c2c, #c9c9c9));
+  --soft: var(--p-soft, light-dark(#666, #888));
+  --line: var(--p-line, light-dark(#e8e2d4, #333));
+  --chip: var(--p-chip, light-dark(rgb(255 252 245 / 86%), rgb(28 28 28 / 82%)));
+  --solid: var(--p-solid, light-dark(#f8f5ec, #1a1a1a));
+  --hover: var(--p-hover, light-dark(rgb(44 44 44 / 6%), rgb(255 255 255 / 8%)));
+  --accent: var(--p-accent, light-dark(#b8860b, #fbbf24));
+  --on-accent: var(--p-on-accent, #fff);
+  --ai: var(--p-ai, light-dark(#9333ea, #c084fc));
+
+  /* 播客不另起一套颜色：播放键是正文色，念到哪用阅读进度的强调色。 */
+  --cast: var(--accent);
+  --guest: var(--p-guest, light-dark(#8a7360, #b5a08a));
+  --badge: var(--accent);
+  --shadow: var(--p-shadow, rgb(0 0 0 / 12%));
+  --ease: cubic-bezier(0.16, 1, 0.3, 1);
+
+  color: var(--fg);
+  font: 13px/1.45 ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.companion *,
+.companion *::before,
+.companion *::after {
+  box-sizing: border-box;
+}
+
+/* 只给默认值：零特异性，各个按钮自己的字号和颜色才压得住。 */
+:where(.companion) button {
+  font: inherit;
+  color: inherit;
+}
+
+.companion svg {
+  width: 20px;
+  height: 20px;
+  flex: none;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* 胶囊：竖直居中，贴着正文两边。 */
+.capsule {
+  position: fixed;
+  z-index: 2147482900;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 1rem;
+  background: var(--chip);
+  box-shadow: 0 1px 2px var(--shadow);
+  backdrop-filter: blur(12px) saturate(1.3);
+  backdrop-filter: blur(12px) saturate(1.3);
+}
+
+.capsule {
+  /* 页面被撑宽时固定定位的参照比屏幕高（见 CompanionChrome.tsx 的 viewportRight）。 */
+  top: min(50%, 50dvh);
+  flex-direction: column;
+  transform: translateY(-50%);
+  transition:
+    opacity 0.3s var(--ease),
+    transform 0.3s var(--ease);
+}
+
+.capsule.is-hidden {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.capsule--left.is-hidden {
+  transform: translate(-24px, -50%) scale(0.92);
+}
+
+.capsule--right.is-hidden {
+  transform: translate(24px, -50%) scale(0.92);
+}
+
+.divider {
+  flex: none;
+  width: 24px;
+  height: 1px;
+  background: var(--line);
+}
+
+.btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0.55rem;
+  background: transparent;
+  color: var(--soft);
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    color 140ms ease;
+}
+
+.btn:hover,
+.btn.is-on {
+  background: var(--hover);
+  color: var(--fg);
+}
+
+.btn:focus-visible,
+.stepper button:focus-visible,
+.panel button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.btn--annotations.is-on {
+  background: color-mix(in srgb, var(--ai) 12%, transparent);
+  color: var(--ai);
+}
+
+.btn--podcast.is-on,
+.btn--podcast.is-playing {
+  background: color-mix(in srgb, var(--cast) 12%, transparent);
+  color: var(--cast);
+}
+
+.btn--podcast.is-playing svg {
+  animation: pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes pulse {
+  50% {
+    opacity: 0.45;
+  }
+}
+
+.badge {
+  position: absolute;
+  top: -2px;
+  right: -4px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--badge);
+
+  /* 一圈胶囊底色，把数字和图标隔开。 */
+  box-shadow: 0 0 0 2px var(--solid);
+  color: var(--on-accent);
+  font-size: 9.5px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  line-height: 15px;
+  text-align: center;
+}
+
+/* 进度环：点一下回到顶部。 */
+.btn--ring .ring {
+  width: 32px;
+  height: 32px;
+}
+
+.ring circle {
+  fill: none;
+  stroke-width: 2.5;
+}
+
+.ring__track {
+  stroke: var(--line);
+}
+
+.ring__fill {
+  stroke: var(--accent);
+  stroke-linecap: round;
+  transform: rotate(-90deg);
+  transform-origin: center;
+  transition: stroke-dashoffset 0.2s linear;
+}
+
+.ring text {
+  fill: currentcolor;
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 图标 + 值 −：胶囊里竖着，面板里横着（图标、−、值、+）。 */
+.stepper {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 4px;
+  border-radius: 0.75rem;
+  background: var(--hover);
+}
+
+.stepper button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0.5rem;
+  background: transparent;
+  color: var(--soft);
+  cursor: pointer;
+}
+
+.stepper button:hover {
+  background: var(--hover);
+  color: var(--fg);
+}
+
+.stepper svg {
+  width: 16px;
+  height: 16px;
+}
+
+.stepper .stepper__icon {
+  width: 16px;
+  height: 16px;
+  margin: 4px 0 2px;
+  color: var(--soft);
+}
+
+.stepper__value {
+  min-width: 2.5em;
+  color: var(--soft);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+/* 浮在左边胶囊旁边 8px 的面板，盖在正文上。 */
+.pop {
+  position: absolute;
+  top: 50%;
+  left: calc(100% + 8px);
+  transform: translateY(-50%);
+  animation: pop-in 0.25s var(--ease);
+}
+
+@keyframes pop-in {
+  from {
+    opacity: 0;
+    transform: translate(-12px, -50%) scale(0.96);
+  }
+}
+
+.panel {
+  display: flex;
+  flex-direction: column;
+  width: 20rem;
+  max-height: min(560px, calc(100vh - 32px));
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 1rem;
+  background: var(--solid);
+  box-shadow:
+    0 20px 25px -5px var(--shadow),
+    0 8px 10px -6px var(--shadow);
+}
+
+.panel__head {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-height: 46px;
+  padding: 8px 8px 8px 14px;
+  border-bottom: 1px solid var(--line);
+  font-size: 14px;
+}
+
+.panel__head strong {
+  flex: 1;
+  font-weight: 600;
+}
+
+.panel__close,
+.panel__icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 0.5rem;
+  background: transparent;
+  color: var(--soft);
+  cursor: pointer;
+}
+
+.panel__close:hover,
+.panel__icon:hover {
+  background: var(--hover);
+  color: var(--fg);
+}
+
+.panel__close svg,
+.panel__icon svg {
+  width: 16px;
+  height: 16px;
+}
+
+.panel__icon[aria-busy='true'] svg {
+  color: var(--ai);
+  animation: pulse 1.6s ease-in-out infinite;
+}
+
+.panel__body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.panel__hint {
+  margin: 0;
+  padding: 0 4px;
+  color: var(--soft);
+  font-size: 12px;
+}
+
+.panel__error {
+  margin: 0;
+  padding: 0 4px;
+  color: light-dark(#b91c1c, #fca5a5);
+  font-size: 12px;
+}
+
+.panel__generate,
+.voice__redo,
+.segment button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: transparent;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.panel__generate:hover,
+.voice__redo:hover {
+  background: var(--hover);
+}
+
+.panel__generate {
+  align-self: flex-start;
+  margin: 2px 4px;
+}
+
+.panel__generate svg {
+  width: 14px;
+  height: 14px;
+  color: var(--ai);
+}
+
+.companion button:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+/* 注释：类型、词、一行解释；选中的展开全文。 */
+.notes,
+.lines {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.note {
+  position: relative;
+  border-radius: 0.75rem;
+  transition: background-color 140ms ease;
+}
+
+.note:hover,
+.note.is-picked {
+  background: var(--hover);
+}
+
+.note__main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  padding: 10px 40px 10px 10px;
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
+}
+
+.panel .note__main:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.note__top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.note__type {
+  flex: none;
+  padding: 2px 5px;
+  border-radius: 4px;
+  font-size: 11px;
+  line-height: 1.2;
+}
+
+.note__term {
+  overflow: hidden;
+  flex: 1;
+  color: var(--fg);
+  font-size: 13px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.note__text {
+  display: -webkit-box;
+  overflow: hidden;
+  color: var(--soft);
+  font-size: 12px;
+  line-height: 1.6;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 1;
+}
+
+/* 展开：整段解释，字亮一档。 */
+.note.is-picked .note__text {
+  color: var(--fg);
+  -webkit-line-clamp: unset;
+}
+
+/* 跳去正文：右上角，指上去或展开时出来；触屏上一直在。 */
+.note__go {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 0.5rem;
+  background: transparent;
+  color: var(--soft);
+  cursor: pointer;
+  opacity: 0;
+  transition:
+    opacity 140ms ease,
+    background-color 140ms ease;
+}
+
+.note:hover .note__go,
+.note.is-picked .note__go,
+.note__go:focus-visible {
+  opacity: 1;
+}
+
+.note__go:hover {
+  background: var(--hover);
+  color: var(--fg);
+}
+
+.note__go svg {
+  width: 15px;
+  height: 15px;
+}
+
+@media (hover: none) {
+  .note__go {
+    opacity: 1;
+  }
+}
+
+.notes__group {
+  margin: 8px 10px 2px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+  color: var(--soft);
+  font-size: 11px;
+}
+
+.note[data-type='term'] .note__type {
+  background: var(--p-kind-term-bg, light-dark(#ffedd5, rgb(124 45 18 / 30%)));
+  color: var(--p-kind-term, light-dark(#ea580c, #fb923c));
+}
+
+.note[data-type='reference'] .note__type {
+  background: var(--p-kind-reference-bg, light-dark(#dbeafe, rgb(30 58 138 / 30%)));
+  color: var(--p-kind-reference, light-dark(#2563eb, #60a5fa));
+}
+
+.note[data-type='implicit'] .note__type {
+  background: var(--p-kind-implicit-bg, light-dark(#f3e8ff, rgb(88 28 135 / 30%)));
+  color: var(--p-kind-implicit, light-dark(#9333ea, #c084fc));
+}
+
+.note[data-type='context'] .note__type {
+  background: var(--p-kind-context-bg, light-dark(#dcfce7, rgb(20 83 45 / 30%)));
+  color: var(--p-kind-context, light-dark(#16a34a, #4ade80));
+}
+
+.note[data-type='abbreviation'] .note__type {
+  background: var(--p-kind-abbreviation-bg, light-dark(#fce7f3, rgb(131 24 67 / 30%)));
+  color: var(--p-kind-abbreviation, light-dark(#db2777, #f472b6));
+}
+
+/* 播客：节目、播放和声音钉在面板顶上，台词在下面滚。 */
+.deck {
+  position: sticky;
+  top: -10px;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: -10px -10px 0;
+  padding: 12px 14px 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--solid);
+}
+
+.show {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.show strong {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.show span {
+  color: var(--soft);
+  font-size: 12px;
+}
+
+.player {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.player button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--soft);
+  cursor: pointer;
+}
+
+.player button:hover {
+  background: var(--hover);
+  color: var(--fg);
+}
+
+.player svg {
+  width: 16px;
+  height: 16px;
+}
+
+.player .player__main {
+  width: 38px;
+  height: 38px;
+  margin: 0 2px;
+  background: var(--fg);
+  color: var(--solid);
+}
+
+.player .player__main:hover {
+  background: color-mix(in srgb, var(--fg) 85%, var(--solid));
+  color: var(--solid);
+}
+
+.player .player__main svg {
+  width: 18px;
+  height: 18px;
+}
+
+/* 念到第几句：一条细线。 */
+.player__track {
+  height: 3px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--line);
+}
+
+.player__track span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--cast);
+  transition: width 0.3s var(--ease);
+}
+
+.player .player__stop svg {
+  width: 11px;
+  height: 11px;
+  fill: currentcolor;
+}
+
+.player__at {
+  margin-left: auto;
+  color: var(--soft);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.voice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.segment {
+  display: inline-flex;
+  gap: 2px;
+}
+
+.segment button[aria-pressed='true'] {
+  border-color: var(--cast);
+  color: var(--cast);
+}
+
+.voice label {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+}
+
+.voice select {
+  max-width: 9rem;
+  padding: 3px 6px;
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  background: var(--chip);
+  color: inherit;
+  font: inherit;
+}
+
+.line {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 0.5rem;
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
+}
+
+.line:hover {
+  background: var(--hover);
+}
+
+.line > span:last-child {
+  color: var(--soft);
+  font-size: 12.5px;
+  line-height: 1.65;
+}
+
+.line.is-current {
+  background: color-mix(in srgb, var(--cast) 10%, transparent);
+}
+
+.line.is-current > span:last-child {
+  color: var(--fg);
+}
+
+.line__who {
+  color: var(--soft);
+  font-size: 11px;
+}
+
+.line[data-speaker='host'] .line__who {
+  color: var(--accent);
+}
+
+.line[data-speaker='guest'] .line__who {
+  color: var(--guest);
+}
+
+/*
+ * 手机和窄窗口：并成一个竖胶囊贴在窗口右边，面板从底下升起，
+ * 盖过主站的导航岛（2147483000），在创作台之下。
+ */
+.capsule--rail {
+  gap: 6px;
+  padding: 6px;
+
+  /* 压在正文上面，透出来的字会和按钮打架：底色厚一些。 */
+  background: color-mix(in srgb, var(--solid) 94%, transparent);
+  box-shadow: 0 4px 16px var(--shadow);
+}
+
+.scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483100;
+  background: rgb(0 0 0 / 50%);
+  animation: fade-in 0.2s ease;
+}
+
+.sheet {
+  position: fixed;
+
+  /* 页面被撑宽时只占屏幕那么大，见 CompanionChrome.tsx 的 viewportRight。 */
+  right: max(0px, calc(100% - 100vw));
+  bottom: max(0px, calc(100% - 100dvh));
+  left: 0;
+  z-index: 2147483110;
+  animation: sheet-in 0.35s var(--ease);
+}
+
+.sheet .panel {
+  position: relative;
+  width: 100%;
+  max-height: 60vh;
+  padding-top: 10px;
+  padding-bottom: env(safe-area-inset-bottom);
+  border-width: 1px 0 0;
+  border-radius: 1rem 1rem 0 0;
+}
+
+/* 顶上一道把手，看得出是从底下升起来的一张。 */
+.sheet .panel::before {
+  position: absolute;
+  top: 6px;
+  left: 50%;
+  width: 36px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--line);
+  content: '';
+  transform: translateX(-50%);
+}
+
+.reading {
+  display: flex;
+  justify-content: center;
+  gap: 16px;
+  padding: 8px 0;
+}
+
+.reading .stepper {
+  flex-direction: row;
+  padding: 4px 8px;
+}
+
+.reading .stepper__icon {
+  margin: 0 4px 0 2px;
+}
+
+.reading .stepper__down {
+  order: 1;
+}
+
+.reading .stepper__value {
+  order: 2;
+}
+
+.reading .stepper__up {
+  order: 3;
+}
+
+.reading .stepper__value {
+  font-size: 12px;
+}
+
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes sheet-in {
+  from {
+    transform: translateY(100%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .capsule,
+  .capsule.is-hidden,
+  .pop,
+  .scrim,
+  .sheet {
+    animation: none;
+    transition: opacity 0.01ms;
+  }
+
+  .capsule--left.is-hidden,
+  .capsule--right.is-hidden {
+    transform: translateY(-50%);
+  }
+
+  .btn--podcast.is-playing svg {
+    animation: none;
+  }
+}
+
+@media print {
+  .companion {
+    display: none;
+  }
+}

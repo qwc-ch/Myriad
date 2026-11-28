@@ -5,8 +5,8 @@ use cron::Schedule;
 use sea_orm::{
     ActiveModelTrait,
     ActiveValue::Set,
-    ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, EntityTrait, FromQueryResult,
-    QueryFilter, QueryOrder, QuerySelect, Statement, TransactionTrait,
+    ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, EntityTrait,
+    FromQueryResult, QueryFilter, QueryOrder, QuerySelect, Statement, TransactionTrait,
     sea_query::{Expr, OnConflict},
 };
 use serde_json::json;
@@ -16,14 +16,13 @@ use std::sync::LazyLock;
 use std::sync::atomic::Ordering;
 
 use crate::services::agent::ai_process_pure::USER_TEXT_MAX_CHARS;
-use crate::services::tapp_registry::{self as shared_registry};
+use crate::services::runtime_registry::{self as shared_registry};
 use crate::services::tapp_storage::{
     read_storage_value, validate_sandbox_storage_key, validate_storage_value_size,
     write_storage_value,
 };
 use myriad_tapp_contract::manifest::TappAiOperation;
 
-use crate::GLOBAL_DYNAMIC_CONFIG;
 use crate::models::entities::tapp_scheduled_tasks::{
     self, BackendAction, BackendActionWrapper, ExecutionTarget, MissedPolicy, RetryConfig,
     ScheduleConfig, ScheduleType, TaskScope, TaskStats,
@@ -95,7 +94,7 @@ impl TappSchedulerEngine {
 
     /// 主调度循环 tick
     async fn tick(db: &DatabaseConnection) -> Result<(), String> {
-        let now = Utc::now();
+        let now = crate::clock::now();
         tracing::debug!("[TappScheduler] Tick at {}", now);
 
         // 浏览器离线或 core 被销毁时可能收不到 task:complete；定期收敛悬挂执行，
@@ -183,25 +182,26 @@ impl TappSchedulerEngine {
         db: &DatabaseConnection,
         due_cutoff: DateTime<Utc>,
     ) -> Result<Option<tapp_scheduled_tasks::Model>, String> {
-        let claim_now = Utc::now();
+        let claim_now = crate::clock::now();
         let txn = db
             .begin()
             .await
             .map_err(|error| scheduler_store_failed("begin claim", error))?;
-        let current = tapp_scheduled_tasks::Model::find_by_statement(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            r#"SELECT * FROM tapp_scheduled_tasks
+        let current =
+            tapp_scheduled_tasks::Model::find_by_statement(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                r#"SELECT * FROM tapp_scheduled_tasks
                WHERE enabled = TRUE
                  AND next_run_at IS NOT NULL
                  AND next_run_at <= $1
                ORDER BY next_run_at ASC
                LIMIT 1
                FOR UPDATE SKIP LOCKED"#,
-            [due_cutoff.into()],
-        ))
-        .one(&txn)
-        .await
-        .map_err(|error| scheduler_store_failed("lock due task", error))?;
+                [due_cutoff.into()],
+            ))
+            .one(&txn)
+            .await
+            .map_err(|error| scheduler_store_failed("lock due task", error))?;
         let Some(current) = current else {
             txn.rollback().await.ok();
             return Ok(None);
@@ -304,7 +304,7 @@ impl TappSchedulerEngine {
                     serde_json::from_value::<ScheduleConfig>(task.schedule_config.clone())
                 {
                     if let Some(cron_str) = config.cron {
-                        if let Ok(schedule) = cron::Schedule::from_str(&cron_str) {
+                        if let Ok(schedule) = parse_cron_schedule(&cron_str) {
                             let mut count = 0i64;
                             for next in schedule.after(&next_run) {
                                 if next >= now {
@@ -346,7 +346,7 @@ impl TappSchedulerEngine {
 
         let mut active: tapp_scheduled_tasks::ActiveModel = current.into();
         active.stats = Set(serde_json::to_value(&stats).unwrap_or(json!({})));
-        active.updated_at = Set(Utc::now().into());
+        active.updated_at = Set(crate::clock::now().into());
 
         active
             .update(&txn)
@@ -419,7 +419,7 @@ impl TappSchedulerEngine {
         retry_count: i32,
         final_attempt: bool,
     ) -> Result<(), String> {
-        let now = Utc::now();
+        let now = crate::clock::now();
         let scheduled_at = task.next_run_at.unwrap_or(now.into());
 
         tracing::info!(
@@ -543,13 +543,23 @@ impl TappSchedulerEngine {
             match Self::enqueue_frontend_message(db, task, &message).await {
                 Ok(deliveries) if deliveries > 0 => awaiting_frontend = true,
                 Ok(_) => {
-                    tracing::warn!(
+                    tracing::info!(
                         task_id = %task.task_id,
                         tapp_id = %task.tapp_id,
-                        "[TappScheduler] No live frontend scheduler audience"
+                        "[TappScheduler] Skipped frontend execution: no live scheduler audience"
                     );
-                    error = Some("No frontend scheduler subscribers".to_string());
-                    status = ExecutionStatus::Failed;
+                    // No audience is expected when every browser is closed. Keep any
+                    // successful backend result, but do not retry the occurrence or
+                    // treat its unexecuted frontend phase as an execution failure.
+                    result = Some(json!({
+                        "reason": "no_audience",
+                        "backend": result.map(|value| json!({
+                            "status": "success",
+                            "result": value,
+                        })),
+                        "frontend": { "status": "skipped", "reason": "no_audience" },
+                    }));
+                    status = ExecutionStatus::Skipped;
                 }
                 Err(dispatch_error) => {
                     tracing::error!(
@@ -580,7 +590,7 @@ impl TappSchedulerEngine {
 
         // 更新执行记录
         let mut execution_update: tapp_task_executions::ActiveModel = execution.into();
-        execution_update.completed_at = Set(Some(Utc::now().into()));
+        execution_update.completed_at = Set(Some(crate::clock::now().into()));
         execution_update.status = Set(status.clone());
         execution_update.result = Set(result.clone());
         execution_update.error = Set(error.clone());
@@ -597,7 +607,7 @@ impl TappSchedulerEngine {
             &status,
             result,
             error.clone(),
-            status == ExecutionStatus::Success || final_attempt,
+            matches!(status, ExecutionStatus::Success | ExecutionStatus::Skipped) || final_attempt,
         )
         .await?;
 
@@ -615,8 +625,8 @@ impl TappSchedulerEngine {
         task: &tapp_scheduled_tasks::Model,
         message: &FrontendTaskMessage,
     ) -> Result<usize, String> {
-        let recipients = Self::frontend_recipients(db, task, message.target_users.as_deref())
-            .await?;
+        let recipients =
+            Self::frontend_recipients(db, task, message.target_users.as_deref()).await?;
         let mut deliveries = 0usize;
         let mut first_error = None;
         for record_id in recipients {
@@ -625,7 +635,7 @@ impl TappSchedulerEngine {
                 SCHEDULER_MAILBOX_CHANNEL,
                 &scheduler_mailbox_recipient(&record_id),
                 message,
-                Utc::now().timestamp() + SCHEDULER_MESSAGE_TTL_SECONDS,
+                crate::clock::now().timestamp() + SCHEDULER_MESSAGE_TTL_SECONDS,
             )
             .await
             {
@@ -690,13 +700,15 @@ impl TappSchedulerEngine {
             }
             None => String::new(),
         };
+        values.push(crate::clock::now().into());
+        let now_ph = values.len();
         let sql = format!(
             r#"
 SELECT r.record_id
-FROM tapp_runtime_registry r
+FROM runtime_registry r
 WHERE r.namespace = $1
   AND r.subject_id IS NOT NULL
-  AND r.expires_at > EXTRACT(EPOCH FROM NOW())::BIGINT
+  AND r.expires_at > EXTRACT(EPOCH FROM ${now_ph}::timestamptz)::BIGINT
   AND {audience}
   {target_filter}
 ORDER BY r.updated_at, r.record_id
@@ -827,7 +839,7 @@ ORDER BY r.updated_at, r.record_id
             return Ok(());
         }
 
-        let now = Utc::now();
+        let now = crate::clock::now();
         let executed_at = execution.executed_at.with_timezone(&Utc);
         let duration_ms = (now - executed_at)
             .num_milliseconds()
@@ -1483,7 +1495,7 @@ ORDER BY r.updated_at, r.record_id
         task: &tapp_scheduled_tasks::Model,
         backend_result: Option<serde_json::Value>,
     ) -> Result<(), String> {
-        let now = Utc::now();
+        let now = crate::clock::now();
         let txn = db
             .begin()
             .await
@@ -1553,7 +1565,7 @@ ORDER BY r.updated_at, r.record_id
             "error": error,
         })));
         active.stats = Set(serde_json::to_value(&stats).unwrap_or(json!({})));
-        active.updated_at = Set(Utc::now().into());
+        active.updated_at = Set(crate::clock::now().into());
         active
             .update(db)
             .await
@@ -1569,7 +1581,7 @@ ORDER BY r.updated_at, r.record_id
         error: Option<String>,
         advance_schedule: bool,
     ) -> Result<(), String> {
-        let now = Utc::now();
+        let now = crate::clock::now();
 
         let txn = db
             .begin()
@@ -1587,6 +1599,7 @@ ORDER BY r.updated_at, r.record_id
         match status {
             ExecutionStatus::Success => stats.success_runs += 1,
             ExecutionStatus::Failed | ExecutionStatus::Timeout => stats.failed_runs += 1,
+            ExecutionStatus::Skipped => stats.missed_runs += 1,
             _ => {}
         }
 
@@ -1601,7 +1614,7 @@ ORDER BY r.updated_at, r.record_id
         let mut active: tapp_scheduled_tasks::ActiveModel = current.into();
         active.last_run_at = Set(Some(now.into()));
         active.last_run_result = Set(Some(json!({
-            "status": format!("{:?}", status),
+            "status": format!("{:?}", status).to_lowercase(),
             "result": result,
             "error": error,
         })));
@@ -1666,7 +1679,7 @@ ORDER BY r.updated_at, r.record_id
             }
             ScheduleType::Cron => {
                 let cron_str = config.cron.ok_or("Missing cron")?;
-                let schedule = Schedule::from_str(&cron_str).map_err(|error| {
+                let schedule = parse_cron_schedule(&cron_str).map_err(|error| {
                     tracing::warn!(%error, cron = %cron_str, "invalid cron expression");
                     format!("Invalid cron expression: {cron_str}")
                 })?;
@@ -1676,6 +1689,75 @@ ORDER BY r.updated_at, r.record_id
             }
         }
     }
+}
+
+/// Tapp 文档与 Agent 能力约定的是 5 段 Unix cron（分 时 日 月 周，周 0/7 = 周日），
+/// `cron` crate 却要 6/7 段（带秒）且周字段 1 = 周日。5 段表达式补上秒、把周字段
+/// 展开成英文缩写再交给 crate；6/7 段原样透传，已落库的旧任务语义不变。
+pub(crate) fn parse_cron_schedule(expr: &str) -> Result<Schedule, String> {
+    let fields: Vec<&str> = expr.split_whitespace().collect();
+    let normalized = if let [minute, hour, day, month, weekday] = fields[..] {
+        let weekday = unix_weekday_to_names(weekday)?;
+        format!("0 {minute} {hour} {day} {month} {weekday}")
+    } else {
+        expr.to_string()
+    };
+    Schedule::from_str(&normalized).map_err(|error| error.to_string())
+}
+
+const WEEKDAY_NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+/// Unix 周字段（`1-5`、`0,6`、`*/2`、`mon-fri`）→ crate 认的缩写列表，绕开两边编号差一位。
+fn unix_weekday_to_names(field: &str) -> Result<String, String> {
+    if field == "*" || field == "?" {
+        return Ok(field.to_string());
+    }
+    let mut days = [false; 7];
+    for item in field.split(',') {
+        let (base, step) = match item.split_once('/') {
+            Some((base, step)) => (
+                base,
+                step.parse::<usize>()
+                    .ok()
+                    .filter(|step| *step > 0)
+                    .ok_or_else(|| format!("Invalid day-of-week step: {item}"))?,
+            ),
+            None => (item, 1),
+        };
+        let (low, high) = if base == "*" {
+            (0, 6)
+        } else if let Some((low, high)) = base.split_once('-') {
+            (unix_weekday(low)?, unix_weekday(high)?)
+        } else {
+            let day = unix_weekday(base)?;
+            (day, if step > 1 { 6 } else { day })
+        };
+        if low > high {
+            return Err(format!("Invalid day-of-week range: {item}"));
+        }
+        for day in (low..=high).step_by(step) {
+            days[day % 7] = true;
+        }
+    }
+    Ok(WEEKDAY_NAMES
+        .iter()
+        .zip(days)
+        .filter_map(|(name, set)| set.then_some(*name))
+        .collect::<Vec<_>>()
+        .join(","))
+}
+
+/// 0–7（0 与 7 都是周日）或三字母英文缩写。
+fn unix_weekday(raw: &str) -> Result<usize, String> {
+    if let Ok(day) = raw.parse::<usize>() {
+        return (day <= 7)
+            .then_some(day)
+            .ok_or_else(|| format!("Invalid day of week: {raw}"));
+    }
+    WEEKDAY_NAMES
+        .iter()
+        .position(|name| name.eq_ignore_ascii_case(raw))
+        .ok_or_else(|| format!("Invalid day of week: {raw}"))
 }
 
 /// Parse `UTC`, `Z`, `+08:00`, `-05:00`, `UTC+8`, `UTC+08:00`.
@@ -1817,7 +1899,7 @@ impl TappSchedulerEngine {
         scope: TaskScope,
         retry_config: Option<serde_json::Value>,
     ) -> Result<tapp_scheduled_tasks::Model, String> {
-        let now = Utc::now();
+        let now = crate::clock::now();
         let next_run_at = Self::calculate_next_run(&schedule_type, &schedule_config, now)?;
 
         let task = tapp_scheduled_tasks::ActiveModel {
@@ -1862,7 +1944,9 @@ impl TappSchedulerEngine {
                 );
                 task
             }
-            Err(sea_orm::DbErr::RecordNotInserted) => {
+            // With RETURNING (PostgreSQL), sea-orm reports the DO NOTHING conflict
+            // as RecordNotFound, not RecordNotInserted.
+            Err(sea_orm::DbErr::RecordNotInserted | sea_orm::DbErr::RecordNotFound(_)) => {
                 tracing::debug!(
                     "[TappScheduler] Task {} already registered for tapp {} (user {}) — idempotent reuse",
                     task_id,
@@ -1974,7 +2058,7 @@ impl TappSchedulerEngine {
             .col_expr(tapp_scheduled_tasks::Column::Enabled, Expr::value(enabled))
             .col_expr(
                 tapp_scheduled_tasks::Column::UpdatedAt,
-                Expr::value(Utc::now().fixed_offset()),
+                Expr::value(crate::clock::now().fixed_offset()),
             )
             .filter(tapp_scheduled_tasks::Column::UserId.eq(user_id))
             .filter(tapp_scheduled_tasks::Column::TappId.eq(tapp_id))
@@ -2037,16 +2121,22 @@ mod frontend_finalizer_tests {
     use super::*;
 
     #[tokio::test]
-    #[ignore = "requires a disposable MYRIAD_RUNTIME_ISOLATION_TEST_DB"]
     async fn frontend_finalizer_rolls_back_stats_failure_and_counts_one_winner() {
         use sea_orm::{ConnectOptions, Database, DbBackend, Schema};
-        let url = std::env::var("MYRIAD_RUNTIME_ISOLATION_TEST_DB").unwrap();
+        let Some(url) = crate::db::test_url(&["MYRIAD_RUNTIME_ISOLATION_TEST_DB"]) else {
+            return;
+        };
         let admin = Database::connect(&url).await.unwrap();
         let schema_name = format!("finalizer_{}", uuid::Uuid::new_v4().simple());
+        let turn = crate::db::SCHEMA_WORK
+            .acquire()
+            .await
+            .expect("never closed");
         admin
             .execute_unprepared(&format!("CREATE SCHEMA {schema_name}"))
             .await
             .unwrap();
+        drop(turn);
         let mut options = ConnectOptions::new(url);
         options.max_connections(4).map_sqlx_postgres_opts({
             let schema_name = schema_name.clone();
@@ -2113,9 +2203,14 @@ mod frontend_finalizer_tests {
         );
         receipt.unwrap();
         timeout.unwrap();
-        TappSchedulerEngine::finalize_frontend_execution(&db, execution, ExecutionStatus::Success, None)
-            .await
-            .unwrap();
+        TappSchedulerEngine::finalize_frontend_execution(
+            &db,
+            execution,
+            ExecutionStatus::Success,
+            None,
+        )
+        .await
+        .unwrap();
         let task = tapp_scheduled_tasks::Entity::find_by_id(1)
             .one(&db)
             .await
@@ -2124,10 +2219,15 @@ mod frontend_finalizer_tests {
         let stats: TaskStats = serde_json::from_value(task.stats).unwrap();
         assert_eq!(stats.total_runs, 1);
         assert_eq!(stats.success_runs + stats.failed_runs, 1);
+        let turn = crate::db::SCHEMA_WORK
+            .acquire()
+            .await
+            .expect("never closed");
         admin
             .execute_unprepared(&format!("DROP SCHEMA {schema_name} CASCADE"))
             .await
             .unwrap();
+        drop(turn);
     }
 }
 
@@ -2168,19 +2268,24 @@ mod frontend_recipient_db_tests {
     /// Connect to `MYRIAD_RUNTIME_ISOLATION_TEST_DB` inside a fresh UUID schema.
     async fn isolated_db(
         prefix: &str,
-    ) -> (
+    ) -> Option<(
         sea_orm::DatabaseConnection,
         sea_orm::DatabaseConnection,
         String,
-    ) {
+    )> {
         use sea_orm::{ConnectOptions, ConnectionTrait, Database};
-        let url = std::env::var("MYRIAD_RUNTIME_ISOLATION_TEST_DB").unwrap();
+        let url = crate::db::test_url(&["MYRIAD_RUNTIME_ISOLATION_TEST_DB"])?;
         let admin = Database::connect(&url).await.unwrap();
         let schema_name = format!("{prefix}_{}", uuid::Uuid::new_v4().simple());
+        let turn = crate::db::SCHEMA_WORK
+            .acquire()
+            .await
+            .expect("never closed");
         admin
             .execute_unprepared(&format!("CREATE SCHEMA {schema_name}"))
             .await
             .unwrap();
+        drop(turn);
         let mut options = ConnectOptions::new(url);
         options.max_connections(2).map_sqlx_postgres_opts({
             let schema_name = schema_name.clone();
@@ -2188,12 +2293,12 @@ mod frontend_recipient_db_tests {
         });
         let db = Database::connect(options).await.unwrap();
         db.execute_unprepared(
-            "CREATE TABLE tapp_runtime_registry (namespace VARCHAR(64) NOT NULL, \
+            "CREATE TABLE runtime_registry (namespace VARCHAR(64) NOT NULL, \
              record_id VARCHAR(160) NOT NULL, subject_id INTEGER, owner_id INTEGER, \
              tapp_id VARCHAR(255), runtime_id VARCHAR(160), payload JSONB NOT NULL, \
              expires_at BIGINT NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), \
              PRIMARY KEY (namespace, record_id)); \
-             CREATE TABLE tapp_runtime_mailbox (message_id BIGSERIAL PRIMARY KEY, \
+             CREATE TABLE runtime_mailbox (message_id BIGSERIAL PRIMARY KEY, \
              channel TEXT NOT NULL, runtime_id TEXT NOT NULL, payload JSONB NOT NULL, \
              expires_at BIGINT NOT NULL); \
              CREATE TABLE users (id INTEGER PRIMARY KEY, is_admin BOOLEAN, \
@@ -2204,19 +2309,24 @@ mod frontend_recipient_db_tests {
         )
         .await
         .unwrap();
-        (admin, db, schema_name)
+        Some((admin, db, schema_name))
     }
 
     async fn drop_schema(admin: &sea_orm::DatabaseConnection, schema_name: &str) {
         use sea_orm::ConnectionTrait;
+        let turn = crate::db::SCHEMA_WORK
+            .acquire()
+            .await
+            .expect("never closed");
         admin
             .execute_unprepared(&format!("DROP SCHEMA {schema_name} CASCADE"))
             .await
             .unwrap();
+        drop(turn);
     }
 
     fn task(scope: TaskScope, tapp_id: &str, user_id: i32) -> tapp_scheduled_tasks::Model {
-        let now = Utc::now().fixed_offset();
+        let now = crate::clock::now().fixed_offset();
         tapp_scheduled_tasks::Model {
             id: 1,
             task_id: "task".into(),
@@ -2257,9 +2367,10 @@ mod frontend_recipient_db_tests {
     /// calls, so it is the delivery authorization boundary: check it against
     /// explicit expectations and against the per-subject predicate itself.
     #[tokio::test]
-    #[ignore = "requires a disposable MYRIAD_RUNTIME_ISOLATION_TEST_DB"]
     async fn fan_out_sql_matches_scope_audience_and_targets() {
-        let (admin, db, schema_name) = isolated_db("fanout").await;
+        let Some((admin, db, schema_name)) = isolated_db("fanout").await else {
+            return;
+        };
         forget_principals(&[1, 2, 3, 4]);
         // 1 = first admin (site owner), 4 = later admin, 2/3 = ordinary users.
         db.execute_unprepared(
@@ -2269,8 +2380,8 @@ mod frontend_recipient_db_tests {
         )
         .await
         .unwrap();
-        let live = Utc::now().timestamp() + 600;
-        let expired = Utc::now().timestamp() - 1;
+        let live = crate::clock::now().timestamp() + 600;
+        let expired = crate::clock::now().timestamp() - 1;
         for (record_id, subject_id, namespace, expires_at) in [
             ("c1", Some(1), SCHEDULER_PRESENCE_NAMESPACE, live),
             ("c2a", Some(2), SCHEDULER_PRESENCE_NAMESPACE, live),
@@ -2283,7 +2394,7 @@ mod frontend_recipient_db_tests {
         ] {
             db.execute_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
-                "INSERT INTO tapp_runtime_registry (namespace, record_id, subject_id, payload, expires_at)
+                "INSERT INTO runtime_registry (namespace, record_id, subject_id, payload, expires_at)
                  VALUES ($1, $2, $3, '{}'::jsonb, $4)",
                 [
                     namespace.into(),
@@ -2371,9 +2482,10 @@ mod frontend_recipient_db_tests {
     /// The site owner is the durable `is_owner` row, not the lowest admin id,
     /// and a failed role read stops delivery instead of excluding the subject.
     #[tokio::test]
-    #[ignore = "requires a disposable MYRIAD_RUNTIME_ISOLATION_TEST_DB"]
     async fn tapp_audience_follows_durable_owner_and_role_errors_surface() {
-        let (admin, db, schema_name) = isolated_db("audience_owner").await;
+        let Some((admin, db, schema_name)) = isolated_db("audience_owner").await else {
+            return;
+        };
         forget_principals(&[1, 2, 5]);
         db.execute_unprepared(
             "INSERT INTO users (id, is_admin, is_owner) VALUES
@@ -2410,9 +2522,10 @@ mod frontend_recipient_db_tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires a disposable MYRIAD_RUNTIME_ISOLATION_TEST_DB"]
     async fn fan_out_reports_database_failure_instead_of_broadcasting() {
-        let (admin, db, schema_name) = isolated_db("fanout_err").await;
+        let Some((admin, db, schema_name)) = isolated_db("fanout_err").await else {
+            return;
+        };
         db.execute_unprepared("DROP TABLE users").await.unwrap();
         let global = task(TaskScope::Global, "shared.app", 1);
         assert!(
@@ -2421,5 +2534,251 @@ mod frontend_recipient_db_tests {
                 .is_err()
         );
         drop_schema(&admin, &schema_name).await;
+    }
+
+    /// Exercise the real execution/retry path and persisted history/stats, not
+    /// just the recipient query. Offline must not repeat successful backend
+    /// actions; once tasks must finish even on the first of several attempts.
+    #[tokio::test]
+    async fn no_audience_skips_occurrences_but_live_dispatch_and_errors_still_work() {
+        use crate::models::entities::tapps;
+        use sea_orm::Schema;
+
+        let Some((admin, db, schema_name)) = isolated_db("offline_scheduler").await else {
+            return;
+        };
+        forget_principals(&[1]);
+        db.execute_unprepared(
+            "INSERT INTO users (id, is_admin, is_owner) VALUES (1, true, true);
+             CREATE TABLE configurations (key TEXT PRIMARY KEY, value JSONB NOT NULL);
+             DROP TABLE tapps",
+        )
+        .await
+        .unwrap();
+        let schema = Schema::new(DatabaseBackend::Postgres);
+        db.execute(&schema.create_table_from_entity(tapps::Entity))
+            .await
+            .unwrap();
+        db.execute(&schema.create_table_from_entity(tapp_scheduled_tasks::Entity))
+            .await
+            .unwrap();
+        db.execute(&schema.create_table_from_entity(tapp_task_executions::Entity))
+            .await
+            .unwrap();
+        let now = crate::clock::now().fixed_offset();
+        tapps::ActiveModel {
+            tapp_id: Set("offline.app".into()),
+            user_id: Set(1),
+            name: Set("Offline test".into()),
+            version: Set("1.0.0".into()),
+            manifest: Set(json!({})),
+            status: Set(tapps::TappStatus::Installed),
+            approved_permissions: Set(json!(["scheduler:register"])),
+            needs_reauthorization: Set(false),
+            approved_remote_media: Set(json!([])),
+            file_path: Set("test.tapp".into()),
+            code_path: Set("test.js".into()),
+            installed_at: Set(now),
+            updated_at: Set(now),
+            visibility: Set("all".into()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+
+        let mut frontend_task = None;
+        for (id, target, schedule_type) in [
+            (1, ExecutionTarget::Frontend, ScheduleType::Interval),
+            (2, ExecutionTarget::Frontend, ScheduleType::Once),
+            (3, ExecutionTarget::Both, ScheduleType::Interval),
+        ] {
+            let mut task = task(TaskScope::User, "offline.app", 1);
+            task.id = id;
+            task.task_id = format!("offline-{id}");
+            task.execution_target = target.clone();
+            task.schedule_type = schedule_type.clone();
+            task.schedule_config = json!({ "interval": 60_000, "at": now.timestamp_millis() });
+            task.next_run_at = Some(now);
+            task.retry_config = Some(json!({ "max_retries": 2, "retry_delay": 1000 }));
+            if target == ExecutionTarget::Both {
+                task.backend_actions = Some(json!([{ "action": "transform", "input": "_taskId" }]));
+            }
+            let active: tapp_scheduled_tasks::ActiveModel = task.into();
+            let task = active.insert(&db).await.unwrap();
+
+            TappSchedulerEngine::execute_task_with_retry(&db, &task, false)
+                .await
+                .expect("offline is a completed skip, not a retryable failure");
+            let executions = tapp_task_executions::Entity::find()
+                .filter(tapp_task_executions::Column::ScheduledTaskId.eq(id))
+                .all(&db)
+                .await
+                .unwrap();
+            assert_eq!(executions.len(), 1, "no retry after skipping");
+            let execution = &executions[0];
+            assert_eq!(execution.status, ExecutionStatus::Skipped);
+            assert!(execution.completed_at.is_some());
+            assert!(execution.error.is_none());
+            assert_eq!(execution.retry_count, 0);
+            let result = execution.result.as_ref().unwrap();
+            assert_eq!(result["reason"], "no_audience");
+            assert_eq!(result["frontend"]["status"], "skipped");
+            if target == ExecutionTarget::Both {
+                assert_eq!(result["backend"]["status"], "success");
+                assert_eq!(
+                    result["backend"]["result"]["actions"][0]["result"],
+                    task.task_id
+                );
+            } else {
+                assert!(result["backend"].is_null());
+            }
+            let current = tapp_scheduled_tasks::Entity::find_by_id(id)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap();
+            let stats: TaskStats = serde_json::from_value(current.stats.clone()).unwrap();
+            assert_eq!(
+                (
+                    stats.total_runs,
+                    stats.missed_runs,
+                    stats.failed_runs,
+                    stats.success_runs
+                ),
+                (1, 1, 0, 0)
+            );
+            assert_eq!(
+                current.last_run_result.as_ref().unwrap()["status"],
+                "skipped"
+            );
+            if schedule_type == ScheduleType::Once {
+                assert!(!current.enabled);
+                assert!(current.next_run_at.is_none());
+            } else {
+                assert!(current.enabled);
+                assert!(current.next_run_at.unwrap() > now);
+            }
+            if id == 1 {
+                frontend_task = Some(current);
+            }
+        }
+
+        // Reopening a frontend allows the next occurrence to dispatch and
+        // complete successfully; the previous skip remains in missedRuns.
+        db.execute_unprepared(&format!(
+            "INSERT INTO runtime_registry (namespace, record_id, subject_id, payload, expires_at)
+             VALUES ('{SCHEDULER_PRESENCE_NAMESPACE}', 'online', 1, '{{}}', {})",
+            crate::clock::now().timestamp() + 600,
+        ))
+        .await
+        .unwrap();
+        let task = frontend_task.unwrap();
+        TappSchedulerEngine::execute_task_with_retry(&db, &task, false)
+            .await
+            .unwrap();
+        let execution = tapp_task_executions::Entity::find()
+            .filter(tapp_task_executions::Column::ScheduledTaskId.eq(task.id))
+            .filter(tapp_task_executions::Column::Status.eq(ExecutionStatus::Running))
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            drain_frontend_messages(&db, "online").await.unwrap().len(),
+            1
+        );
+        TappSchedulerEngine::finalize_frontend_execution(
+            &db,
+            execution,
+            ExecutionStatus::Success,
+            None,
+        )
+        .await
+        .unwrap();
+
+        // An actual registry failure must still fail, even if no browser is
+        // online. Permission revocation must also be checked before skipping.
+        db.execute_unprepared("DROP TABLE runtime_registry")
+            .await
+            .unwrap();
+        assert!(
+            TappSchedulerEngine::execute_task(&db, &task, false, 0, true)
+                .await
+                .is_err()
+        );
+        tapps::Entity::update_many()
+            .col_expr(tapps::Column::ApprovedPermissions, Expr::value(json!([])))
+            .exec(&db)
+            .await
+            .unwrap();
+        assert!(
+            TappSchedulerEngine::execute_task(&db, &task, false, 0, true)
+                .await
+                .is_err()
+        );
+        let current = tapp_scheduled_tasks::Entity::find_by_id(task.id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        let stats: TaskStats = serde_json::from_value(current.stats).unwrap();
+        assert_eq!(
+            (
+                stats.total_runs,
+                stats.missed_runs,
+                stats.success_runs,
+                stats.failed_runs
+            ),
+            (4, 1, 1, 2)
+        );
+        assert_eq!(
+            current.last_run_result.as_ref().unwrap()["status"],
+            "failed"
+        );
+        drop_schema(&admin, &schema_name).await;
+    }
+}
+
+#[cfg(test)]
+mod register_tests {
+    use super::*;
+
+    /// 同参重复注册是幂等复用：第二次拿回第一次那一行，而不是 500。
+    #[tokio::test]
+    async fn re_registering_an_existing_task_returns_the_existing_row() {
+        let Some(fixture) = crate::federation::test_db::SchemaDb::new_or_media().await else {
+            return;
+        };
+        fixture
+            .db
+            .execute_unprepared("INSERT INTO users (id, username) VALUES (1, 'alice')")
+            .await
+            .unwrap();
+        let engine = TappSchedulerEngine::new(fixture.db.clone());
+        let register = || {
+            engine.register_task(
+                1,
+                "myriad.core.platform-sync",
+                "platform-sync:steam",
+                "Steam sync",
+                ScheduleType::Interval,
+                json!({ "interval": 60_000 }),
+                None,
+                ExecutionTarget::Backend,
+                None,
+                MissedPolicy::Skip,
+                TaskScope::User,
+                None,
+            )
+        };
+
+        let first = register().await.expect("first registration");
+        let second = register()
+            .await
+            .expect("re-registration must reuse the existing task");
+        assert_eq!(second.id, first.id);
+
+        fixture.close().await;
     }
 }

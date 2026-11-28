@@ -4,9 +4,63 @@ use super::types::IndexDef;
 pub(crate) fn get_expected_indexes() -> Vec<IndexDef> {
     vec![
         IndexDef {
+            name: "idx_rig_jobs_caller_created".into(),
+            table: "rig_jobs".into(),
+            columns: vec!["caller".into(), "created_at".into()],
+            is_unique: false,
+        },
+        IndexDef {
+            name: "idx_rig_jobs_owner".into(),
+            table: "rig_jobs".into(),
+            columns: vec!["owner_user_id".into()],
+            is_unique: false,
+        },
+        IndexDef {
+            name: "idx_rig_jobs_ended".into(),
+            table: "rig_jobs".into(),
+            columns: vec!["ended_at".into()],
+            is_unique: false,
+        },
+        IndexDef {
+            name: "idx_rig_job_keys_job".into(),
+            table: "rig_job_keys".into(),
+            columns: vec!["job_id".into()],
+            is_unique: false,
+        },
+        IndexDef {
+            name: "idx_rig_job_keys_created".into(),
+            table: "rig_job_keys".into(),
+            columns: vec!["created_at".into()],
+            is_unique: false,
+        },
+        IndexDef {
+            name: "idx_merope_stickers_created".into(),
+            table: "merope_stickers".into(),
+            columns: vec!["created_at".into()],
+            is_unique: false,
+        },
+        IndexDef {
             name: "idx_media_assets_created_id".into(),
             table: "media_assets".into(),
             columns: vec!["created_at".into(), "id".into()],
+            is_unique: false,
+        },
+        IndexDef {
+            name: "idx_local_music_tracks_order".into(),
+            table: "local_music_tracks".into(),
+            columns: vec!["sort_order".into(), "id".into()],
+            is_unique: false,
+        },
+        IndexDef {
+            name: "idx_local_music_tracks_enabled".into(),
+            table: "local_music_tracks".into(),
+            columns: vec!["enabled".into(), "sort_order".into(), "id".into()],
+            is_unique: false,
+        },
+        IndexDef {
+            name: "idx_local_music_playlist_tracks_order".into(),
+            table: "local_music_playlist_tracks".into(),
+            columns: vec!["playlist_id".into(), "sort_order".into(), "track_id".into()],
             is_unique: false,
         },
         IndexDef {
@@ -165,57 +219,57 @@ pub(crate) fn get_expected_indexes() -> Vec<IndexDef> {
         },
         // shared runtime state 索引
         IndexDef {
-            name: "idx_tapp_runtime_registry_subject".into(),
-            table: "tapp_runtime_registry".into(),
+            name: "idx_runtime_registry_subject".into(),
+            table: "runtime_registry".into(),
             columns: vec!["namespace".into(), "subject_id".into(), "expires_at".into()],
             is_unique: false,
         },
         IndexDef {
-            name: "idx_tapp_runtime_registry_tapp".into(),
-            table: "tapp_runtime_registry".into(),
+            name: "idx_runtime_registry_tapp".into(),
+            table: "runtime_registry".into(),
             columns: vec!["namespace".into(), "tapp_id".into(), "expires_at".into()],
             is_unique: false,
         },
         IndexDef {
-            name: "idx_tapp_runtime_registry_runtime".into(),
-            table: "tapp_runtime_registry".into(),
+            name: "idx_runtime_registry_runtime".into(),
+            table: "runtime_registry".into(),
             columns: vec!["namespace".into(), "runtime_id".into(), "expires_at".into()],
             is_unique: false,
         },
         IndexDef {
-            name: "idx_tapp_runtime_mailbox_recipient".into(),
-            table: "tapp_runtime_mailbox".into(),
+            name: "idx_runtime_mailbox_recipient".into(),
+            table: "runtime_mailbox".into(),
             columns: vec!["channel".into(), "runtime_id".into(), "message_id".into()],
             is_unique: false,
         },
         IndexDef {
-            name: "idx_tapp_runtime_mailbox_expiry".into(),
-            table: "tapp_runtime_mailbox".into(),
+            name: "idx_runtime_mailbox_expiry".into(),
+            table: "runtime_mailbox".into(),
             columns: vec!["expires_at".into()],
             is_unique: false,
         },
-        // tapp_quota_usage 索引
+        // ai_quota_usage 索引
         IndexDef {
-            name: "idx_tapp_quota_unique".into(),
-            table: "tapp_quota_usage".into(),
+            name: "idx_ai_quota_unique".into(),
+            table: "ai_quota_usage".into(),
             columns: vec![
                 "user_id".into(),
-                "tapp_id".into(),
+                "scope".into(),
                 "quota_type".into(),
                 "period_start".into(),
             ],
             is_unique: true,
         },
-        // tapp_ai_cost_ledger 索引
+        // ai_cost_ledger 索引
         IndexDef {
-            name: "idx_tapp_ai_cost_subject_time".into(),
-            table: "tapp_ai_cost_ledger".into(),
+            name: "idx_ai_cost_subject_time".into(),
+            table: "ai_cost_ledger".into(),
             columns: vec!["subject_id".into(), "occurred_at".into()],
             is_unique: false,
         },
         IndexDef {
-            name: "idx_tapp_ai_cost_tapp_time".into(),
-            table: "tapp_ai_cost_ledger".into(),
+            name: "idx_ai_cost_tapp_time".into(),
+            table: "ai_cost_ledger".into(),
             columns: vec!["tapp_id".into(), "occurred_at".into()],
             is_unique: false,
         },
@@ -301,7 +355,7 @@ pub(crate) fn get_expected_indexes() -> Vec<IndexDef> {
             name: "idx_phantasi_sources_url_key".into(),
             table: "phantasi_sources".into(),
             columns: vec!["url_key".into()],
-            // 规范化 URL 全站唯一；存量库先经 `ensure_phantasi_source_url_key_unique` 合并重复。
+            // 规范化 URL 全站唯一。
             is_unique: true,
         },
         IndexDef {
@@ -500,30 +554,6 @@ pub(crate) fn get_expected_indexes() -> Vec<IndexDef> {
             columns: vec!["consumer_type".into(), "consumer_id".into()],
             is_unique: false,
         },
-        IndexDef {
-            name: "idx_media_url_aliases_local_path".into(),
-            table: "media_url_aliases".into(),
-            columns: vec!["local_path".into()],
-            is_unique: true,
-        },
-        IndexDef {
-            name: "idx_media_url_aliases_asset".into(),
-            table: "media_url_aliases".into(),
-            columns: vec!["asset_id".into()],
-            is_unique: false,
-        },
-        IndexDef {
-            name: "idx_media_migration_jobs_source".into(),
-            table: "media_migration_jobs".into(),
-            columns: vec!["source_kind".into(), "source_key".into()],
-            is_unique: true,
-        },
-        IndexDef {
-            name: "idx_media_migration_jobs_copy_state".into(),
-            table: "media_migration_jobs".into(),
-            columns: vec!["copy_state".into(), "id".into()],
-            is_unique: false,
-        },
         // rsshub_instances 索引
         IndexDef {
             name: "idx_rsshub_instances_user_url".into(),
@@ -608,6 +638,65 @@ pub(crate) fn get_expected_indexes() -> Vec<IndexDef> {
             columns: vec!["last_used_at".into()],
             is_unique: false,
         },
+        IndexDef {
+            name: "idx_agent_sync_devices_user_created".into(),
+            table: "agent_sync_devices".into(),
+            columns: vec!["user_id".into(), "created_at".into()],
+            is_unique: false,
+        },
+        IndexDef {
+            name: "idx_agent_lease_deputies_holder_issued_at".into(),
+            table: "agent_lease_deputies".into(),
+            columns: vec!["holder".into(), "issued_at".into()],
+            is_unique: false,
+        },
+        IndexDef {
+            name: "idx_agent_device_calls_user_asked".into(),
+            table: "agent_device_calls".into(),
+            columns: vec!["user_id".into(), "asked_at".into()],
+            is_unique: false,
+        },
+        IndexDef {
+            name: "idx_agent_affect_events_user_at".into(),
+            table: "agent_affect_events".into(),
+            columns: vec!["user_id".into(), "at".into()],
+            is_unique: false,
+        },
+        IndexDef {
+            name: "idx_agent_log_rows_place".into(),
+            table: "agent_log_rows".into(),
+            columns: vec![
+                "user_id".into(),
+                "audience".into(),
+                "origin".into(),
+                "dseq".into(),
+            ],
+            is_unique: true,
+        },
+        IndexDef {
+            name: "idx_agent_log_rows_object".into(),
+            table: "agent_log_rows".into(),
+            columns: vec!["user_id".into(), "audience".into(), "object".into()],
+            is_unique: false,
+        },
+        IndexDef {
+            name: "idx_agent_log_rows_subject".into(),
+            table: "agent_log_rows".into(),
+            columns: vec!["user_id".into(), "audience".into(), "subject".into()],
+            is_unique: false,
+        },
+        IndexDef {
+            name: "idx_agent_affect_events_at".into(),
+            table: "agent_affect_events".into(),
+            columns: vec!["at".into()],
+            is_unique: false,
+        },
+        IndexDef {
+            name: "idx_agent_persona_field_history_field".into(),
+            table: "agent_persona_field_history".into(),
+            columns: vec!["field".into(), "replaced_at".into()],
+            is_unique: false,
+        },
         // agent_diary / agent_proactive_messages 索引
         IndexDef {
             name: "idx_agent_diary_user_created".into(),
@@ -619,6 +708,69 @@ pub(crate) fn get_expected_indexes() -> Vec<IndexDef> {
             name: "idx_agent_proactive_user_created".into(),
             table: "agent_proactive_messages".into(),
             columns: vec!["user_id".into(), "created_at".into()],
+            is_unique: false,
+        },
+        // 「说过的话」账
+        IndexDef {
+            name: "idx_agent_speech_said_audience".into(),
+            table: "agent_speech_said".into(),
+            columns: vec!["audience".into(), "at".into()],
+            is_unique: false,
+        },
+        IndexDef {
+            name: "idx_agent_speech_said_thing".into(),
+            table: "agent_speech_said".into(),
+            columns: vec!["thing".into(), "at".into()],
+            is_unique: false,
+        },
+        // 记忆挂在哪个话题下
+        IndexDef {
+            name: "idx_agent_memory_topics_topic".into(),
+            table: "agent_memory_topics".into(),
+            columns: vec!["user_id".into(), "topic_id".into()],
+            is_unique: false,
+        },
+        // 她的节点照共享核心存
+        IndexDef {
+            name: "idx_agent_node_rows_node".into(),
+            table: "agent_node_rows".into(),
+            columns: vec!["user_id".into(), "audience".into(), "node_id".into()],
+            is_unique: false,
+        },
+        IndexDef {
+            name: "idx_agent_node_kept_memory".into(),
+            table: "agent_node_kept".into(),
+            columns: vec!["by_memory".into()],
+            is_unique: false,
+        },
+        IndexDef {
+            name: "idx_agent_takeback_check_state".into(),
+            table: "agent_takeback_check".into(),
+            columns: vec!["state".into(), "user_id".into()],
+            is_unique: false,
+        },
+        IndexDef {
+            name: "idx_agent_takeback_check_memory".into(),
+            table: "agent_takeback_check".into(),
+            columns: vec!["memory_id".into()],
+            is_unique: false,
+        },
+        IndexDef {
+            name: "idx_agent_node_heads_status".into(),
+            table: "agent_node_heads".into(),
+            columns: vec!["user_id".into(), "audience".into(), "status".into()],
+            is_unique: false,
+        },
+        IndexDef {
+            name: "idx_agent_node_placements_node".into(),
+            table: "agent_node_placements".into(),
+            columns: vec!["user_id".into(), "audience".into(), "node_id".into()],
+            is_unique: false,
+        },
+        IndexDef {
+            name: "idx_agent_node_instructions_message".into(),
+            table: "agent_node_instructions".into(),
+            columns: vec!["message_ref".into()],
             is_unique: false,
         },
         // federation 索引
@@ -698,6 +850,12 @@ pub(crate) fn get_expected_indexes() -> Vec<IndexDef> {
             name: "idx_timeline_user_activity".into(),
             table: "federation_timeline".into(),
             columns: vec!["user_id".into(), "activity_id".into()],
+            is_unique: true,
+        },
+        IndexDef {
+            name: "idx_channels_channel_user".into(),
+            table: "federation_channels".into(),
+            columns: vec!["channel_id".into(), "user_id".into()],
             is_unique: true,
         },
         IndexDef {
@@ -862,6 +1020,12 @@ pub(crate) fn get_expected_indexes() -> Vec<IndexDef> {
             name: "idx_agent_memories_user_kind".into(),
             table: "agent_memories".into(),
             columns: vec!["user_id".into(), "kind".into()],
+            is_unique: false,
+        },
+        IndexDef {
+            name: "idx_agent_memories_venue_created".into(),
+            table: "agent_memories".into(),
+            columns: vec!["venue".into(), "created_at".into()],
             is_unique: false,
         },
         IndexDef {

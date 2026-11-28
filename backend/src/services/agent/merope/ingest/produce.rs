@@ -4,12 +4,10 @@ use chrono::Utc;
 use sea_orm::DatabaseConnection;
 use std::collections::BTreeMap;
 
-use super::super::gates::{decide_ingest, is_valuable_event};
-use super::super::store::{
-    DIARY_SOURCE_EVENT, affect_from_state, get_or_create_state, insert_diary, recently_spoke_event,
-    update_affect,
-};
-use super::super::{apply_task_outcome, is_extremely_low, is_logged_in_addressee};
+use super::super::gates::{decide_ingest, is_valuable_event, keeps_memory_of};
+use super::super::store::{affect_from_state, get_or_create_state, update_affect};
+use super::super::{is_extremely_low, is_logged_in_addressee};
+use super::told::{Told, told_summary};
 use super::{
     SAME_EVENT_MINUTES, compact_summary, current_sight, is_enabled, is_trivial_line, log_skip,
     persist_persona_remember,
@@ -30,7 +28,10 @@ pub fn work_outcome_parent(
     }
 }
 
-pub fn stable_consciousness_event_id(user_id: i32, event_key: &str, summary: &str) -> String {
+/// What every event id of `event_key` for `user_id` begins with: the ledger
+/// keeps a line's event id as the thing it was about, so this finds what
+/// she said of that event, whichever window it fell in.
+pub(crate) fn event_thing_prefix(user_id: i32, event_key: &str) -> String {
     let key: String = event_key
         .chars()
         .map(|c| {
@@ -41,46 +42,33 @@ pub fn stable_consciousness_event_id(user_id: i32, event_key: &str, summary: &st
             }
         })
         .collect();
+    format!("evt_{user_id}_{key}_")
+}
+
+pub fn stable_consciousness_event_id(user_id: i32, event_key: &str, summary: &str) -> String {
+    let prefix = event_thing_prefix(user_id, event_key);
     let distinguisher = if is_work_outcome(event_key) {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         summary.hash(&mut hasher);
         format!("{:x}", hasher.finish())
     } else if event_key == "agent.merope.touch" {
-        (Utc::now().timestamp() / 30).to_string()
+        (crate::clock::now().timestamp() / 30).to_string()
     } else {
-        (Utc::now().timestamp() / (SAME_EVENT_MINUTES * 60)).to_string()
+        (crate::clock::now().timestamp() / (SAME_EVENT_MINUTES * 60)).to_string()
     };
-    format!("evt_{user_id}_{key}_{distinguisher}")
-}
-
-pub fn spawn_diary(user_id: i32, summary: impl Into<String>) {
-    let summary = compact_summary(&summary.into());
-    if summary.is_empty() {
-        return;
-    }
-    tokio::spawn(async move {
-        if !is_logged_in_addressee(user_id) || !is_enabled().await {
-            return;
-        }
-        let Ok(db) = crate::services::tapp_registry::database() else {
-            return;
-        };
-        if let Err(error) = insert_diary(&db, user_id, &summary, DIARY_SOURCE_EVENT).await {
-            tracing::debug!(%error, user_id, "[Merope] diary write failed");
-        }
-    });
+    format!("{prefix}{distinguisher}")
 }
 
 pub fn spawn_presence(user_id: i32) {
     if !is_logged_in_addressee(user_id) {
         return;
     }
-    tokio::spawn(async move {
+    crate::services::agent::merope::background::spawn("presence", async move {
         if !is_enabled().await {
             return;
         }
-        let Ok(db) = crate::services::tapp_registry::database() else {
+        let Ok(db) = crate::services::process_db::database() else {
             return;
         };
         let Ok(state) = get_or_create_state(&db, user_id).await else {
@@ -88,20 +76,19 @@ pub fn spawn_presence(user_id: i32) {
         };
         let gap_hours = state
             .last_user_message_at
-            .map(|at| (Utc::now() - at.with_timezone(&Utc)).num_minutes() as f64 / 60.0)
+            .map(|at| (crate::clock::now() - at.with_timezone(&Utc)).num_minutes() as f64 / 60.0)
             .unwrap_or(24.0);
-        let first_today = state
-            .last_user_message_at
-            .is_none_or(|at| at.with_timezone(&Utc).date_naive() != Utc::now().date_naive());
+        // Her day, on the site's clock: it turns when she gets up, not at
+        // midnight UTC.
+        let first_today = state.last_user_message_at.is_none_or(|at| {
+            at.with_timezone(&super::super::clock::zone()).date_naive()
+                < super::super::timing::her_date()
+        });
         if !first_today && gap_hours < 12.0 {
             return;
         }
-        if recently_spoke_event(&db, user_id, "agent.merope.greeting", 12 * 60)
-            .await
-            .unwrap_or(true)
-        {
-            return;
-        }
+        // Whether she greets them again is hers: the core tells her when she
+        // already greeted them today, and what she said.
         let summary = if first_today {
             "这个人今天第一次来了"
         } else {
@@ -129,9 +116,9 @@ pub fn spawn(user_id: i32, event_key: impl Into<String>, summary: impl Into<Stri
         };
     let event_key = event_key.into();
     let summary = summary.into();
-    tokio::spawn(async move {
+    crate::services::agent::merope::background::spawn("observation", async move {
         let _relay_permit = relay_permit;
-        let Ok(db) = crate::services::tapp_registry::database() else {
+        let Ok(db) = crate::services::process_db::database() else {
             return;
         };
         if !crate::runtime_role::PERSONA_RUNTIME_LOCAL.load(std::sync::atomic::Ordering::Acquire) {
@@ -158,16 +145,50 @@ pub async fn ingest(
     event_key: &str,
     summary: &str,
 ) -> Result<(), anyhow::Error> {
+    take_in(db, user_id, event_key, summary, None).await
+}
+
+/// An event in, as the site's own producers name it, or as a child end
+/// told it (`told`).
+pub(super) async fn take_in(
+    db: &DatabaseConnection,
+    user_id: i32,
+    event_key: &str,
+    summary: &str,
+    told: Option<&Told>,
+) -> Result<(), anyhow::Error> {
     if !is_logged_in_addressee(user_id) {
+        return Ok(());
+    }
+    // She is not here to take it in: moving, or living on another end. What
+    // the site's Work did for the owner meanwhile is kept for her (H3e-9).
+    if crate::services::persona_sync::lease::paused("what she takes in") {
+        if super::super::kept::keeps(event_key) {
+            super::super::kept::keep(db, user_id, event_key, summary).await;
+        }
+        log_skip(user_id, event_key, "not_here");
         return Ok(());
     }
     if !is_enabled().await {
         log_skip(user_id, event_key, "disabled");
         return Ok(());
     }
-    let summary = compact_summary(summary);
+    let summary = match told {
+        Some(_) => told_summary(summary),
+        None => compact_summary(summary),
+    };
     if summary.is_empty() {
         log_skip(user_id, event_key, "empty_summary");
+        return Ok(());
+    }
+    // What a child end saw: said while it is about now, kept where it may be.
+    let keeps_memory = told.is_some_and(|told| told.keeps_memory && keeps_memory_of(event_key));
+    let sayable = told.is_none_or(Told::sayable);
+    // A look at their screen may still be taken in when it is no longer
+    // about now; it is only not said.
+    let screen = event_key == super::super::gates::SCREEN_EVENT;
+    if !sayable && !keeps_memory && !screen {
+        log_skip(user_id, event_key, "stale");
         return Ok(());
     }
 
@@ -176,20 +197,33 @@ pub async fn ingest(
     let decision = decide_ingest(event_key, &sight);
     let touch = event_key == "agent.merope.touch";
     // A passing thought, or something she found out: said live to someone
-    // who can see her, or let go.
+    // who can see her, or let go. A look at their screen is still decided
+    // (and taken in) while she is not there; it is only not said.
     let thought = super::super::gates::said_only_in_person(event_key);
+    let mut present = true;
     if thought {
-        let live = crate::services::agent::consciousness::last_live_presence(user_id);
-        if !live.face_visible || live.speaking || !decision.allow_model {
+        // Her face where they are using her: a page's, or the app's.
+        let live = crate::services::agent::consciousness::face_presence(user_id);
+        present = crate::services::agent::consciousness::can_speak_to(&live) && !live.speaking;
+        if !decision.allow_model || (!present && super::super::gates::needs_presence(event_key)) {
             return Ok(());
         }
     }
     if touch {
-        let live = crate::services::agent::consciousness::last_live_presence(user_id);
+        // The face it came from: a page's, or the app's.
+        let live = super::super::touch::touched_face(user_id);
         if !live.face_visible || live.speaking || !decision.allow_model {
             return Ok(());
         }
-        if recently_spoke_event(db, user_id, event_key, 1).await? {
+        if crate::services::agent::speech::ledger::last_about(
+            db,
+            user_id,
+            &event_thing_prefix(user_id, event_key),
+            event_key,
+        )
+        .await
+        .is_some_and(|at| crate::clock::now() - at < chrono::Duration::minutes(1))
+        {
             return Ok(());
         }
     }
@@ -201,7 +235,6 @@ pub async fn ingest(
 
     if !decision.allow_model {
         log_skip(user_id, event_key, decision.reason);
-        let _ = insert_diary(db, user_id, &summary, DIARY_SOURCE_EVENT).await;
         return Ok(());
     }
 
@@ -213,7 +246,7 @@ pub async fn ingest(
             .ok()
             .flatten(),
     );
-    let conscious_event = ConsciousnessEvent {
+    let mut conscious_event = ConsciousnessEvent {
         id: stable_consciousness_event_id(user_id, event_key, &summary),
         source: "merope".into(),
         kind: event_key.to_string(),
@@ -225,10 +258,28 @@ pub async fn ingest(
         } else {
             EventUrgency::Normal
         },
-        occurred_at: Utc::now(),
+        occurred_at: crate::clock::now(),
         parent_event_id,
         safe_facts: BTreeMap::new(),
+        keeps_memory,
     };
+    // As the child wrote it, from the device it came from, with what she
+    // already made of it.
+    if let Some(told) = told {
+        super::told::shape(db, user_id, event_key, told, &mut conscious_event).await;
+    }
+    // A look that may become memory: the notes she is offered with it,
+    // after what it showed.
+    let look = told.filter(|_| screen).and_then(super::screen::Look::of);
+    let mut offered = super::screen::Offered::default();
+    if let Some(look) = &look {
+        let (notes, section) = super::screen::offer(db, user_id, look).await;
+        offered = notes;
+        if let Some(section) = section {
+            conscious_event.summary = format!("{}\n\n{section}", conscious_event.summary);
+        }
+    }
+    let origin = told.map(|told| told.origin.as_str());
     let consideration = match consider_event(db, &conscious_event).await {
         Ok(value) => value,
         Err(error) => {
@@ -236,18 +287,54 @@ pub async fn ingest(
             None
         }
     };
+    // What she decided of what a child saw is kept nowhere apart: the old
+    // node table is no longer written (her notes there are still read).
+    // What a look became of hers: by whether she took it in, never by what
+    // it showed (the window's text she was shown is never kept as hers).
+    if let (Some(look), Some(value)) = (&look, consideration.as_ref()) {
+        let kept = super::screen::keep(
+            db,
+            user_id,
+            &conscious_event,
+            look,
+            &offered,
+            &value.decision,
+            &summary,
+            origin.unwrap_or_default(),
+        )
+        .await;
+        tracing::debug!(?kept, "[Merope] a look at their screen");
+    }
+    // Of what a child end saw, only what may become a memory becomes one.
+    let memory = consideration
+        .as_ref()
+        .and_then(|value| value.decision.memory.as_deref())
+        .filter(|_| told.is_none() || keeps_memory);
+    // Their talk with another AI is their words: nothing of it they asked
+    // her not to keep. Not told, none is kept.
+    let memory = match memory {
+        Some(text) if keeps_memory_of(event_key) => {
+            super::super::asked::to_keep(db, user_id, vec![text.to_string()], String::clone)
+                .await
+                .and_then(|mut kept| kept.pop())
+        }
+        memory => memory.map(str::to_string),
+    };
+    let memory = memory.as_deref();
 
+    // What happened, kept with anything she remembers from it.
+    let gathered_from = format!("{event_key}: {summary}");
     if let Some(value) = consideration.as_ref() {
         match value.decision.action {
             ConsciousnessAction::Ignore => {
                 return Ok(());
             }
             ConsciousnessAction::Remember => {
-                persist_persona_remember(db, user_id, value.decision.memory.as_deref()).await;
+                persist_persona_remember(db, user_id, memory, &gathered_from, origin).await;
                 return Ok(());
             }
             ConsciousnessAction::Speak | ConsciousnessAction::Ask => {
-                persist_persona_remember(db, user_id, value.decision.memory.as_deref()).await;
+                persist_persona_remember(db, user_id, memory, &gathered_from, origin).await;
             }
             ConsciousnessAction::ProposeWork => {}
         }
@@ -263,7 +350,8 @@ pub async fn ingest(
             }),
             ConsciousnessAction::Ignore | ConsciousnessAction::Remember => None,
         })
-        .filter(|text| !is_trivial_line(text));
+        .filter(|text| !is_trivial_line(text))
+        .filter(|_| sayable && present);
     if let Some(gist) = gist {
         let work_intent_id = consideration
             .as_ref()
@@ -281,19 +369,27 @@ pub async fn ingest(
             intent.expires_at = conscious_event.occurred_at + chrono::Duration::seconds(20);
             intent.observation = Some(summary.clone());
         }
+        // What a child end saw quotes others' words: her line is made
+        // knowing whose they were, not from her gist alone.
+        if told.is_some() {
+            intent.happened = Some(summary.clone());
+        }
         if thought {
-            intent.expires_at = conscious_event.occurred_at + chrono::Duration::seconds(60);
+            // What a child end saw: from when it came, not by that end's clock.
+            let from = if told.is_some() {
+                crate::clock::now()
+            } else {
+                conscious_event.occurred_at
+            };
+            intent.expires_at = from + chrono::Duration::seconds(60);
         }
         enqueue_speak_intent(intent);
         let speak_db = db.clone();
-        tokio::spawn(async move {
+        crate::services::agent::merope::background::spawn("speak intents", async move {
             super::tick_speak_intents(speak_db).await;
         });
     }
 
-    if !touch && !thought {
-        let _ = insert_diary(db, user_id, &summary, DIARY_SOURCE_EVENT).await;
-    }
     Ok(())
 }
 
@@ -309,18 +405,30 @@ fn task_mood_outcome(event_key: &str) -> Option<bool> {
     }
 }
 
-async fn apply_task_mood(db: &DatabaseConnection, user_id: i32, event_key: &str) {
+pub(crate) async fn apply_task_mood(db: &DatabaseConnection, user_id: i32, event_key: &str) {
     let Some(succeeded) = task_mood_outcome(event_key) else {
         return;
     };
-    let Ok((previous, saved)) = update_affect(db, user_id, false, |affect| {
-        apply_task_outcome(affect, succeeded);
-    })
+    let Ok((previous, saved)) = update_affect(
+        db,
+        user_id,
+        false,
+        super::super::store::AffectChange::task(succeeded),
+    )
     .await
     else {
         return;
     };
     let after = affect_from_state(&saved);
+    // A Work outcome moves her outside any run: the person hears it there.
+    let cause = if succeeded { "task_ok" } else { "task_fail" };
+    let mood = super::super::MoodTransition::from_affect(
+        &previous,
+        &after,
+        cause,
+        saved.updated_at.with_timezone(&Utc).timestamp_millis(),
+    );
+    super::super::announce_mood(db, user_id, mood, &saved).await;
     if !is_extremely_low(previous.mood) && is_extremely_low(after.mood) {
         spawn(
             user_id,

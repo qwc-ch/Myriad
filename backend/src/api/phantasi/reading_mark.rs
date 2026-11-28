@@ -4,17 +4,17 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
-use chrono::Utc;
+#[cfg(test)]
+use sea_orm::QueryTrait;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseBackend,
-    DatabaseConnection, EntityTrait, QueryFilter, QuerySelect, QueryTrait, Statement,
-    TransactionTrait,
+    ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, EntityTrait, QueryFilter,
+    QuerySelect, Statement, TransactionTrait,
 };
 use serde_json::json;
 
 use crate::error::HttpError;
 use crate::extract::OptionalViewer;
-use crate::models::entities::{phantasi_items, phantasi_sources, phantasi_user_states};
+use crate::models::entities::{phantasi_sources, phantasi_user_states};
 
 use super::helpers::{get_phantasi_user_and_admin_status, phantasi_http_err, phantasi_store_http};
 
@@ -51,8 +51,6 @@ pub(crate) async fn unstar_item(
 ) -> Result<Json<serde_json::Value>, HttpError> {
     update_item_state(&db, &viewer, item_id, None, Some(false)).await
 }
-
-pub(crate) use crate::services::phantasi_reading::visible_state_sources;
 
 pub(crate) async fn update_item_state(
     db: &DatabaseConnection,
@@ -124,7 +122,7 @@ pub(crate) async fn mark_all_read(
         .await
         .map_err(|error| phantasi_store_http("begin bulk reading state write", error))?;
 
-    let now = Utc::now();
+    let now = crate::clock::now();
     let bind = [
         now.into(),
         user_id.into(),
@@ -261,6 +259,7 @@ mod journal_audit_contracts {
 #[cfg(test)]
 mod state_visibility_tests {
     use super::*;
+    use crate::services::phantasi_reading::visible_state_sources;
 
     #[test]
     fn non_admin_state_targets_require_public_sources() {

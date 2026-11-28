@@ -79,6 +79,17 @@ pub async fn initiate_transfer(
     }
 
     let remote_actor_url: String = ch_row.try_get("", "actor_url").unwrap_or_default();
+    // A transfer is one row per `transfer_id`, with one direction: it has no
+    // shape yet for both ends living in the same database.
+    if local_username_from_actor_url(&base_url, &remote_actor_url).is_some() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "File transfer between users of the same site is not supported yet",
+                "code": "transfer_same_instance",
+            })),
+        ));
+    }
     let remote_inbox: Option<String> = ch_row
         .try_get::<Option<String>>("", "inbox_url")
         .unwrap_or(None);
@@ -100,7 +111,7 @@ pub async fn initiate_transfer(
         r#"INSERT INTO federation_file_transfers
            (transfer_id, channel_id, filename, file_size, mime_type,
             checksum_sha256, status, direction, chunks_total, chunks_completed, local_path, created_at)
-           VALUES ($1, $2, $3, $4, $5, $6, 'pending', 'outbound', $7, 0, $8, NOW())"#,
+           VALUES ($1, $2, $3, $4, $5, $6, 'pending', 'outbound', $7, 0, $8, $9::timestamptz)"#,
         [
             transfer_id.clone().into(),
             channel_id.into(),
@@ -110,6 +121,7 @@ pub async fn initiate_transfer(
             req.checksum.clone().into(),
             chunks_total.into(),
             local_path.into(),
+            crate::clock::now().into(),
         ],
     ))
     .await
@@ -236,7 +248,7 @@ pub async fn initiate_room_transfer(
         r#"INSERT INTO federation_file_transfers
            (transfer_id, channel_id, room_id, owner_user_id, filename, file_size, mime_type,
             checksum_sha256, status, direction, chunks_total, chunks_completed, local_path, created_at)
-           VALUES ($1, '', $2, $3, $4, $5, $6, $7, 'pending', 'outbound', $8, 0, $9, NOW())"#,
+           VALUES ($1, '', $2, $3, $4, $5, $6, $7, 'pending', 'outbound', $8, 0, $9, $10::timestamptz)"#,
         [
             transfer_id.clone().into(),
             room_id.into(),
@@ -247,6 +259,7 @@ pub async fn initiate_room_transfer(
             req.checksum.clone().into(),
             chunks_total.into(),
             local_path.into(),
+            crate::clock::now().into(),
         ],
     ))
     .await
@@ -930,8 +943,8 @@ pub async fn list_transfers(
     let ch_row = db
         .query_one_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            "SELECT user_id FROM federation_channels WHERE channel_id = $1",
-            [channel_id.into()],
+            "SELECT user_id FROM federation_channels WHERE channel_id = $1 ORDER BY user_id = $2 DESC LIMIT 1",
+            [channel_id.into(), user_id.into()],
         ))
         .await
         .map_err(db_err)?;

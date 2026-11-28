@@ -347,7 +347,10 @@ impl MigrationTrait for Migration {
                             .extra("DEFAULT NOW()".to_owned()),
                     )
                     .col(
-                        ColumnDef::new(FederationActivities::ReceivedAt).timestamp_with_time_zone(),
+                        ColumnDef::new(FederationActivities::ReceivedAt)
+                            .timestamp_with_time_zone()
+                            .not_null()
+                            .extra("DEFAULT NOW()".to_owned()),
                     )
                     .to_owned(),
             )
@@ -526,8 +529,7 @@ CREATE INDEX IF NOT EXISTS idx_delivery_queue_target_domain
                     .col(
                         ColumnDef::new(FederationChannels::ChannelId)
                             .text()
-                            .not_null()
-                            .unique_key(),
+                            .not_null(),
                     )
                     .col(
                         ColumnDef::new(FederationChannels::UserId)
@@ -684,6 +686,11 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_channels_active_relationship
                     .col(FederationChannelMessages::CreatedAt)
                     .to_owned(),
             )
+            .await?;
+
+        manager
+            .get_connection()
+            .execute_unprepared(crate::CHANNEL_ROWS_SQL)
             .await?;
 
         // ==================== 9. FEDERATION_ROOMS 表 ====================

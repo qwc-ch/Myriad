@@ -5,6 +5,7 @@ import { useCallback } from 'react'
 import * as phantasiApi from '../../../services/phantasiApi'
 import { userFacingError } from '../../../utils/userFacingError'
 import { showNoteNotice } from '../phantasiNotice'
+import { isNoteDocGone } from './noteCollab'
 import {
   clearNoteDraft,
 } from './noteDraft'
@@ -16,6 +17,8 @@ import {
   noteScheduleError,
   toNoteWritePayload,
 } from './noteFields'
+import { isOldPathTakenError, oldPathsFromField } from './noteOldPaths'
+import { isSlugTakenError, noteSlugWire } from './noteSlug'
 
 export function useNotePublish({
   title,
@@ -23,9 +26,11 @@ export function useNotePublish({
   topic,
   cover,
   publishedAt,
+  slug = null,
   scheduledAt,
   noteId,
   cloudId,
+  gone = false,
   draftKey,
   clearRecovery,
   docStatus,
@@ -37,6 +42,7 @@ export function useNotePublish({
   runWrite,
   onSaved,
   onDeleted,
+  onPublished,
   onClose,
   format,
   labels,
@@ -46,9 +52,12 @@ export function useNotePublish({
   topic: string | null
   cover: string | null
   publishedAt: number | null
+  slug?: string | null
   scheduledAt: number | null
   noteId?: number
   cloudId: number | null
+  /** 这篇已经被删了：不再往它写，离开时也不用再问、不用再删。 */
+  gone?: boolean
   draftKey: NoteDraftKey | null
   clearRecovery?: () => void
   docStatus: 'draft' | 'scheduled' | 'published'
@@ -60,6 +69,7 @@ export function useNotePublish({
   runWrite: NoteCloudSaveHandle['runWrite']
   onSaved: (id: number) => void
   onDeleted?: (id: number) => void
+  onPublished?: (link: string) => void
   onClose: () => void
   format: (template: string, values: Record<string, string | number>) => string
   labels: {
@@ -72,6 +82,9 @@ export function useNotePublish({
     deleteConfirm: string
     deleteFailed: string
     discardConfirm: string
+    slugInvalid?: string
+    slugTaken?: string
+    oldPathTaken?: string
   }
 }): {
   fieldMessage: (kind: ReturnType<typeof noteFieldError>) => string | null
@@ -80,6 +93,8 @@ export function useNotePublish({
   handleUnschedule: () => Promise<void>
   handleDelete: () => Promise<void>
   requestClose: (dirty: boolean) => Promise<void>
+  /** 离开这篇之前的检查：没保存的先问、空的新笔记删掉。返回能不能离开，不关编辑器。 */
+  prepareClose: (dirty: boolean) => Promise<boolean>
 } {
   const clearLocalRecovery = useCallback(() => {
     if (clearRecovery) clearRecovery()
@@ -107,10 +122,16 @@ export function useNotePublish({
   )
 
   const handleSave = useCallback(async () => {
+    if (gone) return
     if (saving) return
     const invalid = noteFieldError(title, contentMd)
     if (invalid) {
       showNoteNotice(fieldMessage(invalid))
+      return
+    }
+    const slugWire = noteSlugWire(slug)
+    if (slugWire === undefined) {
+      showNoteNotice(labels.slugInvalid ?? labels.saveFailed)
       return
     }
     setSaving(true)
@@ -119,17 +140,29 @@ export function useNotePublish({
       if (cloudId != null) {
         await runWrite(async (current, track) => {
           const latest = toNoteWritePayload(current.title, current.contentMd, current.topic, current.cover, current.publishedAt)
+          const currentSlug = noteSlugWire(slug)
+          if (currentSlug === undefined) {
+            showNoteNotice(labels.slugInvalid ?? labels.saveFailed)
+            return
+          }
+          // 旧地址只有已发布的笔记才有：更新到博客时整组带上，没改的后端不动。
+          const oldPaths = typeof current.oldPaths === 'string' ? current.oldPaths : undefined
           const receipt = track({
             title: latest.title, contentMd: latest.content_md, topic: latest.topic,
             cover: latest.image ?? null, publishedAt: latest.published_at ?? null,
+            slug: currentSlug,
+            ...(oldPaths !== undefined ? { oldPaths } : {}),
           })
           const result = await phantasiApi.publishNoteDoc(cloudId, {
             ...latest,
+            slug: currentSlug,
+            ...(oldPaths !== undefined ? { old_paths: oldPathsFromField(oldPaths) } : {}),
             client_request_id: receipt.requestId,
             image: latest.image ?? null,
             revision: revisionRef.current,
           })
           if (!await receipt.receiveDoc(result.doc)) return
+          onPublished?.(result.link)
           onSaved(result.id)
         })
         return
@@ -141,7 +174,13 @@ export function useNotePublish({
       clearLocalRecovery()
       onSaved(result.id)
     } catch (err) {
-      showNoteNotice(userFacingError(err, labels.saveFailed))
+      showNoteNotice(
+        isSlugTakenError(err)
+          ? (labels.slugTaken ?? labels.saveFailed)
+          : isOldPathTakenError(err)
+            ? (labels.oldPathTaken ?? labels.saveFailed)
+            : userFacingError(err, labels.saveFailed),
+      )
     } finally {
       setSaving(false)
     }
@@ -152,11 +191,17 @@ export function useNotePublish({
     cover,
     clearLocalRecovery,
     fieldMessage,
+    gone,
     labels.saveFailed,
+    labels.slugInvalid,
+    labels.slugTaken,
+    labels.oldPathTaken,
     noteId,
+    onPublished,
     onSaved,
     publishedAt,
     revisionRef,
+    slug,
     saving,
     setContentMd,
     setSaving,
@@ -186,12 +231,14 @@ export function useNotePublish({
     try {
       await runWrite(async (current, track) => {
         const receipt = track(current)
+        const scheduledSlug = noteSlugWire(current.slug)
         const doc = await phantasiApi.scheduleNoteDoc(cloudId, {
           client_request_id: receipt.requestId,
           title: current.title,
           content_md: current.contentMd,
           topic: current.topic,
           image: current.cover,
+          ...(scheduledSlug !== undefined ? { slug: scheduledSlug } : {}),
           scheduled_at: when,
           revision: revisionRef.current,
         })
@@ -251,7 +298,7 @@ export function useNotePublish({
         return
       }
       if (cloudId != null && docStatus !== 'published') {
-        await runWrite(() => phantasiApi.deleteNoteDoc(cloudId))
+        await runWrite(() => deleteDocIfPresent(cloudId))
         clearLocalRecovery()
         onClose()
       }
@@ -273,10 +320,11 @@ export function useNotePublish({
     setSaving,
   ])
 
-  const requestClose = useCallback(
-    async (dirty: boolean) => {
+  const prepareClose = useCallback(
+    async (dirty: boolean): Promise<boolean> => {
+      if (gone) return true
       if (dirty) {
-        if (!window.confirm(labels.discardConfirm)) return
+        if (!window.confirm(labels.discardConfirm)) return false
         clearLocalRecovery()
       }
       if (
@@ -287,14 +335,14 @@ export function useNotePublish({
         !contentMd.trim()
       ) {
         try {
-          await runWrite(() => phantasiApi.deleteNoteDoc(cloudId))
+          await runWrite(() => deleteDocIfPresent(cloudId))
         } catch (err) {
           showNoteNotice(userFacingError(err, labels.deleteFailed))
-          return
+          return false
         }
         clearLocalRecovery()
       }
-      onClose()
+      return true
     },
     [
       runWrite,
@@ -304,10 +352,17 @@ export function useNotePublish({
       clearLocalRecovery,
       labels.deleteFailed,
       labels.discardConfirm,
+      gone,
       noteId,
-      onClose,
       title,
     ],
+  )
+
+  const requestClose = useCallback(
+    async (dirty: boolean) => {
+      if (await prepareClose(dirty)) onClose()
+    },
+    [onClose, prepareClose],
   )
 
   return {
@@ -317,5 +372,15 @@ export function useNotePublish({
     handleUnschedule,
     handleDelete,
     requestClose,
+    prepareClose,
+  }
+}
+
+/** 删一篇云端文档；已经不在了（别的窗口、别人先删了）也算删掉，不能因此卡住关窗口、换篇。 */
+async function deleteDocIfPresent(cloudId: number): Promise<void> {
+  try {
+    await phantasiApi.deleteNoteDoc(cloudId)
+  } catch (error) {
+    if (!isNoteDocGone(error)) throw error
   }
 }

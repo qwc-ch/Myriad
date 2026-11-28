@@ -28,6 +28,8 @@ const PROMPT_VERSION: &str = "anime25d-chest-dynamics-v4";
 const MIN_AI_CONFIDENCE: f32 = 0.25;
 const FULL_AI_CONFIDENCE: f32 = 0.58;
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
+/// The chest estimate holds the import preview up, so it gets this long and
+/// then falls back to geometry.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
 const MIN_AI_MOTION_SCALE: f32 = 0.22;
 const MAX_AI_MOTION_SCALE: f32 = 1.14;
@@ -115,7 +117,7 @@ pub async fn analyze_once_or_fallback(playback: &mut Value, reference: &ImageRef
         return insert_profile(playback, fallback);
     };
     let prompt = analysis_prompt(context);
-    let response = request_estimate(&config, reference, &prompt).await;
+    let response = request_estimate(&config, reference, &prompt, REQUEST_TIMEOUT).await;
     record_ai_call_from_attribution(
         config.provider.as_str(),
         &config.model,
@@ -442,10 +444,14 @@ Return exactly one JSON object and no Markdown:
     )
 }
 
-async fn request_estimate(
+/// One picture and one prompt to the configured vision model, answered within
+/// `timeout`: each caller knows how long it can wait (the chest estimate holds
+/// a request up, the part inventory runs in the background).
+pub(crate) async fn request_estimate(
     config: &AiConfig,
     reference: &ImageReference,
     prompt: &str,
+    timeout: Duration,
 ) -> Result<String, String> {
     let client = get_long_running_client().await;
     let encoded = BASE64.encode(&reference.bytes);
@@ -546,12 +552,16 @@ async fn request_estimate(
             (url, request)
         }
     };
-    let response = tokio::time::timeout(REQUEST_TIMEOUT, request.send())
-        .await
-        .map_err(|_| "vision request timed out".to_string())?
-        .map_err(|error| error.to_string())?;
-    let status = response.status();
-    let bytes = response.bytes().await.map_err(|error| error.to_string())?;
+    // The whole round trip, body included: a provider that sends headers and
+    // then stalls would otherwise hold the caller until the client gives up.
+    let (status, bytes) = tokio::time::timeout(timeout, async {
+        let response = request.send().await?;
+        let status = response.status();
+        response.bytes().await.map(|bytes| (status, bytes))
+    })
+    .await
+    .map_err(|_| "vision request timed out".to_string())?
+    .map_err(|error| error.to_string())?;
     if bytes.len() > MAX_RESPONSE_BYTES {
         return Err("vision response exceeds size limit".to_string());
     }
@@ -576,9 +586,13 @@ async fn request_estimate(
             })
             .map(str::to_string)
             .ok_or_else(|| "Gemini vision response contained no text".to_string()),
-        AiProvider::OpenAI => openai_text(&value)
-            .map(str::to_string)
-            .ok_or_else(|| "OpenAI-compatible vision response contained no text".to_string()),
+        AiProvider::OpenAI => openai_text(&value).map(str::to_string).ok_or_else(|| {
+            format!(
+                "OpenAI-compatible vision response contained no text (finish_reason={}, refusal={})",
+                value.pointer("/choices/0/finish_reason").unwrap_or(&Value::Null),
+                value.pointer("/choices/0/message/refusal").unwrap_or(&Value::Null),
+            )
+        }),
         AiProvider::OpenAIResponses | AiProvider::Anthropic => {
             crate::services::analyzer::text_protocol::response_text(config.provider, &value)
                 .map_err(|error| error.to_string())
@@ -598,7 +612,7 @@ fn openai_text(value: &Value) -> Option<&str> {
     })
 }
 
-fn parse_json_object(raw: &str) -> Option<Value> {
+pub(crate) fn parse_json_object(raw: &str) -> Option<Value> {
     let trimmed = raw.trim();
     if let Ok(value @ Value::Object(_)) = serde_json::from_str::<Value>(trimmed) {
         return Some(value);

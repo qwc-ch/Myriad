@@ -22,6 +22,12 @@ concurrency:
 permissions:
   contents: read
 
+# Full debug info makes building the backend's tests take more memory than the
+# machine has; it then stops answering and keeps no log. Line tables are enough
+# for a backtrace. Set for every job, so they keep sharing one Rust cache.
+env:
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
 # Rust caches (Swatinem/rust-cache) are saved only by non-PR runs. A PR's cache
 # lives under refs/pull/N/merge and no other PR can read it, so saving per PR
 # only churned the 10 GB repo quota and evicted everything (every job was a
@@ -59,12 +65,16 @@ jobs:
             workflow: &workflow
               - .github/workflows/ci.yml
               - .github/actions/**
+              - .gitmodules
             rust_toolchain: &rust_toolchain
               - rust-toolchain.toml
             frontend_build: &frontend_build
               - *workflow
               - frontend/**
               - shared/**
+              - core
+              - figure
+              - tapp
             frontend_browser:
               - *frontend_build
               # Fixtures read by the browser round-trip spec.
@@ -72,10 +82,13 @@ jobs:
             frontend_contracts:
               - *frontend_build
               - tests/merope/**
+              - scripts/extra/figure-contracts.sh
               # Unit contract tests read these sources directly.
               - backend/src/**
               - crates/**
+              - core
               - docs/development/**
+              - tapp
               - proxy/src/main.rs
             backend:
               - *workflow
@@ -85,7 +98,9 @@ jobs:
               - .cargo/**
               - backend/**
               - crates/**
-              - tools/tapp-contract-export/**
+              - core
+              # Path dependencies, and include_str! of its author docs.
+              - tapp
               - shared/**
               - tests/merope/**
               # include_str! targets
@@ -102,7 +117,11 @@ jobs:
               # Read by updater tests and the deployment compatibility script.
               - docs/deployment/**
               - scripts/extra/test-deployment-compatibility.py
+              - scripts/extra/test-backend-volumes.py
               - scripts/extra/deploy.sh
+              - scripts/extra/backend-storage.sh
+              - scripts/extra/compose-image-labels.sh
+              - scripts/extra/backup.sh
               - .env.production.example
               - docker-compose.yml
               - .github/workflows/release.yml
@@ -113,7 +132,10 @@ jobs:
               - Cargo.lock
               - backend/**
               - crates/**
+              - core
+              - figure
               - frontend/**
+              - tapp
               - shared/**
               - scripts/extra/smoke.sh
             audit:
@@ -125,14 +147,10 @@ jobs:
               - frontend/package.json
               - frontend/pnpm-lock.yaml
               - frontend/pnpm-workspace.yaml
+              - tapp
             tapp_cli:
               - *workflow
-              - *rust_toolchain
-              - Cargo.toml
-              - Cargo.lock
-              - tools/tapp-cli/**
-              - tools/tapp-contract-export/**
-              - crates/**
+              - tapp
 
   # Split so backend-only changes rerun just the contract tests that read
   # backend/crate sources, not the build, budget and browser suites.
@@ -147,7 +165,16 @@ jobs:
         working-directory: frontend
     steps:
       - uses: actions/checkout@v5
+        with:
+          submodules: true
       - uses: ./.github/actions/setup-frontend
+      # The figure reads copies of the core contracts, carried by the renderer
+      # it pins, instead of depending on core/. A copy core/ never had was
+      # tested on a contract the site does not have; one core/ has moved past
+      # is only noted.
+      - name: Figure's contract copies are versions core/ has had
+        working-directory: .
+        run: scripts/extra/figure-contracts.sh check
       - name: Unit and static checks
         run: pnpm test
 
@@ -162,6 +189,8 @@ jobs:
         working-directory: frontend
     steps:
       - uses: actions/checkout@v5
+        with:
+          submodules: true
       - uses: ./.github/actions/setup-frontend
       - name: Production build
         run: pnpm build
@@ -186,6 +215,8 @@ jobs:
         working-directory: frontend
     steps:
       - uses: actions/checkout@v5
+        with:
+          submodules: true
       - uses: ./.github/actions/setup-frontend
         with:
           playwright: 'true'
@@ -197,18 +228,20 @@ jobs:
     needs: changes
     if: needs.changes.outputs.backend == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: backend
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@1.98
+        with:
+          submodules: true
+      - uses: dtolnay/rust-toolchain@1.99
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          # Virtual workspace at repo root (backend + migrations + tapp-contract)
+          # Virtual workspace at repo root (backend + migrations + site crates)
           workspaces: .
           shared-key: workspace
           save-if: ${{ github.event_name != 'pull_request' }}
@@ -218,6 +251,16 @@ jobs:
       # default-members from hiding a package from this gate.
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # See the schema-drift job: the backend's test build may be short of memory.
+      - name: More swap for the backend's test build
+        continue-on-error: true
+        run: |
+          free -m; df -h / /mnt
+          { sudo fallocate -l 10G /mnt/swap-tests &&
+            sudo chmod 600 /mnt/swap-tests &&
+            sudo mkswap /mnt/swap-tests &&
+            sudo swapon /mnt/swap-tests; } || sudo rm -f /mnt/swap-tests
+          swapon --show; free -m; df -h / /mnt
       # Runs the whole suite, not just `cargo test tapp`. None of these tests
       # need a database — they were simply never wired into CI, so ~900 of them
       # had never run here.
@@ -238,7 +281,7 @@ jobs:
         working-directory: proxy
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@1.98
+      - uses: dtolnay/rust-toolchain@1.99
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
@@ -263,7 +306,7 @@ jobs:
         working-directory: updater
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@1.98
+      - uses: dtolnay/rust-toolchain@1.99
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
@@ -275,7 +318,13 @@ jobs:
       # The updater holds the highest-privilege paths in the system (Docker
       # socket, pgdata snapshots, image tags) and had no CI coverage at all.
       - name: Deployment compatibility
-        run: python3 ../scripts/extra/test-deployment-compatibility.py
+        run: |
+          sudo locale-gen zh_CN.UTF-8
+          python3 ../scripts/extra/test-deployment-compatibility.py
+      - name: Backend volume migration and restore (Docker)
+        run: python3 ../scripts/extra/test-backend-volumes.py
+      - name: Storage template and Guard integration
+        run: cargo test --lib --locked storage_ -- --ignored
       - name: Updater tests
         run: cargo test --all-targets --locked
 
@@ -307,7 +356,9 @@ jobs:
       MYRIAD_SMOKE_BACKEND_PORT: 18103
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@1.98
+        with:
+          submodules: true
+      - uses: dtolnay/rust-toolchain@1.99
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: .
@@ -334,7 +385,7 @@ jobs:
     #
     # This job asserts the invariant that makes the duplication safe:
     # a freshly-migrated database needs zero healing.
-    timeout-minutes: 30
+    timeout-minutes: 45
     services:
       postgres:
         image: postgres:18-alpine
@@ -351,20 +402,64 @@ jobs:
           - 5432:5432
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@1.98
+        with:
+          submodules: true
+      - uses: dtolnay/rust-toolchain@1.99
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: .
           shared-key: workspace
           save-if: false
+      # The machine stopped answering in the step below more than once and no
+      # log was kept, and in the backend job it was shut down more than once
+      # while the backend's tests were being built (the two logs kept are both
+      # from AWS machines); memory for that build is the likely reason.
+      - name: More swap for the backend's test build
+        continue-on-error: true
+        run: |
+          free -m; df -h / /mnt
+          { sudo fallocate -l 10G /mnt/swap-tests &&
+            sudo chmod 600 /mnt/swap-tests &&
+            sudo mkswap /mnt/swap-tests &&
+            sudo swapon /mnt/swap-tests; } || sudo rm -f /mnt/swap-tests
+          swapon --show; free -m; df -h / /mnt
       - name: Assert migrations leave no schema drift
         env:
           MYRIAD_SCHEMA_DRIFT_DB: postgres://myriad:myriad_ci@127.0.0.1:5432/myriad_drift
         run: cargo test --workspace --locked migrations_leave_no_schema_drift -- --nocapture
+      # Her log on the server and what carries it (export, import, her link)
+      # skip without a test database. They build isolated schemas, so they get
+      # a database of their own: the drift step above migrates into `public`.
+      - name: Her log, persona sync and her link against a database
+        env:
+          PGPASSWORD: myriad_ci
+          MYRIAD_MEDIA_TEST_DATABASE_URL: postgres://myriad:myriad_ci@127.0.0.1:5432/myriad_media_test
+        run: |
+          createdb -h 127.0.0.1 -U myriad myriad_media_test
+          cargo test --workspace --locked -- services::her_log services::persona_sync services::agent::link api::agent::sync --test-threads=1
+      # What she remembers and does: most of those tests skip without one too.
+      - name: Her memory and her mind against a database
+        env:
+          MYRIAD_MEDIA_TEST_DATABASE_URL: postgres://myriad:myriad_ci@127.0.0.1:5432/myriad_media_test
+          MYRIAD_MEROPE_TEST_DATABASE_URL: postgres://myriad:myriad_ci@127.0.0.1:5432/myriad_media_test
+          MYRIAD_MEMORY_TEST_DATABASE_URL: postgres://myriad:myriad_ci@127.0.0.1:5432/myriad_media_test
+          PORTRAIT_TEST_DATABASE_URL: postgres://myriad:myriad_ci@127.0.0.1:5432/myriad_media_test
+        run: cargo test --workspace --locked -- services::agent::merope services::agent::memory
+      # Rig generation jobs: their records, leases, cancel and spend, and the
+      # turn keys pipeline writing through them. They skip without a database too.
+      - name: Rig generation jobs against a database
+        env:
+          MYRIAD_TEST_DB: required
+          MYRIAD_MEDIA_TEST_DATABASE_URL: postgres://myriad:myriad_ci@127.0.0.1:5432/myriad_media_test
+        run: cargo test --workspace --locked -- services::rig_jobs api::merope_rig::turn_keyforms api::merope_rig::lineage_tests api::merope_rig::style_source_tests
       - name: Federation outbox and delivery lease database contracts
         env:
           MYRIAD_SCHEMA_DRIFT_DB: postgres://myriad:myriad_ci@127.0.0.1:5432/myriad_drift
         run: cargo test --workspace --locked federation_outbox_and_delivery_lease_db_contracts -- --nocapture
+      - name: Tapp scheduler frontend audience and completion contracts
+        env:
+          MYRIAD_RUNTIME_ISOLATION_TEST_DB: postgres://myriad:myriad_ci@127.0.0.1:5432/myriad_drift
+        run: cargo test --workspace --locked services::tapp_scheduler::engine::frontend_ -- --ignored --test-threads=1 --nocapture
       # --workspace (not -p myriad-backend) keeps the feature set identical to
       # the step above; -p re-resolved features and rebuilt a third of the
       # graph. The test-path filters already scope these to the backend.
@@ -389,6 +484,17 @@ jobs:
         run: |
           createdb myriad_work_loop_test
           cargo test --workspace --locked services::agent::work_loop:: -- --ignored --skip configured_model_search_read_save_business_acceptance --skip work_process_fixture --test-threads=1 --nocapture
+      - name: Merope durable memory and curiosity contracts
+        env:
+          PGHOST: 127.0.0.1
+          PGPORT: 5432
+          PGUSER: myriad
+          PGPASSWORD: myriad_ci
+          MYRIAD_MEROPE_TEST_DATABASE_URL: postgres://myriad:myriad_ci@127.0.0.1:5432/myriad_merope_test
+        run: |
+          createdb myriad_merope_test
+          cargo test --workspace --locked concurrent_claims_survive_reconnect_and_roll_over_by_day -- --ignored --nocapture
+          cargo test --workspace --locked durable_memory_ -- --ignored --nocapture
 
   dependency-audit:
     name: Dependency vulnerability scan
@@ -398,12 +504,15 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@1.98
+        with:
+          submodules: true
+      - uses: dtolnay/rust-toolchain@1.99
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
             .
             proxy
+            tapp
             updater
           # Only `cargo metadata` runs here; keep the registry, skip targets.
           cache-targets: false
@@ -422,6 +531,9 @@ jobs:
       - name: Verify updater lockfile
         working-directory: updater
         run: cargo metadata --locked --no-deps --format-version 1
+      - name: Verify tapp lockfile
+        working-directory: tapp
+        run: cargo metadata --locked --no-deps --format-version 1
       - name: Prove rkyv stays out of the resolved graph
         run: |
           cargo metadata --locked --format-version 1 > "$RUNNER_TEMP/resolved-dependencies.json"
@@ -434,6 +546,16 @@ jobs:
           if any(package['name'] == 'rkyv' and package['id'] in resolved for package in graph['packages']):
               sys.exit('rkyv reappeared after rust_decimal 1.43 dropped it; restore or upgrade past RUSTSEC-2026-0235')
           PYTHON
+      # RUSTSEC-2026-0459 is ignored (.cargo/audit.toml) only while this holds.
+      # `cargo metadata` lists it (the lockfile does); `cargo tree` is what is built.
+      - name: Prove libsqlite3-sys is not built
+        run: |
+          built="$(cargo tree -i libsqlite3-sys --target all --workspace --all-features --locked)"
+          if [ -n "$built" ]; then
+            echo "$built"
+            echo 'libsqlite3-sys is built now; drop the RUSTSEC-2026-0459 ignore and upgrade to 0.39 or later'
+            exit 1
+          fi
       # MYR-027: hard-fail on unignored *vulnerabilities*; soft-report warnings
       # (unmaintained/unsound/yanked). Allowlist: .cargo/audit.toml.
       # Soft steps keep continue-on-error; hard steps do not.
@@ -446,6 +568,9 @@ jobs:
       - name: Audit updater crates (hard — vulnerabilities)
         working-directory: updater
         run: cargo audit --file Cargo.lock
+      - name: Audit tapp crates (hard — vulnerabilities)
+        working-directory: tapp
+        run: cargo audit --file Cargo.lock
       - name: Audit backend workspace (soft — warnings)
         run: cargo audit --file Cargo.lock --deny warnings
         continue-on-error: true
@@ -455,6 +580,10 @@ jobs:
         continue-on-error: true
       - name: Audit updater crates (soft — warnings)
         working-directory: updater
+        run: cargo audit --file Cargo.lock --deny warnings
+        continue-on-error: true
+      - name: Audit tapp crates (soft — warnings)
+        working-directory: tapp
         run: cargo audit --file Cargo.lock --deny warnings
         continue-on-error: true
       - uses: actions/setup-node@v5
@@ -472,6 +601,9 @@ jobs:
         run: pnpm audit
         continue-on-error: true
 
+  # tapp/ is the myriad-tapp submodule, whose own CI runs these on every commit;
+  # rerunning them here checks the pinned commit as this repository sees it.
+  # The name is a required check on preview: keep it.
   tapp-cli:
     name: Tapp CLI contract and tests
     needs: changes
@@ -480,13 +612,25 @@ jobs:
     timeout-minutes: 15
     defaults:
       run:
-        working-directory: tools/tapp-cli
+        working-directory: tapp/tools/tapp-cli
     steps:
       - uses: actions/checkout@v5
+        with:
+          submodules: true
       - uses: actions/setup-node@v5
         with:
           node-version: 20
-      - uses: dtolnay/rust-toolchain@1.98
+      - uses: dtolnay/rust-toolchain@1.99
+        with:
+          components: clippy
+      # tapp/ is its own Cargo workspace, excluded from the root one, so the
+      # backend job's --workspace runs no longer reach these crates.
+      - name: Clippy (tapp workspace)
+        working-directory: tapp
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Rust tests (tapp workspace)
+        working-directory: tapp
+        run: cargo test --workspace --all-targets --locked
       - name: Install dependencies
         run: npm ci
       - name: Regenerate contract

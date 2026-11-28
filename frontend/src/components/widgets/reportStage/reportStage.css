@@ -1,0 +1,777 @@
+/*
+ * 报告舞台：只有字幕。当前这句一段段浮出来，旧句退淡往上走；
+ * 平台和播放控制收进底下一颗悬浮的胶囊，外圈就是整份报告的进度。
+ */
+.report-stage {
+  --stage-fg: #111114;
+  --stage-muted: rgb(17 17 20 / 52%);
+  --stage-line: rgb(17 17 20 / 8%);
+  --stage-button: rgb(17 17 20 / 6%);
+  --stage-button-hover: rgb(17 17 20 / 11%);
+  --stage-glass: rgb(255 255 255 / 78%);
+  --stage-glass-edge: rgb(255 255 255 / 85%);
+  --stage-lift: 0 1px 2px rgb(20 16 40 / 6%), 0 12px 32px -12px rgb(20 16 40 / 22%);
+
+  /* 平台色可能很深（GitHub 近黑）：深色模式下往白里调，字、图标、描边才看得见。 */
+  --stage-ink: var(--stage-accent);
+  --stage-spring: cubic-bezier(0.34, 1.4, 0.64, 1);
+  --stage-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+
+  position: relative;
+  display: grid;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  overflow: hidden;
+  color: var(--stage-fg);
+  isolation: isolate;
+}
+
+@supports (transition-timing-function: linear(0, 1)) {
+  .report-stage {
+    --stage-spring: linear(0, 0.193, 0.3734, 0.5317, 0.6639, 0.77, 0.8518, 0.9126, 0.9558, 0.9852, 1.0039, 1.0147, 1.02, 1.0215, 1.0207, 1.0185, 1.0157, 1.0127, 1.01, 1.0075, 1.0054, 1.0037, 1.0024, 1.0015, 1);
+  }
+}
+
+html.dark .report-stage {
+  --stage-fg: #f5f5f7;
+  --stage-muted: rgb(245 245 247 / 55%);
+  --stage-line: rgb(255 255 255 / 10%);
+  --stage-button: rgb(255 255 255 / 8%);
+  --stage-button-hover: rgb(255 255 255 / 15%);
+  --stage-glass: rgb(38 38 44 / 82%);
+  --stage-glass-edge: rgb(255 255 255 / 9%);
+  --stage-lift: 0 1px 2px rgb(0 0 0 / 30%), 0 14px 34px -12px rgb(0 0 0 / 60%);
+  --stage-ink: color-mix(in oklab, var(--stage-accent) 55%, white);
+}
+
+.report-stage__glow {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+}
+
+.report-stage__sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* ── 顶上：哪个平台、一句话标题；右边是站长的小浮条和关闭 ── */
+
+.report-stage__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 1.25rem 1.25rem 0 1.5rem;
+}
+
+.report-stage__who {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.report-stage__who-icon {
+  display: grid;
+  width: 2.5rem;
+  height: 2.5rem;
+  flex: none;
+  place-items: center;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--stage-ink) 14%, transparent);
+  color: var(--stage-ink);
+}
+
+.report-stage__who-text {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  line-height: 1.25;
+}
+
+.report-stage__who-text strong {
+  font-size: 0.9375rem;
+  font-weight: 650;
+}
+
+.report-stage__who-text span {
+  overflow: hidden;
+  max-width: 42ch;
+  color: var(--stage-muted);
+  font-size: 0.8125rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.report-stage__corner {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.report-stage__owner {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.25rem;
+  border: 1px solid var(--stage-glass-edge);
+  border-radius: 999px;
+  background: var(--stage-glass);
+  box-shadow: var(--stage-lift);
+}
+
+.report-stage__stale {
+  overflow: hidden;
+  max-width: 18rem;
+  padding: 0 0.5rem 0 0.625rem;
+  color: var(--stage-muted);
+  font-size: 0.75rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.report-stage__stale::before {
+  display: inline-block;
+  width: 0.4375rem;
+  height: 0.4375rem;
+  margin-right: 0.4375rem;
+  border-radius: 999px;
+  background: #f59e0b;
+  content: '';
+  vertical-align: 0.0625rem;
+}
+
+.report-stage__close {
+  display: grid;
+  width: 2.5rem;
+  height: 2.5rem;
+  place-items: center;
+  border: 1px solid var(--stage-glass-edge);
+  border-radius: 999px;
+  background: var(--stage-glass);
+  box-shadow: var(--stage-lift);
+  color: inherit;
+  transition: scale 260ms var(--stage-spring);
+}
+
+.report-stage__close:hover {
+  scale: 1.08;
+}
+
+.report-stage__close:active {
+  scale: 0.94;
+}
+
+.report-stage__close svg {
+  transition: rotate 260ms var(--stage-spring);
+}
+
+.report-stage__close:hover svg {
+  rotate: 90deg;
+}
+
+/* ── 场景 ── */
+
+.report-stage__scene {
+  /* 字幕的滑动按场景区量位置：它自己不跟着字幕动。 */
+  position: relative;
+  display: grid;
+  min-height: 0;
+  grid-template-columns: minmax(0, 50rem);
+  align-items: center;
+  justify-content: center;
+  padding: 0.5rem 3.5rem 1rem;
+}
+
+/* 字幕：点一下出下一句。 */
+.report-stage__captions {
+  display: flex;
+  min-height: 0;
+  max-height: 100%;
+  flex-direction: column;
+  justify-content: center;
+  gap: 1.25rem;
+  cursor: pointer;
+}
+
+.report-stage__kicker {
+  color: var(--stage-ink);
+  font-size: 0.875rem;
+  font-weight: 650;
+  letter-spacing: 0.02em;
+  animation: report-stage-rise 560ms var(--stage-ease-out) both;
+}
+
+.report-stage__kicker span {
+  margin-right: 0.625rem;
+  color: var(--stage-muted);
+  font-size: 0.75rem;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.report-stage__lines {
+  display: flex;
+  min-height: 10em;
+  flex-direction: column;
+  justify-content: flex-end;
+  gap: 0.75rem;
+  overflow: hidden;
+
+  /* 旧句多了从顶上淡出去，不硬切。 */
+  mask-image: linear-gradient(to bottom, transparent 0, #000 2rem);
+  padding-top: 2rem;
+}
+
+.report-stage__line {
+  color: var(--stage-muted);
+  font-size: clamp(1.0625rem, 1.4vw, 1.3125rem);
+  font-weight: 500;
+  line-height: 1.5;
+  text-wrap: pretty;
+  transform-origin: left top;
+
+  /* 字号不过渡：大小变化由字幕的滑动一起补（见 useFlipLayout）。 */
+  transition:
+    opacity 480ms ease,
+    color 480ms ease;
+}
+
+.report-stage__line[data-current='true'][data-length='short'] {
+  font-size: clamp(2.25rem, 4.2vw, 3.5rem);
+}
+
+.report-stage__line[data-current='true'][data-length='long'] {
+  font-size: clamp(1.375rem, 2.2vw, 1.9375rem);
+  line-height: 1.42;
+}
+
+.report-stage__line[data-age='1'] {
+  opacity: 0.7;
+}
+
+.report-stage__line[data-age='2'] {
+  opacity: 0.35;
+}
+
+.report-stage__line[data-age='3'] {
+  opacity: 0.18;
+}
+
+.report-stage__line[data-current='true'] {
+  color: var(--stage-fg);
+  font-size: clamp(1.75rem, 3vw, 2.75rem);
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  line-height: 1.32;
+}
+
+/* 当前这句一段一段浮上来。 */
+.report-stage__word {
+  display: inline-block;
+  animation: report-stage-word 560ms var(--stage-ease-out) both;
+}
+
+@keyframes report-stage-word {
+  from {
+    opacity: 0;
+    filter: blur(4px);
+    translate: 0 0.45em;
+  }
+
+  to {
+    opacity: 1;
+    filter: none;
+    translate: 0 0;
+  }
+}
+
+@keyframes report-stage-rise {
+  from {
+    opacity: 0;
+    translate: 0 0.75rem;
+  }
+
+  to {
+    opacity: 1;
+    translate: 0 0;
+  }
+}
+
+.report-stage__end {
+  color: var(--stage-muted);
+  font-size: 0.875rem;
+  animation: report-stage-rise 560ms var(--stage-ease-out) both;
+}
+
+/*
+ * 字幕下面的封面：台词点到哪部作品就弹出哪张，没点名时是一排小一号的书架。
+ * 比例按作品类型先定好（--cover-ratio），图还没下来就占好位。
+ */
+.report-stage__covers {
+  --cover-h: 5.75rem;
+
+  display: flex;
+  align-items: flex-end;
+  gap: 0.875rem;
+  margin-top: 0.5rem;
+  overflow: hidden;
+  mask-image: linear-gradient(to right, #000 85%, transparent);
+
+  /* 左边多留一点，焦点环不被裁掉。 */
+  margin-inline-start: -0.375rem;
+  padding: 0.75rem 0 0.25rem 0.375rem;
+}
+
+.report-stage__covers[data-mode='shelf'] {
+  --cover-h: 4.5rem;
+}
+
+.report-stage__cover {
+  --cover-ratio: 0.75;
+
+  display: flex;
+  width: calc(var(--cover-h) * var(--cover-ratio));
+  flex: none;
+  flex-direction: column;
+  gap: 0.4375rem;
+  margin: 0;
+  animation: report-stage-cover-in 620ms var(--stage-spring) backwards;
+  transition: translate 320ms var(--stage-ease-out);
+}
+
+.report-stage__cover[data-shape='square'] {
+  --cover-ratio: 1;
+}
+
+.report-stage__cover[data-shape='wide'] {
+  --cover-ratio: 1.7778;
+}
+
+.report-stage__cover[data-shape='banner'] {
+  --cover-ratio: 2.14;
+}
+
+.report-stage__cover[hidden] {
+  display: none;
+}
+
+/* 能点的封面是链接或按钮：去掉按钮自带的样子，保留焦点环。 */
+a.report-stage__cover,
+button.report-stage__cover {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+  text-align: start;
+  text-decoration: none;
+}
+
+a.report-stage__cover:hover,
+button.report-stage__cover:hover {
+  translate: 0 -3px;
+}
+
+a.report-stage__cover:active,
+button.report-stage__cover:active {
+  translate: 0 -1px;
+  transition-duration: 80ms;
+}
+
+.report-stage .report-stage__cover:focus-visible {
+  outline: none;
+}
+
+.report-stage__cover:focus-visible .report-stage__cover-art {
+  outline: 2px solid var(--stage-ink);
+  outline-offset: 3px;
+}
+
+.report-stage__cover-art {
+  position: relative;
+  display: block;
+  border-radius: 0.75rem;
+}
+
+.report-stage__cover img {
+  display: block;
+  width: 100%;
+  height: var(--cover-h);
+  border-radius: 0.75rem;
+  background: var(--stage-button);
+  box-shadow:
+    inset 0 0 0 1px var(--stage-line),
+    0 10px 24px -12px rgb(20 16 40 / 35%);
+  object-fit: cover;
+}
+
+/* 能在站内放的歌：角上一枚小播放键，悬停时亮起来。 */
+.report-stage__cover-play {
+  position: absolute;
+  right: 0.375rem;
+  bottom: 0.375rem;
+  width: 1.5rem;
+  height: 1.5rem;
+  padding: 0.3125rem;
+  border-radius: 999px;
+
+  /* 深色毛玻璃底：浅色、深色封面上都看得清。 */
+  background: rgb(20 16 40 / 52%);
+  backdrop-filter: blur(6px);
+  box-shadow: 0 4px 12px -4px rgb(20 16 40 / 45%);
+  color: #fff;
+  opacity: 0.9;
+  transition:
+    opacity 200ms ease,
+    scale 320ms var(--stage-spring);
+}
+
+button.report-stage__cover:hover .report-stage__cover-play,
+button.report-stage__cover:focus-visible .report-stage__cover-play {
+  opacity: 1;
+  scale: 1.12;
+}
+
+.report-stage__cover-title {
+  overflow: hidden;
+  color: var(--stage-muted);
+  font-size: 0.6875rem;
+  line-height: 1.3;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+a.report-stage__cover:hover .report-stage__cover-title,
+button.report-stage__cover:hover .report-stage__cover-title {
+  color: var(--stage-fg);
+}
+
+.report-stage__covers[data-mode='shelf'] .report-stage__cover {
+  opacity: 0.8;
+}
+
+@keyframes report-stage-cover-in {
+  from {
+    opacity: 0;
+    scale: 0.88;
+    translate: 0 0.75rem;
+  }
+}
+
+.report-stage__panel {
+  display: flex;
+  min-height: 0;
+  height: 100%;
+  grid-column: 1 / -1;
+  justify-content: center;
+  animation: report-stage-rise 420ms var(--stage-ease-out) both;
+}
+
+.report-stage__empty {
+  display: flex;
+  grid-column: 1 / -1;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1rem;
+  color: var(--stage-muted);
+}
+
+/* ── 底下的胶囊：平台 | 上一幕 播放 下一幕 连播 ── */
+
+.report-stage__dock {
+  display: flex;
+  max-width: calc(100% - 2rem);
+  align-items: center;
+  justify-self: center;
+  gap: 0.25rem;
+  margin-bottom: 1.25rem;
+  padding: 0.375rem;
+  border: 1px solid var(--stage-glass-edge);
+  border-radius: 999px;
+  background: var(--stage-glass);
+  box-shadow:
+    0 1px 2px rgb(20 16 40 / 6%),
+    0 18px 40px -16px rgb(20 16 40 / 28%);
+}
+
+html.dark .report-stage__dock {
+  box-shadow:
+    0 1px 2px rgb(0 0 0 / 30%),
+    0 18px 40px -16px rgb(0 0 0 / 70%);
+}
+
+.report-stage__platforms {
+  display: flex;
+  min-width: 0;
+  gap: 0.125rem;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.report-stage__platforms::-webkit-scrollbar {
+  display: none;
+}
+
+/* 平台是一颗颗小圆，选中的那颗展开出名字。 */
+.report-stage__platform {
+  display: inline-flex;
+  height: 2.5rem;
+  flex: none;
+  align-items: center;
+  padding: 0 0.6875rem;
+  border-radius: 999px;
+  color: var(--stage-muted);
+  font-size: 0.8125rem;
+  font-weight: 600;
+  transition:
+    background-color 200ms ease,
+    color 200ms ease;
+}
+
+.report-stage__platform:hover {
+  background: var(--stage-button);
+  color: var(--stage-fg);
+}
+
+.report-stage__platform[aria-pressed='true'] {
+  background: color-mix(in srgb, var(--stage-ink) 15%, transparent);
+  color: var(--stage-fg);
+}
+
+.report-stage__platform-icon {
+  display: inline-flex;
+}
+
+.report-stage__platform[aria-pressed='true'] .report-stage__platform-icon {
+  color: var(--stage-ink);
+}
+
+.report-stage__platform-label {
+  overflow: hidden;
+  max-width: 0;
+  opacity: 0;
+  white-space: nowrap;
+  transition:
+    max-width 420ms var(--stage-ease-out),
+    margin 420ms var(--stage-ease-out),
+    opacity 260ms ease;
+}
+
+.report-stage__platform[aria-pressed='true'] .report-stage__platform-label {
+  max-width: 8rem;
+  margin-left: 0.4375rem;
+  opacity: 1;
+}
+
+.report-stage__dock-sep {
+  width: 1px;
+  height: 1.5rem;
+  flex: none;
+  margin: 0 0.375rem;
+  background: var(--stage-line);
+}
+
+.report-stage__buttons {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.report-stage__icon-btn,
+.report-stage__play,
+.report-stage__chip,
+.report-stage__primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.375rem;
+  border-radius: 999px;
+  color: inherit;
+  transition:
+    background-color 160ms ease,
+    opacity 160ms ease,
+    scale 260ms var(--stage-spring);
+}
+
+.report-stage__icon-btn {
+  width: 2.5rem;
+  height: 2.5rem;
+}
+
+.report-stage__owner .report-stage__icon-btn {
+  width: 2rem;
+  height: 2rem;
+}
+
+/* 播放键和别的按钮一样轻，只多一圈进度：外框就是进度环。 */
+.report-stage__play {
+  position: relative;
+  width: 2.5rem;
+  height: 2.5rem;
+}
+
+.report-stage__play:hover:not(:disabled) {
+  background: var(--stage-button-hover);
+}
+
+.report-stage__play:active:not(:disabled) {
+  scale: 0.94;
+}
+
+/* 播放键外圈：每幕一段，播到哪亮到哪。 */
+.report-stage__ring {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+/* 压过 .report-stage svg 的 1rem。 */
+.report-stage .report-stage__ring {
+  width: 100%;
+  height: 100%;
+}
+
+.report-stage__ring circle {
+  fill: none;
+  stroke-linecap: round;
+  stroke-width: 2.25;
+}
+
+.report-stage__ring-track {
+  stroke: var(--stage-line);
+}
+
+.report-stage__ring-fill {
+  stroke: var(--stage-ink);
+  transition: stroke-dasharray 600ms var(--stage-ease-out);
+}
+
+.report-stage__chip {
+  height: 2rem;
+  padding: 0 0.75rem;
+  background: var(--stage-button);
+  font-size: 0.8125rem;
+  white-space: nowrap;
+}
+
+.report-stage__play-all[aria-pressed='true'] {
+  background: color-mix(in srgb, var(--stage-ink) 18%, transparent);
+  color: var(--stage-ink);
+}
+
+.report-stage__primary {
+  height: 2.5rem;
+  padding: 0 1.25rem;
+  background: var(--stage-ink);
+  color: #fff;
+  font-weight: 600;
+}
+
+.report-stage__icon-btn:hover:not(:disabled),
+.report-stage__chip:hover:not(:disabled) {
+  background: var(--stage-button-hover);
+}
+
+.report-stage button:disabled {
+  cursor: default;
+  opacity: 0.35;
+}
+
+.report-stage button:focus-visible {
+  outline: 2px solid var(--stage-ink);
+  outline-offset: 2px;
+}
+
+.report-stage svg {
+  width: 1rem;
+  height: 1rem;
+}
+
+.report-stage__play > svg:not(.report-stage__ring) {
+  width: 0.9375rem;
+  height: 0.9375rem;
+}
+
+.report-stage .is-spinning {
+  animation: report-stage-spin 900ms linear infinite;
+}
+
+@keyframes report-stage-spin {
+  to {
+    rotate: 360deg;
+  }
+}
+
+/* 弱档和「减少动态效果」：东西照样出来，只是不飘、不浮、不逐段。 */
+html[data-perf-mode='exlight'] .report-stage *,
+html[data-perf-mode='exlight'] .report-stage *::before {
+  animation: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .report-stage *,
+  .report-stage *::before {
+    animation: none !important;
+  }
+
+}
+
+/* ── 手机：卡在上、字幕在中、胶囊贴底 ── */
+@media (width <= 767px) {
+  .report-stage__top {
+    padding: max(0.875rem, env(safe-area-inset-top)) 0.875rem 0 1rem;
+  }
+
+  .report-stage__who-text span,
+  .report-stage__stale {
+    display: none;
+  }
+
+  .report-stage__scene {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 1rem 1.5rem 0.75rem;
+  }
+
+  .report-stage__line[data-current='true'] {
+    font-size: 1.625rem;
+  }
+
+  .report-stage__covers {
+    --cover-h: 4.5rem;
+  }
+
+  .report-stage__covers[data-mode='shelf'] {
+    --cover-h: 3.75rem;
+  }
+
+  .report-stage__line[data-current='true'][data-length='short'] {
+    font-size: 2rem;
+  }
+
+  .report-stage__line[data-current='true'][data-length='long'] {
+    font-size: 1.3125rem;
+  }
+
+  .report-stage__dock {
+    margin-bottom: max(0.75rem, env(safe-area-inset-bottom));
+  }
+
+  .report-stage__dock .report-stage__icon-btn {
+    width: 2.25rem;
+  }
+}

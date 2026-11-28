@@ -1,11 +1,12 @@
-import type { ReactNode } from 'react'
-import type { TappWidgetSandboxProps } from '../../tapp/runtime/TappWidgetSandbox'
 import type {
   RegisteredWidget,
   TappCodeStructure,
   TappInstance,
-} from '../../tapp/types'
+} from '@myriad/tapp-runtime'
+import type { ReactNode } from 'react'
+import type { TappWidgetSandboxProps } from '../../tapp/runtime/TappWidgetSandbox'
 import type { WidgetComponentProps } from '../widgetGridTypes'
+import { hiddenWidgetPool } from '@myriad/tapp-runtime'
 import {
   lazy,
   memo,
@@ -16,17 +17,16 @@ import {
   useRef,
   useState,
 } from 'react'
-import { useNavigate } from 'react-router-dom'
 
+import { useNavigate } from 'react-router-dom'
 import { useI18n, withI18nNamespace } from '../../contexts/I18nContext'
 import { isPageVisible, onVisibility } from '../../hooks/animation'
 import { useAnimationLevel } from '../../hooks/useAnimationLevel'
 import { TappIconBadge } from '../../tapp/components/TappIconBadge'
-import { hiddenWidgetPool } from '../../tapp/runtime/resourceBounds'
-import { loadWidgetResources } from '../../tapp/runtime/sandbox/resourceLoader'
 import { getTappRuntime } from '../../tapp/runtime/TappRuntime'
 import { widgetPerfMark } from '../../tapp/runtime/WidgetLoadPerf'
 import { onTappWidgetInvalidate } from '../../tapp/runtime/WidgetRuntimeSignals'
+import { tappKernel } from '../../tapp/tappKernel'
 import { resolveManifestText } from '../../tapp/utils/manifestLocale'
 import { getTappIconStyle } from '../../tapp/utils/tappColors'
 import { tappDetailPath, tappRunPath } from '../../tapp/utils/tappPaths'
@@ -44,6 +44,7 @@ import {
   TAPP_WIDGET_VIEWPORT_OFFSCREEN_RECHECKS,
   TAPP_WIDGET_VIEWPORT_RECHECK_MS,
 } from './tappWidgetViewport'
+import { useTappInstanceSettingsPatch, useTappWidgetProps } from './useTappWidgetProps'
 
 const TappWidgetSandbox = lazy(() =>
   import('../../tapp/runtime/TappWidgetSandbox').then((module) => ({
@@ -196,7 +197,7 @@ const TappWidgetPreview = memo(
           const widgetSize = config?.size || widget.config.defaultSize || '4x2'
 
           try {
-            const resources = await loadWidgetResources(
+            const resources = await tappKernel.resources.loadWidgetResources(
               tapp,
               widgetSize,
               widget.config.id,
@@ -378,6 +379,7 @@ function TappWidgetRuntime({
   isPreview,
   tappWidgetId,
   onConfigChange,
+  openPopup,
   anim,
 }: TappWidgetRuntimeProps) {
   const runtime = getTappRuntime()
@@ -571,7 +573,7 @@ function TappWidgetRuntime({
           return
         }
 
-        const resources = await loadWidgetResources(
+        const resources = await tappKernel.resources.loadWidgetResources(
           tapp,
           widgetSize,
           found.config.id,
@@ -664,7 +666,7 @@ function TappWidgetRuntime({
           'host-load-start',
           widgetSize,
         )
-        const resources = await loadWidgetResources(
+        const resources = await tappKernel.resources.loadWidgetResources(
           tappInstance,
           widgetSize,
           widget.config.id,
@@ -701,79 +703,11 @@ function TappWidgetRuntime({
     }
   }, [loading, isRunning, widget, tappInstance, config?.size, code])
 
-  const configString = JSON.stringify(config.config || {})
-  const declaredDefaults = useMemo(
-    () =>
-      Object.fromEntries(
-        (widget?.config.settings || [])
-          .filter((setting) => setting.defaultValue !== undefined)
-          .map((setting) => [setting.key, setting.defaultValue]),
-      ),
-    [widget],
-  )
-  const widgetProps = useMemo(() => {
-    const isDark = document.documentElement.classList.contains('dark')
-    const primaryColor =
-      getComputedStyle(document.documentElement)
-        .getPropertyValue('--color-primary')
-        .trim() || '#8b5cf6'
-    return {
-      size: config.size,
-      config: { ...declaredDefaults, ...(config.config || {}) },
-      isEditMode: isEditMode || false,
-      isPreview: isPreview || false,
-      theme: (isDark ? 'dark' : 'light') as 'light' | 'dark',
-      primaryColor,
-      locale,
-    }
-  }, [
-    config.size,
-    configString,
-    declaredDefaults,
-    isEditMode,
-    isPreview,
-    locale,
-  ])
-
-  const handleInstanceSettingsChange = useCallback(
-    (patch: Record<string, unknown>): boolean => {
-      if (!widget || !onConfigChange) return false
-      const declarations = widget.config.settings || []
-      const byKey = new Map(
-        declarations.map((setting) => [setting.key, setting]),
-      )
-      const accepted: Record<string, unknown> = {}
-
-      for (const [key, value] of Object.entries(patch)) {
-        const setting = byKey.get(key)
-        if (!setting) return false
-        if (setting.type === 'toggle' && typeof value !== 'boolean')
-          return false
-        if (
-          (setting.type === 'input' || setting.type === 'color') &&
-          typeof value !== 'string'
-        ) {
-          return false
-        }
-        if (
-          setting.type === 'select' &&
-          (typeof value !== 'string' ||
-            !setting.options?.some((option) => option.value === value))
-        ) {
-          return false
-        }
-        if (setting.type === 'number') {
-          if (typeof value !== 'number' || !Number.isFinite(value)) return false
-          if (setting.min !== undefined && value < setting.min) return false
-          if (setting.max !== undefined && value > setting.max) return false
-        }
-        accepted[key] = value
-      }
-
-      onConfigChange({ ...(config.config || {}), ...accepted })
-      return true
-    },
-    [config.config, onConfigChange, widget],
+  const widgetProps = useTappWidgetProps(widget, config, locale, { isEditMode, isPreview })
+  const handleInstanceSettingsChange = useTappInstanceSettingsPatch(
+    widget,
+    config.config,
+    onConfigChange,
   )
 
   // interval 可选，只在可见且运行中的实例上计时。
@@ -1028,6 +962,7 @@ function TappWidgetRuntime({
             }}
             onInstanceSettingsChange={handleInstanceSettingsChange}
             onInvalidate={requestRefresh}
+            onOpenPopup={openPopup}
             className="w-full h-full"
             fallback={
               <WidgetSkeleton
@@ -1084,6 +1019,7 @@ export const TappWidgetComponent = memo(
       prevProps.tappWidgetId === nextProps.tappWidgetId &&
       prevProps.isEditMode === nextProps.isEditMode &&
       prevProps.isPreview === nextProps.isPreview &&
+      prevProps.openPopup === nextProps.openPopup &&
       prevProps.config.size === nextProps.config.size &&
       prevProps.config.type === nextProps.config.type &&
       JSON.stringify(prevProps.config.config) ===

@@ -1,14 +1,13 @@
 //! Admin config response bag types.
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ConfigResponse {
     pub platforms: Vec<PlatformConfig>,
     pub auto_fetch: Option<PlatformAutoFetchConfig>,
     pub ai_config: AiConfig,
     pub tripo_config: TripoConfig,
-    pub report_config: ReportConfig,
     pub ui_config: UiConfig,
 }
 
@@ -51,7 +50,7 @@ pub struct ConfigField {
 }
 
 /// 管理端 `ai_config`：只暴露 bag（`config_fields`）。
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AiConfig {
     pub config_fields: Vec<ConfigField>,
@@ -59,21 +58,19 @@ pub struct AiConfig {
 
 /// 独立的 3D 生成配置。它不属于图片生成 provider；图片只作为 3D 管线输入。
 /// 管理端只暴露 bag（`config_fields`）。
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TripoConfig {
-    pub config_fields: Vec<ConfigField>,
-}
-#[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ReportConfig {
     pub config_fields: Vec<ConfigField>,
 }
 
 /// 管理端 `ui_config`：**只暴露 bag**（`config_fields`）。
 /// 保存只读 bag，公开运行时配置走 `GET /api/config/ui`。
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiConfig {
     pub config_fields: Vec<ConfigField>,
+    /// 只读：库里没存网站地址时，部署环境里站点实际在用的地址；保存时忽略。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub env_base_url: Option<String>,
 }

@@ -91,7 +91,7 @@ pub(super) async fn run(
             Some("茶"),
         ),
     ] {
-        let (system, schema) = chat_remember::live_probe_contract(&existing);
+        let (system, schema) = chat_remember::live_probe_contract(&existing, user);
         let input = json!({"userText":user,"reply":reply}).to_string();
         let analyzer = trial_analyzer_with_timeout(model_override, Duration::from_secs(4)).await;
         let start = Instant::now();
@@ -119,7 +119,8 @@ pub(super) async fn run(
             .as_ref()
             .ok()
             .and_then(|r| r.as_ref().ok())
-            .and_then(|raw| chat_remember::parse_chat_memory_update(raw, user, &existing));
+            .and_then(|raw| chat_remember::parse_chat_memory_updates(raw, user, "", &existing))
+            .map(|updates| updates.combined());
         let valid = update.is_some();
         let semantic =
             update

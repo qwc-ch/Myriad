@@ -1,4 +1,4 @@
-//! Admin AI usage summary from `tapp_ai_cost_ledger`.
+//! Admin AI usage summary from `ai_cost_ledger`.
 //!
 //! Breaks down site-wide AI calls (text, image, speech) by calendar day, user
 //! (`subject_id`), model, and source. Complements the per-user journal at
@@ -13,8 +13,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
+#[cfg(test)]
+use super::intake_helpers::{DEFAULT_SUMMARY_DAYS, MAX_SUMMARY_DAYS};
 use super::intake_helpers::{
-    DEFAULT_SUMMARY_DAYS, MAX_SUMMARY_DAYS, analytics_tz_label, compare_range_kind, metric_delta,
+    analytics_day_sql, analytics_tz_label, compare_range_kind, metric_delta,
     resolve_analytics_window,
 };
 
@@ -43,7 +45,8 @@ fn bare_where(subject: bool, model: bool, source: bool) -> String {
 
 /// [`bare_where`] with a column prefix such as `l.`.
 fn ledger_where(p: &str, subject: bool, model: bool, source: bool) -> String {
-    let mut s = format!("WHERE {p}occurred_at::date >= $1 AND {p}occurred_at::date <= $2");
+    let day = analytics_day_sql(&format!("{p}occurred_at"));
+    let mut s = format!("WHERE {day} >= $1 AND {day} <= $2");
     let mut idx = 3u32;
     if subject {
         s.push_str(&format!(" AND {p}subject_id = ${idx}"));
@@ -90,13 +93,14 @@ fn summary_sql(subject: bool, model: bool, source: bool) -> String {
     let where_scan = bare_where(subject, model, source);
     let next = 3 + u32::from(subject) + u32::from(model) + u32::from(source);
     let (cur, prev_day, prev_to) = (next, next + 1, next + 2);
+    let day = analytics_day_sql("occurred_at");
     format!(
         r#"
 WITH scoped AS (
-    SELECT occurred_at::date AS day, subject_id, model, provider,
+    SELECT {day} AS day, subject_id, model, provider,
            {SOURCE_EXPR} AS source, input_tokens, output_tokens,
-           occurred_at::date >= ${cur} AS cur
-    FROM tapp_ai_cost_ledger
+           {day} >= ${cur} AS cur
+    FROM ai_cost_ledger
     {where_scan}
 ), grouped AS (
     SELECT CASE
@@ -255,7 +259,7 @@ async fn ai_usage_summary(db: &DatabaseConnection, q: AiUsageSummaryQuery) -> Re
         summary_params(&window, subject_filter, model_ref, source_ref),
     );
     let model_picker = picker_statement(
-        "SELECT DISTINCT l.model FROM tapp_ai_cost_ledger l",
+        "SELECT DISTINCT l.model FROM ai_cost_ledger l",
         "ORDER BY l.model ASC LIMIT 100",
         from,
         to_day,
@@ -265,7 +269,7 @@ async fn ai_usage_summary(db: &DatabaseConnection, q: AiUsageSummaryQuery) -> Re
     );
     let user_picker = picker_statement(
         "SELECT DISTINCT l.subject_id, u.username, u.display_name \
-         FROM tapp_ai_cost_ledger l LEFT JOIN users u ON u.id = l.subject_id",
+         FROM ai_cost_ledger l LEFT JOIN users u ON u.id = l.subject_id",
         "ORDER BY l.subject_id ASC LIMIT 100",
         from,
         to_day,
@@ -275,7 +279,7 @@ async fn ai_usage_summary(db: &DatabaseConnection, q: AiUsageSummaryQuery) -> Re
     );
     let source_picker = picker_statement(
         "SELECT DISTINCT COALESCE(NULLIF(TRIM(l.source), ''), 'unknown') AS source \
-         FROM tapp_ai_cost_ledger l",
+         FROM ai_cost_ledger l",
         "ORDER BY source ASC LIMIT 50",
         from,
         to_day,
@@ -438,10 +442,10 @@ async fn ai_usage_summary(db: &DatabaseConnection, q: AiUsageSummaryQuery) -> Re
             "source": source_filter,
             "model": model_filter,
         },
-        "source": "tapp_ai_cost_ledger",
+        "source": "ai_cost_ledger",
         // Explicit: unlike visitor analytics, staff (admin/owner) are INCLUDED.
         "staff_included": true,
-        "notes": "Full-site AI usage from tapp_ai_cost_ledger: all users including admin/owner; text, image, and speech calls are recorded. Tokens may be estimates.",
+        "notes": "Full-site AI usage from ai_cost_ledger: all users including admin/owner; text, image, and speech calls are recorded. Tokens may be estimates.",
     }))
 }
 
@@ -489,7 +493,7 @@ mod tests {
 
     #[tokio::test]
     async fn one_ledger_pass_matches_filters_and_fails_whole_on_error() {
-        let Ok(url) = std::env::var("ANALYTICS_TEST_DATABASE_URL") else {
+        let Some(url) = crate::db::test_url(&["ANALYTICS_TEST_DATABASE_URL"]) else {
             return;
         };
         let isolated = crate::db::IsolatedSchema::migrated(&url, "ai_usage_test").await;
@@ -497,7 +501,7 @@ mod tests {
         db.execute_unprepared(
             r#"
 INSERT INTO users (id, username) VALUES (1, 'u1');
-INSERT INTO tapp_ai_cost_ledger
+INSERT INTO ai_cost_ledger
     (occurred_at, subject_id, owner_id, tapp_id, task_id, source, operation, provider, model,
      input_tokens, output_tokens, status)
 VALUES (NOW(), 1, 1, 't', 'k', 'agent', 'chat', 'p', 'm1', 10, 5, 'ok'),

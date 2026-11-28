@@ -299,6 +299,11 @@ impl MigrationTrait for Migration {
                             .not_null()
                             .default(1),
                     )
+                    // 笔记公开地址。可空；抓来的文章保持 NULL。唯一性见下面的部分索引。
+                    .col(ColumnDef::new(PhantasiItems::Slug).text())
+                    // 搬家来的文章原来的地址（JSON 字符串数组），访问时 301 到这篇。
+                    // 跨文章不重复由写入时查；已有库由 schema_check 补列。
+                    .col(ColumnDef::new(PhantasiItems::OldPaths).json_binary())
                     .to_owned(),
             )
             .await?;
@@ -342,6 +347,13 @@ impl MigrationTrait for Migration {
             .execute_unprepared(
                 "CREATE INDEX IF NOT EXISTS idx_phantasi_items_topic ON phantasi_items (topic) WHERE topic IS NOT NULL",
             )
+            .await?;
+
+        // 笔记 slug：同一源内唯一，NULL 不参与。与 `NOTE_SLUG_INDEX_SQL` 同一句，
+        // 不进 `get_expected_indexes`（通用路径没有 WHERE）。已有库由 schema_check 补。
+        manager
+            .get_connection()
+            .execute_unprepared(crate::NOTE_SLUG_INDEX_SQL)
             .await?;
 
         // 外键约束
@@ -398,8 +410,6 @@ impl MigrationTrait for Migration {
                     )
                     // 阅读时间
                     .col(ColumnDef::new(PhantasiUserStates::ReadAt).timestamp_with_time_zone())
-                    // 阅读进度 float；本 migration 无 CHECK
-                    .col(ColumnDef::new(PhantasiUserStates::ReadProgress).float())
                     // 收藏时间
                     .col(ColumnDef::new(PhantasiUserStates::StarredAt).timestamp_with_time_zone())
                     // 用户笔记
@@ -1023,6 +1033,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_phantasi_source_applications_pending_feed
             .execute_unprepared(include_str!("media_asset_model.sql"))
             .await?;
 
+        // Local music over media_assets; same DDL as
+        // schema_check::ensure_local_music_tables.
+        manager
+            .get_connection()
+            .execute_unprepared(include_str!("local_music.sql"))
+            .await?;
+
         // 与 schema_check::ensure_phantasi_state_revision /
         // ensure_phantasi_content_revision 同一段 DDL。
         manager
@@ -1072,7 +1089,7 @@ CREATE TRIGGER phantasi_content_revision BEFORE UPDATE ON phantasi_items FOR EAC
         manager
             .get_connection()
             .execute_unprepared(
-                "DROP TABLE IF EXISTS phantasi_source_applications; DROP TABLE IF EXISTS media_migration_jobs; DROP TABLE IF EXISTS media_url_aliases; DROP TABLE IF EXISTS media_references; DROP TABLE IF EXISTS media_assets; DROP TABLE IF EXISTS phantasi_note_authors; DROP TABLE IF EXISTS phantasi_note_docs",
+                "DROP TABLE IF EXISTS local_music_playlist_tracks; DROP TABLE IF EXISTS local_music_playlists; DROP TABLE IF EXISTS local_music_tracks; DROP TABLE IF EXISTS phantasi_source_applications; DROP TABLE IF EXISTS media_references; DROP TABLE IF EXISTS media_assets; DROP TABLE IF EXISTS phantasi_note_authors; DROP TABLE IF EXISTS phantasi_note_docs",
             )
             .await?;
 
@@ -1198,6 +1215,7 @@ enum PhantasiItems {
     Guid,
     Title,
     Link,
+    Slug,
     Summary,
     Content,
     Author,
@@ -1214,6 +1232,7 @@ enum PhantasiItems {
     Topic,
     ContentMd,
     ContentRevision,
+    OldPaths,
 }
 
 #[derive(DeriveIden)]
@@ -1225,7 +1244,6 @@ enum PhantasiUserStates {
     IsRead,
     IsStarred,
     ReadAt,
-    ReadProgress,
     StarredAt,
     Notes,
     Revision,

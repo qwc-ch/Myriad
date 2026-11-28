@@ -11,10 +11,8 @@ use axum::{
 use myriad_error::AppError;
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 use serde_json::{Value, json};
-use std::env;
 
 // Re-export `Claims`.
-pub use crate::middleware::auth::Claims;
 use crate::middleware::auth::{
     CredentialSource, SessionCredential, authenticate_optional_request, clear_auth_cookie_value,
 };
@@ -241,8 +239,12 @@ pub async fn set_current_user_locale(
     let updated = db
         .execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            "UPDATE users SET locale = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2",
-            vec![locale.to_string().into(), user_id.into()],
+            "UPDATE users SET locale = $1, updated_at = $3::timestamptz WHERE id = $2",
+            vec![
+                locale.to_string().into(),
+                user_id.into(),
+                crate::clock::now().into(),
+            ],
         ))
         .await
         .map_err(|error| {
@@ -328,7 +330,6 @@ pub async fn logout(
 #[cfg(test)]
 mod auth_me_probe_tests {
     use super::*;
-    use axum::http::HeaderValue;
 
     /// `/me` resolves the session through the shared auth boundary, never
     /// its own credential parse, JWT decode or epoch compare.

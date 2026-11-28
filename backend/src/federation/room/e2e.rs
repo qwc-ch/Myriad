@@ -26,7 +26,7 @@ pub(crate) async fn decrypt_room_payload_for_local_ws(
             DatabaseBackend::Postgres,
             r#"SELECT actor_url FROM federation_room_members
                WHERE room_id = $1 AND is_local = true
-                 AND COALESCE(membership_status, 'active') = 'active'"#,
+                 AND membership_status = 'active'"#,
             [room_id.into()],
         ))
         .await
@@ -287,8 +287,8 @@ pub async fn initiate_e2e_key_exchange(
 
     txn.execute_raw(Statement::from_sql_and_values(
         DatabaseBackend::Postgres,
-        "UPDATE federation_rooms SET shared_data_config = $2, updated_at = NOW() WHERE room_id = $1",
-        [room_id.into(), shared.into()],
+        "UPDATE federation_rooms SET shared_data_config = $2, updated_at = $3::timestamptz WHERE room_id = $1",
+        [room_id.into(), shared.into(), crate::clock::now().into()],
     ))
     .await
     .map_err(db_err)?;
@@ -432,8 +432,8 @@ pub async fn handle_key_exchange(
 
     db.execute_raw(Statement::from_sql_and_values(
         DatabaseBackend::Postgres,
-        "UPDATE federation_rooms SET shared_data_config = $2, updated_at = NOW() WHERE room_id = $1",
-        [room_id.into(), shared.into()],
+        "UPDATE federation_rooms SET shared_data_config = $2, updated_at = $3::timestamptz WHERE room_id = $1",
+        [room_id.into(), shared.into(), crate::clock::now().into()],
     ))
     .await
     .map_err(|e| e.to_string())?;

@@ -13,7 +13,7 @@
       "description": "État de connexion des serveurs d’outils"
     },
     "phantasi": {
-      "title": "Journal",
+      "title": "Blog",
       "description": "Nouveaux articles et erreurs de récupération répétées"
     },
     "tapp": {
@@ -41,6 +41,8 @@
     "agent.clarification": "En attente d’une réponse",
     "agent.merope.platform_activity": "Activité de plateforme",
     "agent.merope.report_ready": "Rapport prêt",
+    "agent.merope.reach_out": "Elle veut te parler",
+    "agent.reminder_due": "Un rappel arrive à échéance",
     "heartbeat.succeeded": "Tâche planifiée réussie",
     "heartbeat.failed": "Tâche planifiée échouée",
     "heartbeat.seo_review": "SEO Agent",

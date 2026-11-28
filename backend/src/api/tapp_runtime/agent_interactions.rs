@@ -11,7 +11,6 @@ use axum::{
     http::StatusCode,
     response::sse::{Event, KeepAlive, Sse},
 };
-use chrono::Utc;
 use futures::Stream;
 use sea_orm::DatabaseConnection;
 use serde::Deserialize;
@@ -26,7 +25,7 @@ use crate::{
 
 use super::{
     RuntimeGrantContext,
-    common::{parse_user_id, resolve_accessible_tapp},
+    common::{parse_runtime_subject_id, resolve_accessible_tapp},
 };
 
 type ApiError = HttpError;
@@ -198,7 +197,7 @@ pub async fn stream_agent_interactions(
     Extension(claims): Extension<Claims>,
     runtime: RuntimeGrantContext,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
-    let subject_id = parse_user_id(&claims)?;
+    let subject_id = parse_runtime_subject_id(&claims)?;
     let tapp = resolve_accessible_tapp(&db, subject_id, runtime.tapp_id()).await?;
     let manifest = tapp_agent_interaction::parse_agent_manifest(&tapp.manifest)
         .map_err(interaction_http_error)?;
@@ -220,7 +219,7 @@ pub async fn stream_agent_interactions(
     let guard = StreamGuard {
         runtime_id: runtime.runtime_id().to_string(),
     };
-    let expires_in = (runtime.expires_at() - Utc::now().timestamp()).max(1) as u64;
+    let expires_in = (runtime.expires_at() - crate::clock::now().timestamp()).max(1) as u64;
     let interaction_types: Vec<String> = manifest
         .interactions
         .iter()

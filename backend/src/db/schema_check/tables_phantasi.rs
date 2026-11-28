@@ -334,6 +334,11 @@ pub(crate) fn tables() -> Vec<TableDef> {
                     default_value: Some("1".into()),
                     not_null: false,
                 },
+                // 笔记公开 slug。可空；旧库由通用 ADD COLUMN 补上。
+                // 部分唯一索引不在这里，见 `note_slugs::ensure_note_slugs`。
+                ColumnDef::new("slug", "text"),
+                // 搬家来的文章原来的地址（JSON 字符串数组）。可空；旧库由通用 ADD COLUMN 补上。
+                ColumnDef::new("old_paths", "jsonb"),
             ],
         },
         TableDef {
@@ -378,12 +383,6 @@ pub(crate) fn tables() -> Vec<TableDef> {
                 ColumnDef {
                     name: "read_at".into(),
                     data_type: "timestamp with time zone".into(),
-                    default_value: None,
-                    not_null: false,
-                },
-                ColumnDef {
-                    name: "read_progress".into(),
-                    data_type: "real".into(),
                     default_value: None,
                     not_null: false,
                 },
@@ -946,35 +945,6 @@ pub(crate) fn tables() -> Vec<TableDef> {
                 ColumnDef::new("requires_public", "boolean").default_value("false"),
                 ColumnDef::new("expires_at", "timestamp with time zone"),
                 ColumnDef::new("created_at", "timestamp with time zone")
-                    .default_value("CURRENT_TIMESTAMP"),
-            ],
-        },
-        TableDef {
-            name: "media_url_aliases".to_string(),
-            columns: vec![
-                ColumnDef::new("id", "integer"),
-                ColumnDef::new("local_path", "text"),
-                ColumnDef::new("asset_id", "integer"),
-                ColumnDef::new("created_at", "timestamp with time zone")
-                    .default_value("CURRENT_TIMESTAMP"),
-            ],
-        },
-        TableDef {
-            name: "media_migration_jobs".to_string(),
-            columns: vec![
-                ColumnDef::new("id", "integer"),
-                ColumnDef::new("source_kind", "text"),
-                ColumnDef::new("source_key", "text"),
-                ColumnDef::new("asset_id", "integer"),
-                ColumnDef::new("copy_state", "text").default_value("'pending'"),
-                ColumnDef::new("verify_state", "text").default_value("'pending'"),
-                ColumnDef::new("switch_state", "text").default_value("'pending'"),
-                ColumnDef::new("error_code", "text"),
-                ColumnDef::new("cursor", "text"),
-                ColumnDef::new("batch_version", "integer").default_value("1"),
-                ColumnDef::new("created_at", "timestamp with time zone")
-                    .default_value("CURRENT_TIMESTAMP"),
-                ColumnDef::new("updated_at", "timestamp with time zone")
                     .default_value("CURRENT_TIMESTAMP"),
             ],
         },

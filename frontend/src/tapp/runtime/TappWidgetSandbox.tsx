@@ -1,5 +1,17 @@
-import type { TappCodeStructure, TappInstance } from '../types'
-import type { AnimationConfigRef, WidgetRenderProps } from './sandbox'
+import type { AnimationConfigRef, TappBridge, TappCodeStructure, TappDocumentSecurity, TappInstance, WidgetRenderProps } from '@myriad/tapp-runtime'
+import {
+  buildLayerScript,
+  escapeSandboxHtmlText,
+  escapeSandboxScriptSource,
+  generateSessionToken,
+  generateThemeCSS,
+  generateWidgetSDK,
+  getCodeStructureFingerprint,
+  getTappRuntimeFingerprint,
+  IFRAME_SANDBOX_ATTRS,
+  serializeSandboxScriptValue,
+  WIDGET_STATIC_CSS,
+} from '@myriad/tapp-runtime'
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   TAPP_WIDGET_SKELETON,
@@ -12,32 +24,14 @@ import {
   buildTappMediaState,
   mergeMusicPlayerEventDetail,
 } from '../../utils/musicPlayerState'
-import { useTappSubject } from '../../utils/tappSubject'
 
+import { useTappSubject } from '../../utils/tappSubject'
+import { tappKernel } from '../tappKernel'
 import {
   calculateWidgetDimensions,
   sendResizeMessage,
   useIframeResize,
 } from '../utils/iframeResize'
-import {
-  buildLayerScript,
-  getCodeStructureFingerprint,
-  getTappRuntimeFingerprint,
-} from './codeStructure'
-import {
-  cspOptionsFromPermissions,
-  escapeSandboxHtmlText,
-  escapeSandboxScriptSource,
-  generateCSP,
-  generateNonce,
-  generateSecurityWrapper,
-  generateSessionToken,
-  generateThemeCSS,
-  generateWidgetSDK,
-  IFRAME_SANDBOX_ATTRS,
-  serializeSandboxScriptValue,
-  WIDGET_STATIC_CSS,
-} from './sandbox'
 import {
   registerAgentInteractionHandlers,
   registerAIHandlers,
@@ -62,8 +56,6 @@ import {
   registerWidgetInvalidateTargetHandler,
 } from './sandbox/handlers'
 import { registerPlaygroundPreviewHandlers } from './sandbox/handlers/playgroundPreviewHandlers'
-import { TappBridge } from './TappBridge'
-import { TappRuntimeGrant } from './TappRuntimeGrant'
 import { useSandboxSubscriptions } from './useSandboxSubscriptions'
 import { widgetPerfMark } from './WidgetLoadPerf'
 import { bindAllTappKvChanges } from './WidgetRuntimeSignals'
@@ -86,8 +78,48 @@ export interface TappWidgetSandboxProps {
   onReady?: () => void
   onInstanceSettingsChange?: (patch: Record<string, unknown>) => boolean
   onInvalidate?: (reason: string) => void
+  /** 卡片形态：作者调 Tapp.widget.openPopup()。宿主只在用户刚点过这张卡时放行。 */
+  onOpenPopup?: (params: unknown) => void
+  /** widget = 首页格子里的卡片；popup = 同一个 widget 的弹窗层，跑在单独的沙箱里。 */
+  surface?: WidgetSandboxSurface
+  /** popup 形态：最近一次 openPopup 带来的参数。 */
+  popupParams?: unknown
+  onClosePopup?: () => void
   className?: string
   style?: React.CSSProperties
+}
+
+export type WidgetSandboxSurface = 'widget' | 'popup'
+
+/** openPopup 参数上限：只够传一个视图选择，大数据走 storage。 */
+const POPUP_PARAMS_MAX_BYTES = 4 * 1024
+/** 点进卡片之后多久内算「刚点过」。 */
+const POPUP_GESTURE_WINDOW_MS = 1500
+const POPUP_OPEN_MIN_INTERVAL_MS = 800
+/** 浏览器的瞬时激活时长取上限（Chrome、Firefox 为 5 秒；其他浏览器 uncertain，按更长算更严）。 */
+const TRANSIENT_ACTIVATION_MS = 5000
+
+/** 宿主页面自己最近一次被点或按键的时刻：父窗口的激活可能来自这里，不能记在卡片头上。 */
+let hostActivatedAt = 0
+let hostActivationTracked = false
+function lastHostActivationAt(): number {
+  if (!hostActivationTracked && typeof window !== 'undefined') {
+    hostActivationTracked = true
+    const mark = () => { hostActivatedAt = Date.now() }
+    window.addEventListener('pointerdown', mark, { capture: true, passive: true })
+    window.addEventListener('keydown', mark, { capture: true, passive: true })
+  }
+  return hostActivatedAt
+}
+
+function plainJson(value: unknown): unknown {
+  if (value === undefined || value === null) return null
+  const encoded = JSON.stringify(value)
+  if (encoded === undefined) throw new Error('Popup params must be JSON')
+  if (new TextEncoder().encode(encoded).byteLength > POPUP_PARAMS_MAX_BYTES) {
+    throw new Error('Popup params exceed 4 KiB')
+  }
+  return JSON.parse(encoded)
 }
 
 function generateWidgetHTML(
@@ -96,18 +128,16 @@ function generateWidgetHTML(
   widgetId: string,
   widgetProps: WidgetRenderProps,
   sessionToken: string,
+  security: TappDocumentSecurity,
   labels: { missing: string; renderFailed: string },
+  surface: WidgetSandboxSurface = 'widget',
+  popupParams: unknown = null,
 ): string {
   const { manifest } = tappInstance
   const isDark = widgetProps.theme === 'dark'
   const primaryColor = widgetProps.primaryColor || '#8b5cf6'
 
-  const nonce = generateNonce()
-  const cspOptions = cspOptionsFromPermissions(tappInstance.grantedPermissions)
-  const csp = generateCSP(nonce, cspOptions)
-  const securityWrapper = escapeSandboxScriptSource(
-    generateSecurityWrapper(sessionToken, cspOptions.allowRemoteMedia),
-  )
+  const { nonce, csp, securityWrapper } = security
   const sdkCode = escapeSandboxScriptSource(
     generateWidgetSDK(tappInstance, sessionToken),
   )
@@ -115,10 +145,13 @@ function generateWidgetHTML(
 
   const customCSS = code.styles || ''
 
-  const hasHtmlTemplate = !!code.widgetHtml
-  const widgetHtmlContent = code.widgetHtml || ''
+  const isPopup = surface === 'popup'
+  // 尺寸模板只属于卡片；弹窗层纯靠 render()。
+  const hasHtmlTemplate = !isPopup && !!code.widgetHtml
+  const widgetHtmlContent = hasHtmlTemplate ? code.widgetHtml || '' : ''
+  const registry = isPopup ? 'popups' : 'widgets'
 
-  const widgetCode = buildLayerScript(code, 'widget', widgetId).source
+  const widgetCode = buildLayerScript(code, surface, widgetId).source
 
   const tailwindCSS = code.widgetCSS || ''
 
@@ -130,7 +163,7 @@ function generateWidgetHTML(
   <meta charset="UTF-8">
   <meta http-equiv="Content-Security-Policy" content="${csp}">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-  <title>${escapeSandboxHtmlText(manifest.name)} Widget</title>
+  <title>${escapeSandboxHtmlText(manifest.name)} ${isPopup ? 'Popup' : 'Widget'}</title>
   <style>
     ${WIDGET_STATIC_CSS}
     ${tailwindCSS}
@@ -142,8 +175,9 @@ function generateWidgetHTML(
   <div id="widget-root">${widgetHtmlContent}</div>
 
   <script nonce="${nonce}">
-    window._TAPP_MODE = 'widget';
+    window._TAPP_MODE = ${serializeSandboxScriptValue(surface)};
     window._TAPP_WIDGET_ID = ${serializeSandboxScriptValue(widgetId)};
+    window._TAPP_POPUP_PARAMS = ${serializeSandboxScriptValue(isPopup ? popupParams ?? null : null)};
     window._TAPP_WIDGET_PROPS = ${serializeSandboxScriptValue(widgetProps)};
     window._TAPP_LOCALE = ${serializeSandboxScriptValue(widgetProps.locale)};
     window._TAPP_I18N = ${serializeSandboxScriptValue(code.i18n || {})};
@@ -200,7 +234,7 @@ function generateWidgetHTML(
       const runRender = function() {
         try {
           const widgetId = ${serializeSandboxScriptValue(widgetId)};
-          const widgetDef = Tapp.widgets && Tapp.widgets[widgetId];
+          const widgetDef = Tapp.${registry} && Tapp.${registry}[widgetId];
           const container = document.getElementById('widget-root');
           if (!container) return;
 
@@ -216,6 +250,7 @@ function generateWidgetHTML(
           const props = window._TAPP_WIDGET_PROPS || {};
           props.scale = window._TAPP_DIMENSIONS.scale;
           props.fontScale = window._TAPP_DIMENSIONS.fontScale;
+          if (${isPopup ? 'true' : 'false'}) props.params = window._TAPP_POPUP_PARAMS;
 
           const painted = widgetDef.render(container, props);
           if (painted && typeof painted.then === 'function') {
@@ -261,6 +296,10 @@ export const TappWidgetSandbox = memo(
     onReady,
     onInstanceSettingsChange,
     onInvalidate,
+    onOpenPopup,
+    surface = 'widget',
+    popupParams,
+    onClosePopup,
     className,
     style,
   }: TappWidgetSandboxProps) => {
@@ -293,10 +332,16 @@ export const TappWidgetSandbox = memo(
     const codeRef = useRef(code)
     const instanceSettingsChangeRef = useRef(onInstanceSettingsChange)
     const invalidateRef = useRef(onInvalidate)
+    const openPopupRef = useRef(onOpenPopup)
+    const closePopupRef = useRef(onClosePopup)
+    const popupParamsRef = useRef(popupParams)
     tappInstanceRef.current = tappInstance
     codeRef.current = code
     instanceSettingsChangeRef.current = onInstanceSettingsChange
     invalidateRef.current = onInvalidate
+    openPopupRef.current = onOpenPopup
+    closePopupRef.current = onClosePopup
+    popupParamsRef.current = popupParams
     animationConfigRef.current = animationConfig
 
     // 宿主外观/语言变化不重建 iframe。
@@ -445,9 +490,25 @@ export const TappWidgetSandbox = memo(
     }, [isReady])
 
     const codeFingerprint = useMemo(
-      () => getCodeStructureFingerprint(code, 'widget', widgetId),
-      [code, widgetId],
+      () => getCodeStructureFingerprint(code, surface, widgetId),
+      [code, surface, widgetId],
     )
+
+    // 跨源 iframe 里的点击不会冒泡到宿主。能看到的是：iframe 刚拿到焦点（父窗口 blur），
+    // 以及子框架里的点击会把激活传给父窗口（navigator.userActivation）。焦点确实在这张卡上，
+    // 且刚点进来、或指针在卡上时激活只可能来自卡里，才算用户点了它。
+    const gestureRef = useRef({ focusedAt: 0, pointerInside: false, lastOpenAt: 0 })
+    useEffect(() => {
+      if (surface !== 'widget') return
+      lastHostActivationAt()
+      // 当场记下：点击里的 openPopup 可能比任何延后检查先到。焦点是不是落在这张卡上，
+      // 放行时再看 activeElement。
+      const onBlur = () => {
+        gestureRef.current.focusedAt = Date.now()
+      }
+      window.addEventListener('blur', onBlur)
+      return () => window.removeEventListener('blur', onBlur)
+    }, [surface])
     const runtimeFingerprint = getTappRuntimeFingerprint(tappInstance)
 
     useEffect(() => {
@@ -468,6 +529,10 @@ export const TappWidgetSandbox = memo(
 
       const iframe = document.createElement('iframe')
       iframe.className = 'tapp-widget-iframe'
+      const onPointerEnter = () => { gestureRef.current.pointerInside = true }
+      const onPointerLeave = () => { gestureRef.current.pointerInside = false }
+      iframe.addEventListener('pointerenter', onPointerEnter)
+      iframe.addEventListener('pointerleave', onPointerLeave)
       const pointerEvents =
         stableWidgetProps.isEditMode || stableWidgetProps.isPreview
           ? 'none'
@@ -475,11 +540,11 @@ export const TappWidgetSandbox = memo(
       iframe.style.cssText = `position:absolute;top:0;left:0;width:100%;height:100%;border:none;background-color:transparent;display:block;border-radius:inherit;visibility:visible;opacity:1;pointer-events:${pointerEvents};`
       iframe.setAttribute('sandbox', IFRAME_SANDBOX_ATTRS)
       iframe.setAttribute('referrerpolicy', 'no-referrer')
-      iframe.title = `${currentTappInstance.manifest.name} Widget`
+      iframe.title = `${currentTappInstance.manifest.name} ${surface === 'popup' ? 'Popup' : 'Widget'}`
       iframe.allowFullscreen = true
       iframeRef.current = iframe
 
-      const bridge = new TappBridge()
+      const bridge = tappKernel.createBridge()
       // 预览无 Runtime Grant。已安装 widget 按 tappId 共享宿主 grant。
       if (previewMode) {
         bridge.initialize(
@@ -489,7 +554,7 @@ export const TappWidgetSandbox = memo(
           undefined,
         )
       } else {
-        const shared = TappRuntimeGrant.acquireSharedWidget(
+        const shared = tappKernel.grants.acquireSharedWidget(
           currentTappInstance.id,
         )
         const runtimeGrant = shared.grant
@@ -501,7 +566,7 @@ export const TappWidgetSandbox = memo(
           {
             releaseSharedGrant: shared.release,
             reacquireSharedGrant: () =>
-              TappRuntimeGrant.acquireSharedWidget(currentTappInstance.id),
+              tappKernel.grants.acquireSharedWidget(currentTappInstance.id),
           },
         )
         // 与 iframe 解析并行预热 Runtime Grant；仍仅宿主持有，不进 srcdoc。
@@ -569,6 +634,55 @@ export const TappWidgetSandbox = memo(
       registerWidgetInvalidateTargetHandler(bridge, currentTappInstance, {
         preview: previewMode,
       })
+      if (surface === 'widget') {
+        bridge.registerHandler('widget.popup.open', async (message) => {
+          const declared = currentTappInstance.manifest.widgets?.some(
+            (widget) => widget.id === widgetId && widget.popup?.entry,
+          )
+          if (!declared) {
+            return { success: false, error: 'This widget declares no popup layer' }
+          }
+          const open = openPopupRef.current
+          if (!open) {
+            return { success: false, error: 'Popup is unavailable here' }
+          }
+          const gesture = gestureRef.current
+          const now = Date.now()
+          const focused = document.activeElement === iframeRef.current
+          // 刚点进卡片：这次聚焦晚于上一次打开，一次点击只换一次弹窗。
+          const enteredNow =
+            gesture.focusedAt > gesture.lastOpenAt &&
+            now - gesture.focusedAt < POPUP_GESTURE_WINDOW_MS
+          // 焦点本来就在卡里、又点了一下：父窗口有瞬时激活，而宿主这边没被点过、
+          // 上次打开时那一下激活也已过期，激活就只能来自卡里。不支持的浏览器只认上一种。
+          const clickedAgain =
+            gesture.pointerInside &&
+            navigator.userActivation?.isActive === true &&
+            now - lastHostActivationAt() > TRANSIENT_ACTIVATION_MS &&
+            now - gesture.lastOpenAt > TRANSIENT_ACTIVATION_MS
+          if (!focused || !(enteredNow || clickedAgain)) {
+            return { success: false, error: 'Popup must follow a user action on this widget' }
+          }
+          if (now - gesture.lastOpenAt < POPUP_OPEN_MIN_INTERVAL_MS) {
+            return { success: false, error: 'Popup opened too recently' }
+          }
+          const [rawParams] = (message.payload as { args?: unknown[] }).args || []
+          let params: unknown
+          try {
+            params = plainJson(rawParams)
+          } catch (error) {
+            return { success: false, error: (error as Error).message }
+          }
+          gesture.lastOpenAt = now
+          open(params)
+          return { success: true, data: null }
+        })
+      } else {
+        bridge.registerHandler('popup.close', async () => {
+          closePopupRef.current?.()
+          return { success: true, data: null }
+        })
+      }
       registerAnimationHandlers(bridge, animationConfigRef)
 
       let closeAITaskStreams: () => void = () => {}
@@ -681,10 +795,13 @@ export const TappWidgetSandbox = memo(
         widgetId,
         propsForHtml,
         sessionToken,
+        tappKernel.documentSecurity(currentTappInstance, sessionToken),
         {
           missing: t.tapp.widgetNotFound,
           renderFailed: t.tapp.appCodeLoadFailed,
         },
+        surface,
+        popupParamsRef.current,
       )
 
       // srcdoc 先赋值，再 appendChild。
@@ -703,6 +820,8 @@ export const TappWidgetSandbox = memo(
         closeEventStream()
         closeAgentInteractions()
         iframe.removeEventListener('load', onIframeLoad)
+        iframe.removeEventListener('pointerenter', onPointerEnter)
+        iframe.removeEventListener('pointerleave', onPointerLeave)
         iframeRef.current = null
         if (container.contains(iframe)) {
           container.removeChild(iframe)
@@ -722,9 +841,17 @@ export const TappWidgetSandbox = memo(
       subjectEpoch,
       subject.ready,
       previewMode,
+      surface,
       t.tapp.widgetNotFound,
       t.tapp.appCodeLoadFailed,
     ])
+
+    // 弹窗重开带新参数：推给已在跑的沙箱，不重建 iframe。
+    const paramsString = surface === 'popup' ? JSON.stringify(popupParams ?? null) : ''
+    useEffect(() => {
+      if (surface !== 'popup' || !isReady || !bridgeRef.current) return
+      bridgeRef.current.emit('popup:params', JSON.parse(paramsString))
+    }, [surface, isReady, paramsString])
 
     useEffect(() => {
       if (!isReady || !bridgeRef.current) return
@@ -756,6 +883,8 @@ export const TappWidgetSandbox = memo(
       <div
         ref={containerRef}
         className={`tapp-widget-sandbox ${className || ''}`}
+        // 键盘打开的弹窗收回时焦点还到这里，不还进 iframe（见 WidgetPopupHost 的 focusReturnTarget）。
+        tabIndex={surface === 'widget' ? -1 : undefined}
         style={{
           position: 'relative',
           width: '100%',

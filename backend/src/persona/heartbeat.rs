@@ -13,6 +13,16 @@ pub(super) async fn tick(db: DatabaseConnection, stopped: watch::Receiver<bool>,
     let Some(hb) = agent::heartbeat::get_heartbeat() else {
         return;
     };
+    // 站点设置在 web 进程里保存，心跳只归本进程；按本进程刷新到的配置对齐 SEO 复查任务。
+    let cadence = crate::GLOBAL_DYNAMIC_CONFIG
+        .read()
+        .await
+        .site_seo_review_cadence
+        .clone();
+    let cron = crate::services::seo_policy::seo_review_cron(&cadence);
+    if let Err(error) = hb.upsert_seo_review_task(cron).await {
+        tracing::error!(%error, "Failed to sync SEO review heartbeat");
+    }
     let due = hb.check_due_tasks().await;
     // Keep the reservation's minute across the bounded batch. Claiming with the
     // execution-start minute would relabel queued work as a later cron occurrence.
@@ -45,6 +55,13 @@ async fn execute(
     task: agent::heartbeat::HeartbeatTask,
     minute_bucket: i64,
 ) {
+    // A scheduled task runs as her Work: while she is not on the site (moving,
+    // or living on another end) it is left unclaimed, as if not yet due.
+    if task.id != agent::heartbeat::SEO_REVIEW_TASK_ID
+        && crate::services::persona_sync::lease::paused("scheduled tasks")
+    {
+        return;
+    }
     // 多副本 CAS：未抢到（另一实例已执行或已完成）或认领查询失败都跳过本轮
     if agent::heartbeat::HeartbeatManager::try_claim_execution(&task_db, &task.id, minute_bucket)
         .await
@@ -66,7 +83,7 @@ async fn execute(
 
     let request = agent::UserRequest {
         raw_input: task.action.clone(),
-        timestamp: chrono::Utc::now(),
+        timestamp: crate::clock::now(),
         user_id: agent::SYSTEM_USER_ID,
         context: None,
     };
@@ -184,15 +201,15 @@ async fn execute_seo_review(
     let mut claim_status = ClaimStatus::Done;
     match tokio::time::timeout(
         timeout,
-        crate::api::seo_review::run_scheduled_seo_review(&task_db),
+        crate::services::seo_review::run_scheduled_seo_review(&task_db),
     )
     .await
     {
-        Ok(Ok(crate::api::seo_review::SeoReviewOutcome::Unchanged)) => {
+        Ok(Ok(crate::services::seo_review::SeoReviewOutcome::Unchanged)) => {
             hb_ref.record_result(&task.id, "unchanged").await;
             tracing::info!(task_id = %task.id, "[Heartbeat] SEO review unchanged");
         }
-        Ok(Ok(crate::api::seo_review::SeoReviewOutcome::Draft {
+        Ok(Ok(crate::services::seo_review::SeoReviewOutcome::Draft {
             why,
             site_description,
             site_keywords,

@@ -1,4 +1,4 @@
-//! Tapp shared rate limiter (tapp_runtime_registry namespace `rate_limit`).
+//! Tapp shared rate limiter (runtime_registry namespace `rate_limit`).
 //!
 //! Domain implementation lives in services so host-attribution middleware, AI
 //! tasks, events, declared-API, and metrics do not own the registry SQL / config
@@ -12,7 +12,7 @@ use sea_orm::{
 use sha2::{Digest, Sha256};
 
 use crate::services::permission_service::TappPermission;
-use crate::services::tapp_registry as shared_registry;
+use crate::services::runtime_registry as shared_registry;
 
 const RATE_LIMIT_NAMESPACE: &str = "rate_limit";
 
@@ -78,6 +78,10 @@ pub fn get_rate_limit_config(operation: &str) -> (u32, u64) {
         // AI still cost-bounded; 30/min leaves room for retry/UI double-submit.
         "ai.task" => (30, 60),
         "ai.anonymous" => (15, 60),
+        // Per client address across all guest sessions of one Tapp.
+        "network.anonymous" => (120, 60),
+        "event.anonymous" => (240, 60),
+        "grant.anonymous" => (60, 60),
         operation if operation.starts_with("network.fetch:") => (90, 60),
         "route.anonymous" => (60, 60),
         "route.verify" => (60, 60),
@@ -148,13 +152,23 @@ pub(crate) fn rate_limit_record_id(key: &str) -> String {
 /// One-way client-address fingerprint for anonymous rate-limit keys.
 /// The source address itself is never persisted in the runtime registry.
 pub fn anonymous_subject_fingerprint(value: &str) -> String {
-    let secret = crate::middleware::auth::session_secret()
-        .unwrap_or_else(|| "myriad-development-anonymous-quota-v1".to_string());
-    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes())
-        .expect("HMAC accepts arbitrary key lengths");
+    let key = anonymous_fingerprint_key(crate::middleware::auth::session_secret());
+    let mut mac = Hmac::<Sha256>::new_from_slice(&key).expect("HMAC accepts arbitrary key lengths");
     mac.update(b"myriad-tapp-anonymous-quota-v1\0");
     mac.update(value.as_bytes());
     hex::encode(mac.finalize().into_bytes())
+}
+
+/// Without `JWT_SECRET` there is no configured secret to key the fingerprint
+/// with. A key compiled into the public source would make it reversible (the
+/// IPv4 space is small enough to hash exhaustively), so fall back to a random
+/// per-process key: fingerprints stay one-way and are only stable until restart.
+fn anonymous_fingerprint_key(session_secret: Option<String>) -> Vec<u8> {
+    static PROCESS_KEY: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    match session_secret {
+        Some(secret) => secret.into_bytes(),
+        None => PROCESS_KEY.get_or_init(rand::random::<[u8; 32]>).to_vec(),
+    }
 }
 
 async fn load_rate_limit_row(
@@ -167,7 +181,7 @@ async fn load_rate_limit_row(
 SELECT
     COALESCE((payload ->> 'count')::BIGINT, 0) AS count,
     expires_at
-FROM tapp_runtime_registry
+FROM runtime_registry
 WHERE namespace = $1 AND record_id = $2
 "#,
         vec![RATE_LIMIT_NAMESPACE.into(), record_id.into()],
@@ -246,18 +260,21 @@ pub async fn check_inbound_anonymous_rate_limit(
 
 /// Coarse anonymous limiter keyed by a one-way client-address fingerprint.
 /// The source address itself is never persisted in the runtime registry.
+/// Guests rotate their signed session at will, so every guest path whose
+/// per-subject bucket guards a real cost also takes this per-address bucket.
 pub async fn check_anonymous_rate_limit(
     db: &DatabaseConnection,
     client_ip: Option<&str>,
     tapp_id: &str,
+    operation: &str,
 ) -> Result<(), RateLimitError> {
     let fingerprint = anonymous_subject_fingerprint(client_ip.unwrap_or("unresolved"));
     check_rate_limit_key(
         db,
         0,
-        format!("anonymous:{fingerprint}:{tapp_id}:ai.anonymous"),
+        format!("anonymous:{fingerprint}:{tapp_id}:{operation}"),
         tapp_id,
-        "ai.anonymous",
+        operation,
     )
     .await
     .map(|_| ())
@@ -282,7 +299,8 @@ async fn check_rate_limit_key(
         .await
         .map_err(map_db_err)?;
 
-    let now = chrono::Utc::now().timestamp();
+    let now_at = crate::clock::now();
+    let now = now_at.timestamp();
     let current = load_rate_limit_row(&transaction, &record_id)
         .await
         .map_err(map_db_err)?;
@@ -299,15 +317,15 @@ async fn check_rate_limit_key(
             .execute_raw(Statement::from_sql_and_values(
                 DbBackend::Postgres,
                 r#"
-INSERT INTO tapp_runtime_registry
+INSERT INTO runtime_registry
     (namespace, record_id, subject_id, tapp_id, payload, expires_at, updated_at)
-VALUES ($1, $2, $3, $4, jsonb_build_object('count', $5::BIGINT), $6, NOW())
+VALUES ($1, $2, $3, $4, jsonb_build_object('count', $5::BIGINT), $6, $7::timestamptz)
 ON CONFLICT (namespace, record_id) DO UPDATE SET
     subject_id = EXCLUDED.subject_id,
     tapp_id = EXCLUDED.tapp_id,
     payload = EXCLUDED.payload,
     expires_at = EXCLUDED.expires_at,
-    updated_at = NOW()
+    updated_at = $7::timestamptz
 "#,
                 vec![
                     RATE_LIMIT_NAMESPACE.into(),
@@ -316,6 +334,7 @@ ON CONFLICT (namespace, record_id) DO UPDATE SET
                     tapp_id.to_string().into(),
                     i64::from(count.saturating_add(1)).into(),
                     expires_at.into(),
+                    now_at.into(),
                 ],
             ))
             .await
@@ -363,7 +382,7 @@ pub async fn get_rate_limit_status_for(
     let (limit, window_secs) = get_rate_limit_config(operation);
     let key = rate_limit_key(user_id, tapp_id, operation);
     let record_id = rate_limit_record_id(&key);
-    let now = chrono::Utc::now().timestamp();
+    let now = crate::clock::now().timestamp();
     let Some(row) = load_rate_limit_row(db, &record_id)
         .await
         .map_err(map_db_err)?
@@ -386,8 +405,8 @@ pub async fn get_rate_limiter_active_count(
 ) -> Result<usize, RateLimitError> {
     let row = CountRow::find_by_statement(Statement::from_sql_and_values(
         DbBackend::Postgres,
-        "SELECT COUNT(*)::BIGINT AS count FROM tapp_runtime_registry WHERE namespace = $1 AND expires_at > EXTRACT(EPOCH FROM NOW())::BIGINT",
-        vec![RATE_LIMIT_NAMESPACE.into()],
+        "SELECT COUNT(*)::BIGINT AS count FROM runtime_registry WHERE namespace = $1 AND expires_at > EXTRACT(EPOCH FROM $2::timestamptz)::BIGINT",
+        vec![RATE_LIMIT_NAMESPACE.into(), crate::clock::now().into()],
     ))
     .one(db)
     .await
@@ -398,8 +417,8 @@ pub async fn get_rate_limiter_active_count(
 #[cfg(test)]
 mod tests {
     use super::{
-        RateLimitError, get_rate_limit_config, host_write_rate_limit_operation, rate_limit_key,
-        rate_limit_record_id,
+        RateLimitError, anonymous_fingerprint_key, get_rate_limit_config,
+        host_write_rate_limit_operation, rate_limit_key, rate_limit_record_id,
     };
     use crate::services::permission_service::TappPermission;
 
@@ -411,6 +430,18 @@ mod tests {
         assert_ne!(base, rate_limit_key(42, "com.example.notes", "ai.task"));
         assert_eq!(rate_limit_record_id(&base).len(), 64);
         assert_eq!(rate_limit_record_id(&base), rate_limit_record_id(&base));
+    }
+
+    #[test]
+    fn anonymous_fingerprint_key_without_session_secret_is_random_not_built_in() {
+        let fallback = anonymous_fingerprint_key(None);
+        assert_eq!(fallback.len(), 32);
+        assert_eq!(fallback, anonymous_fingerprint_key(None));
+        assert_ne!(fallback, b"myriad-development-anonymous-quota-v1".to_vec());
+        assert_eq!(
+            anonymous_fingerprint_key(Some("configured-secret".into())),
+            b"configured-secret".to_vec()
+        );
     }
 
     #[test]
@@ -534,6 +565,9 @@ mod tests {
     fn network_fetch_prefix_uses_dedicated_cap() {
         assert_eq!(get_rate_limit_config("network.fetch:weather"), (90, 60));
         assert_eq!(get_rate_limit_config("ai.anonymous"), (15, 60));
+        assert_eq!(get_rate_limit_config("network.anonymous"), (120, 60));
+        assert_eq!(get_rate_limit_config("event.anonymous"), (240, 60));
+        assert_eq!(get_rate_limit_config("grant.anonymous"), (60, 60));
         assert_eq!(get_rate_limit_config("route.anonymous"), (60, 60));
         assert_eq!(get_rate_limit_config("route.verify"), (60, 60));
         assert_eq!(get_rate_limit_config("route.verify.hour"), (180, 3600));

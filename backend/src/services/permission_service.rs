@@ -41,8 +41,10 @@
 use crate::config::DynamicConfig;
 use serde::{Deserialize, Serialize};
 
+#[cfg(test)]
+pub use myriad_tapp_contract::permission::UNKNOWN_TAPP_PERMISSION_CODE;
 pub use myriad_tapp_contract::permission::{
-    PermissionLevel, TappPermission, UNKNOWN_TAPP_PERMISSION_CODE, UnknownTappPermission, UserRole,
+    PermissionLevel, TappPermission, UnknownTappPermission, UserRole,
     tapp_permission_replacement_hint,
 };
 
@@ -94,7 +96,8 @@ pub const DELEGATIONS: &[Delegation] = delegations! {
     AiChat: user_perm_ai_chat, guest_perm_ai_chat;
     AiImage: user_perm_ai_image, guest_perm_ai_image;
     AiSearch: user_perm_ai_search, guest_perm_ai_search;
-    ThreeDGenerate: user_perm_3d_generate, guest_perm_3d_generate;
+    // 3D 生成花站点 Tripo 额度，游客可随时换会话，不下放给游客。
+    ThreeDGenerate: user_perm_3d_generate;
     NetworkFetch: user_perm_network_fetch, guest_perm_network_fetch;
     ComponentTheme: user_perm_component_theme;
     ShortcutRegister: user_perm_shortcut_register;
@@ -250,9 +253,6 @@ impl TappPermissionService {
                 federation_channel: user(TappPermission::FederationChannel),
                 federation_room: user(TappPermission::FederationRoom),
                 phantasi_comment_write: user(TappPermission::PhantasiCommentWrite),
-                report_write: false, // 不再下放
-                // media:control 为 basic，始终可用；字段保留供 API 兼容
-                media_control: true,
             },
             guest: ElevatedPermissions {
                 ai_generate: guest(TappPermission::AiGenerate),
@@ -273,8 +273,6 @@ impl TappPermissionService {
                 federation_channel: guest(TappPermission::FederationChannel),
                 federation_room: guest(TappPermission::FederationRoom),
                 phantasi_comment_write: guest(TappPermission::PhantasiCommentWrite),
-                report_write: false, // 不再下放
-                media_control: true,
             },
             user_ai_quota: AiQuotaConfig {
                 daily_calls: config.user_ai_daily_calls,
@@ -323,13 +321,7 @@ pub struct ElevatedPermissions {
     pub ai_search: bool,
     #[serde(default)]
     pub three_d_generate: bool,
-    /// 兼容字段；`get_permission_config` 写 false
-    #[serde(default)]
-    pub report_write: bool,
     pub network_fetch: bool,
-    /// 保留字段：media:control 为 basic，摘要中始终为 true
-    #[serde(default)]
-    pub media_control: bool,
     pub component_theme: bool,
     pub shortcut_register: bool,
     pub event_publish: bool,
@@ -431,12 +423,8 @@ mod tests {
 
     #[test]
     fn test_media_control_is_basic_for_all_roles() {
-        // media:control is basic: always allowed regardless of user/guest_perm_media_control
-        let config = DynamicConfig {
-            user_perm_media_control: false,
-            guest_perm_media_control: false,
-            ..DynamicConfig::default()
-        };
+        // media:control is basic: always allowed, nothing to delegate.
+        let config = DynamicConfig::default();
         assert_eq!(TappPermission::MediaControl.level(), PermissionLevel::Basic);
         assert!(!TappPermission::all_elevated().contains(&TappPermission::MediaControl));
         assert!(TappPermissionService::check(
@@ -454,22 +442,11 @@ mod tests {
             UserRole::Guest,
             TappPermission::MediaControl
         ));
-
-        let effective = TappPermissionService::get_permission_config(&config);
-        assert!(effective.user.media_control);
-        assert!(effective.guest.media_control);
     }
 
     #[test]
     fn test_guest_runtime_grant_excludes_authenticated_subject_capabilities() {
-        let config = DynamicConfig {
-            guest_perm_component_theme: true,
-            guest_perm_shortcut_register: true,
-            guest_perm_scheduler_register: true,
-            guest_perm_speech_tts: true,
-            guest_perm_speech_asr: true,
-            ..DynamicConfig::default()
-        };
+        let config = DynamicConfig::default();
         let requested = vec![
             "platform:read".to_string(),
             "analytics:read".to_string(),
@@ -581,7 +558,6 @@ mod tests {
 
         let defaults = DynamicConfig::default();
         assert!(!defaults.user_perm_3d_generate);
-        assert!(!defaults.guest_perm_3d_generate);
         assert!(!TappPermissionService::check(
             &defaults,
             UserRole::User,
@@ -590,7 +566,6 @@ mod tests {
 
         let delegated = DynamicConfig {
             user_perm_3d_generate: true,
-            guest_perm_3d_generate: true,
             ..DynamicConfig::default()
         };
         assert!(TappPermissionService::check(
@@ -598,14 +573,15 @@ mod tests {
             UserRole::User,
             TappPermission::ThreeDGenerate
         ));
-        assert!(TappPermissionService::check(
+        // 游客没有这一列。
+        assert!(!TappPermissionService::check(
             &delegated,
             UserRole::Guest,
             TappPermission::ThreeDGenerate
         ));
         let effective = TappPermissionService::get_permission_config(&delegated);
         assert!(effective.user.three_d_generate);
-        assert!(effective.guest.three_d_generate);
+        assert!(!effective.guest.three_d_generate);
     }
 
     #[test]
@@ -732,7 +708,6 @@ mod tests {
         // 显式下放后 user 可用；guest 仍受认证主体约束
         let delegated = DynamicConfig {
             user_perm_phantasi_comment_write: true,
-            guest_perm_phantasi_comment_write: true,
             ..DynamicConfig::default()
         };
         assert!(TappPermissionService::check(
@@ -1019,9 +994,6 @@ mod tests {
             user_perm_federation_post: true,
             user_perm_federation_channel: true,
             user_perm_federation_room: true,
-            guest_perm_federation_post: true, // 配置即使开启也无效
-            guest_perm_federation_channel: true,
-            guest_perm_federation_room: true,
             ..DynamicConfig::default()
         };
         assert!(TappPermissionService::check(
@@ -1202,5 +1174,53 @@ mod tests {
             generic.message(),
             "Unknown Tapp permission 'legacy:unknown'"
         );
+    }
+
+    /// Guest flags for capabilities that need a signed-in subject, and the
+    /// never-delegated report and media flags, have no setting: old rows
+    /// left in storage grant nothing.
+    #[test]
+    fn leftover_flags_in_storage_grant_nothing() {
+        let stored = [
+            "guest_perm_3d_generate",
+            "guest_perm_component_theme",
+            "guest_perm_shortcut_register",
+            "guest_perm_scheduler_register",
+            "guest_perm_speech_tts",
+            "guest_perm_speech_asr",
+            "guest_perm_federation_post",
+            "guest_perm_federation_channel",
+            "guest_perm_federation_room",
+            "guest_perm_phantasi_comment_write",
+            "guest_perm_report_write",
+            "user_perm_report_write",
+        ]
+        .map(|key| (key.to_string(), serde_json::json!(true)));
+        let config = crate::services::config_service::ConfigService::parse_config(
+            std::collections::HashMap::from(stored),
+        );
+        for permission in [
+            TappPermission::ThreeDGenerate,
+            TappPermission::ComponentTheme,
+            TappPermission::ShortcutRegister,
+            TappPermission::SchedulerRegister,
+            TappPermission::SpeechTts,
+            TappPermission::SpeechAsr,
+            TappPermission::FederationPost,
+            TappPermission::FederationChannel,
+            TappPermission::FederationRoom,
+            TappPermission::PhantasiCommentWrite,
+            TappPermission::ReportWrite,
+        ] {
+            assert!(
+                !TappPermissionService::check(&config, UserRole::Guest, permission),
+                "{permission:?}"
+            );
+        }
+        assert!(!TappPermissionService::check(
+            &config,
+            UserRole::User,
+            TappPermission::ReportWrite
+        ));
     }
 }

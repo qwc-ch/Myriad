@@ -1,6 +1,9 @@
+import type { MeropeRigManifest } from '@myriad/figure/rig'
 import type { CSSProperties } from 'react'
-import type { RigCharacterHandle } from '../../features/merope/rig/RigCharacter'
-import type { MeropeRigManifest } from '../../features/merope/rig/types'
+import type { RigCharacterHandle } from '../../features/merope/character/RigCharacter'
+import { isAnime25DPlayback } from '@myriad/figure/anime25drig'
+import { MEROPE_STATE_EVENT, meropeStateEventDetail, resolveLoadedMeropeAffect } from '@myriad/figure/events'
+import { sameLiveFaceRuntime } from '@myriad/figure/rig'
 import {
   useCallback,
   useEffect,
@@ -11,39 +14,32 @@ import {
 } from 'react'
 import { useAuth } from '../../contexts/AuthContext'
 import { useI18n } from '../../contexts/I18nContext'
-import { agentStatusActivity } from '../../features/merope/activity'
-import { isAnime25DPlayback } from '../../features/merope/anime25drig/types'
 import { getSiteFace, getWardrobeFace } from '../../features/merope/api'
-import { useChatOutfitOverlay } from '../../features/merope/chatOutfitOverlay'
+import RigCharacter from '../../features/merope/character/RigCharacter'
 import {
   FACE_UPDATED_EVENT,
   PERSONA_UPDATED_EVENT,
-} from '../../features/merope/events'
-import { FacePresence } from '../../features/merope/FacePresence'
-import {
-  LIVE_FACE_PLAYBACK_PRIORITY,
-  notifyLiveFaceUnmounted,
-  useLiveFacePlayback,
-} from '../../features/merope/liveFacePlayback'
-import { semanticRigCapabilities } from '../../features/merope/motion/rigStateSummary'
+} from '../../features/merope/events/updates'
+import { figureChannel } from '../../features/merope/figureChannel'
 import { useRigMotionLifecycle } from '../../features/merope/motion/useRigMotionLifecycle'
-import {
-  MEROPE_STATE_EVENT,
-  meropeStateEventDetail,
-  resolveLoadedMeropeAffect,
-} from '../../features/merope/performanceEvents'
+import { agentStatusActivity } from '../../features/merope/persona/activity'
 import {
   loadPublicPersonaName,
   PERSONA_DEFAULT_NAME,
   PERSONA_OFF_NAME,
   publicPersonaName,
-} from '../../features/merope/publicName'
-import RigCharacter from '../../features/merope/rig/RigCharacter'
-import { sameLiveFaceRuntime } from '../../features/merope/rig/types'
+} from '../../features/merope/persona/publicName'
+import { useChatOutfitOverlay } from '../../features/merope/presence/chatOutfitOverlay'
+import { FacePresence } from '../../features/merope/presence/FacePresence'
+import {
+  LIVE_FACE_PLAYBACK_PRIORITY,
+  notifyLiveFaceUnmounted,
+  useLiveFacePlayback,
+} from '../../features/merope/presence/liveFacePlayback'
 import { agentService } from '../../services/agent'
 import { ADDRESSEE_UPDATED_EVENT } from '../agent/meropeVitals'
 import { useAgentPanelMode } from './agentPanelMode'
-import { useAgentStatus } from './agentStatusStore'
+import { useAgentStatusKind } from './agentStatusStore'
 
 const DEFAULT_MOOD = 70
 const DEFAULT_AROUSAL = 48
@@ -80,7 +76,7 @@ export function AgentPanelFace({
   const [agentName, setAgentName] = useState(PERSONA_DEFAULT_NAME)
   const [mood, setMood] = useState(DEFAULT_MOOD)
   const [arousal, setArousal] = useState(DEFAULT_AROUSAL)
-  const { status } = useAgentStatus()
+  const status = useAgentStatusKind()
   const activity = agentStatusActivity(status)
   const [personaOn, setPersonaOn] = useState(true)
   const [loading, setLoading] = useState(true)
@@ -91,10 +87,7 @@ export function AgentPanelFace({
   const rigRef = useRef<RigCharacterHandle>(null)
   const manifestRef = useRef(manifest)
   manifestRef.current = manifest
-  const capabilities = useMemo(
-    () => semanticRigCapabilities(manifest),
-    [manifest],
-  )
+  const [capabilities, setCapabilities] = useState<readonly string[]>([])
   const playsLive = useLiveFacePlayback(
     'agent-panel-face',
     playbackEnabled,
@@ -102,7 +95,6 @@ export function AgentPanelFace({
   )
   const playableRig = hasPlayableRig(manifest)
   const motionReady = playsLive && playableRig && !rigFailed
-  const liveCapabilities = motionReady ? capabilities : []
   const packageKey = motionReady
     ? 'live'
     : !playableRig && portraitUrl
@@ -110,6 +102,10 @@ export function AgentPanelFace({
       : ''
   const wantLive = Boolean(packageKey)
   const ready = readyKey === packageKey && packageKey !== ''
+  const handlePlaybackReady = useCallback((nextCapabilities: readonly string[]) => {
+    setCapabilities(nextCapabilities)
+    setReadyKey(packageKey)
+  }, [packageKey])
   const handleRigPlaybackError = useCallback(() => setRigFailed(true), [])
   useLayoutEffect(() => {
     if (!motionReady) setReadyKey('')
@@ -118,8 +114,8 @@ export function AgentPanelFace({
     mood,
     arousal,
     activity,
-    capabilities: liveCapabilities,
-    ready: motionReady,
+    capabilities: motionReady && ready ? capabilities : [],
+    ready: motionReady && ready,
     priority: 2,
   })
 
@@ -183,8 +179,8 @@ export function AgentPanelFace({
           : current,
       )
     }
-    window.addEventListener(MEROPE_STATE_EVENT, onState)
-    return () => window.removeEventListener(MEROPE_STATE_EVENT, onState)
+    figureChannel.addEventListener(MEROPE_STATE_EVENT, onState)
+    return () => figureChannel.removeEventListener(MEROPE_STATE_EVENT, onState)
   }, [])
 
   useEffect(() => {
@@ -218,7 +214,7 @@ export function AgentPanelFace({
           }
           setPersonaOn(true)
           setAgentName(publicPersonaName(true, persona.name))
-          const affect = resolveLoadedMeropeAffect(persona)
+          const affect = resolveLoadedMeropeAffect(figureChannel, persona)
           setMood(affect.mood)
           setArousal(affect.arousal)
         })
@@ -282,7 +278,7 @@ export function AgentPanelFace({
                 manifest={playsLive || mounted ? manifest : null}
                 mood={mood}
                 onPlaybackError={handleRigPlaybackError}
-                onPlaybackReady={() => setReadyKey(packageKey)}
+                onPlaybackReady={handlePlaybackReady}
               />
             ) : null
           }

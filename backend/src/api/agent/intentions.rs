@@ -3,152 +3,10 @@
 use super::*;
 use crate::error::HttpError;
 use crate::services::agent::consciousness::{
-    AcceptSource, AutonomyGrantStore, AutonomyGrantWriteError, AutonomyVerdict, IntentStatus,
-    IntentStore, evaluate_autonomy_grant, intention_may_enter_work, prepare_personal_grant,
-    revoke_personal_grant,
+    AcceptSource, AutonomyGrantStore, AutonomyGrantWriteError, IntentStatus, IntentStore,
+    prepare_personal_grant, revoke_personal_grant,
 };
 use myriad_error::AppError;
-
-fn intention_error(error: sea_orm::DbErr) -> HttpError {
-    let (status, message) = match &error {
-        sea_orm::DbErr::RecordNotFound(_) => (StatusCode::NOT_FOUND, "Intention not found"),
-        sea_orm::DbErr::Custom(_) => (
-            StatusCode::CONFLICT,
-            "Intention state changed; refresh and try again",
-        ),
-        _ => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Intention service is temporarily unavailable",
-        ),
-    };
-    tracing::warn!(%error, "[Agent API] intention operation failed");
-    HttpError::from((status, Json(AppError::public_json(message))))
-}
-
-pub(crate) async fn begin_intention_work(
-    db: &DatabaseConnection,
-    intent_id: Option<&str>,
-    user_id: i32,
-    session_id: Option<String>,
-    run_id: Option<String>,
-) -> Result<(), HttpError> {
-    let Some(intent_id) = intent_id else {
-        return Ok(());
-    };
-    IntentStore::new(db.clone())
-        .transition(
-            intent_id,
-            user_id,
-            IntentStatus::Running,
-            session_id,
-            run_id,
-            None,
-        )
-        .await
-        .map_err(intention_error)?;
-    Ok(())
-}
-
-pub(crate) async fn validate_intention_work_request(
-    db: &DatabaseConnection,
-    intent_id: Option<&str>,
-    user_id: i32,
-    input: &str,
-) -> Result<(), HttpError> {
-    let Some(intent_id) = intent_id else {
-        return Ok(());
-    };
-    let intent = IntentStore::new(db.clone())
-        .find(intent_id, user_id)
-        .await
-        .map_err(intention_error)?;
-    if intent.status != IntentStatus::Accepted {
-        return Err(HttpError::from((
-            StatusCode::CONFLICT,
-            Json(AppError::public_json("The intention is not awaiting Work")),
-        )));
-    }
-    if intent.proposal.instruction.trim() != input.trim() {
-        return Err(HttpError::from((
-            StatusCode::BAD_REQUEST,
-            Json(AppError::public_json(
-                "Work input does not match the accepted intention",
-            )),
-        )));
-    }
-    let grant = AutonomyGrantStore::new(db.clone())
-        .find(user_id)
-        .await
-        .map_err(intention_error)?;
-    let granted: Vec<String> = crate::services::agent::get_user_permissions(db, user_id)
-        .await
-        .into_iter()
-        .collect();
-    validate_intention_work_grant(user_id, grant.as_ref(), &granted, intent.accept_source)
-}
-
-/// Grant re-filter at Work entry. Extracted so tests drive the same function
-/// `/process` uses after the intention is Accepted.
-pub(crate) fn validate_intention_work_grant(
-    user_id: i32,
-    grant: Option<&crate::services::agent::consciousness::AutonomyGrantView>,
-    current_granted_permissions: &[String],
-    accept_source: AcceptSource,
-) -> Result<(), HttpError> {
-    if user_id == crate::services::agent::SYSTEM_USER_ID || user_id <= 0 {
-        return Err(HttpError::from((
-            StatusCode::FORBIDDEN,
-            Json(AppError::public_json(
-                "Personal autonomy cannot run as the heartbeat identity",
-            )),
-        )));
-    }
-    if !intention_may_enter_work(user_id, grant, current_granted_permissions, accept_source) {
-        return Err(HttpError::from((
-            StatusCode::FORBIDDEN,
-            Json(AppError::public_json(
-                "Personal autonomy is no longer granted; review is required",
-            )),
-        )));
-    }
-    Ok(())
-}
-
-pub(crate) async fn autonomy_cap_for_intention(
-    db: &DatabaseConnection,
-    intent_id: Option<&str>,
-    user_id: i32,
-) -> Result<Option<Vec<String>>, HttpError> {
-    let Some(intent_id) = intent_id else {
-        return Ok(None);
-    };
-    let intent = IntentStore::new(db.clone())
-        .find(intent_id, user_id)
-        .await
-        .map_err(intention_error)?;
-    if intent.accept_source != AcceptSource::Autonomy {
-        return Ok(None);
-    }
-    let grant = AutonomyGrantStore::new(db.clone())
-        .find(user_id)
-        .await
-        .map_err(intention_error)?;
-    let granted: Vec<String> = crate::services::agent::get_user_permissions(db, user_id)
-        .await
-        .into_iter()
-        .collect();
-    match evaluate_autonomy_grant(user_id, grant.as_ref(), &granted) {
-        AutonomyVerdict::AllowPersonalWork {
-            granted_permissions,
-        } => Ok(Some(granted_permissions)),
-        AutonomyVerdict::RequireUserReview => Err(HttpError::from((
-            StatusCode::FORBIDDEN,
-            Json(AppError::public_json(
-                "Personal autonomy is no longer granted; review is required",
-            )),
-        ))),
-    }
-}
 
 fn grant_write_error(error: AutonomyGrantWriteError) -> HttpError {
     let status = match error {
@@ -217,24 +75,6 @@ pub struct AutonomyGrantBody {
     pub allowed_permissions: Vec<String>,
 }
 
-pub(crate) async fn advance_intention_work(
-    db: &DatabaseConnection,
-    intent_id: Option<&str>,
-    user_id: i32,
-    status: IntentStatus,
-    result_summary: Option<String>,
-) {
-    let Some(intent_id) = intent_id else {
-        return;
-    };
-    if let Err(error) = IntentStore::new(db.clone())
-        .transition(intent_id, user_id, status, None, None, result_summary)
-        .await
-    {
-        tracing::warn!(%error, intent_id, ?status, "[Agent API] failed to advance intention");
-    }
-}
-
 /// GET /api/agent/intentions
 pub async fn list_intentions(
     State(db): State<DatabaseConnection>,
@@ -253,14 +93,30 @@ pub async fn list_intentions(
 /// Acceptance still does not execute here. The returned Work input must be sent
 /// through `/process/stream` with `mode=work`, preserving Planner, current
 /// granted-permission filtering, and normal confirmations.
+///
+/// A proposal for the owner's Mac is not run here: the Mac is asked to run
+/// it (`act` on her link), which it does only while its owner lets the site
+/// ask it to; with no such Mac linked nothing changes and the answer is 409
+/// `act_unavailable`, and with that Mac doing something else 409 `act_busy`
+/// (the proposal stays open). The answer then carries `act` instead of `work`.
 pub async fn accept_intention(
     State(db): State<DatabaseConnection>,
     Extension(claims): Extension<Claims>,
     Path(intent_id): Path<String>,
 ) -> Result<Json<Value>, HttpError> {
     let user_id = parse_user_id_with_agent_access(&claims, &db).await?;
-    let store = IntentStore::new(db);
+    // Accepting starts her Work: nothing in her name while she is not here,
+    // and the proposal stays open for when she is.
+    crate::services::persona_sync::lease::refuse_while_away()?;
+    let store = IntentStore::new(db.clone());
     store.expire_stale(user_id).await.map_err(intention_error)?;
+    let current = store
+        .find(&intent_id, user_id)
+        .await
+        .map_err(intention_error)?;
+    if current.proposal.on_mac() {
+        return accept_on_mac(&db, &store, user_id, current).await;
+    }
     let accepted = store
         .mark_accepted(&intent_id, user_id, AcceptSource::User)
         .await
@@ -271,6 +127,50 @@ pub async fn accept_intention(
         "work": {
             "mode": "work",
             "input": work_input,
+        }
+    })))
+}
+
+/// Why the Mac was not asked, as a 409 carrying the link's code.
+fn act_refusal(code: &'static str) -> HttpError {
+    let mut body = AppError::public_json(match code {
+        "act_busy" => "That Mac is doing something else",
+        "proposal_unknown" => "Intention state changed; refresh and try again",
+        _ => "No Mac that lets the site ask it to act is connected",
+    });
+    body["code"] = code.into();
+    HttpError::from((StatusCode::CONFLICT, Json(body)))
+}
+
+/// Accepting her proposal for the owner's Mac on the site: the Mac is asked
+/// to run it, and it is running from then on.
+async fn accept_on_mac(
+    db: &DatabaseConnection,
+    store: &IntentStore,
+    user_id: i32,
+    current: crate::services::agent::consciousness::IntentRecord,
+) -> Result<Json<Value>, HttpError> {
+    let wanted = current.proposal.device_id.as_deref();
+    let linked = crate::services::agent::link::macs(user_id)
+        .into_iter()
+        .any(|mac| wanted.is_none_or(|wanted| wanted == mac.device_id));
+    if !linked {
+        return Err(act_refusal("act_unavailable"));
+    }
+    // Asked first, accepted only once it is: a busy Mac leaves the
+    // proposal as it was, to accept again later (D38).
+    let act = crate::services::agent::link::act_request_accepting(db, &current)
+        .await
+        .map_err(act_refusal)?;
+    let intention = store
+        .find(&current.id, user_id)
+        .await
+        .map_err(intention_error)?;
+    Ok(Json(json!({
+        "intention": intention,
+        "act": {
+            "actId": act,
+            "deviceName": intention.proposal.device_name,
         }
     })))
 }
@@ -293,6 +193,10 @@ pub async fn dismiss_intention(
         )
         .await
         .map_err(intention_error)?;
+    // A Mac running it is told to stop.
+    if dismissed.proposal.on_mac() {
+        crate::services::agent::link::cancel_for_proposal(user_id, &dismissed.id);
+    }
     Ok(Json(json!({ "intention": dismissed })))
 }
 

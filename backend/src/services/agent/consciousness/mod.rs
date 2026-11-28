@@ -7,10 +7,12 @@
 
 mod attention;
 mod authorize;
+mod decision_prompt;
 mod dispatch;
 mod engine;
 mod grant;
 mod grant_store;
+mod judging;
 mod policy;
 mod presence;
 mod snapshot;
@@ -21,40 +23,45 @@ mod types;
 #[cfg(test)]
 pub(crate) fn semantic_probe_contract(soul: &str, kind: &str) -> (String, serde_json::Value) {
     (
-        engine::decision_system_prompt(soul),
+        decision_prompt::decision_system_prompt(soul, kind),
         engine::decision_schema_for_event(kind),
     )
 }
 
-pub use attention::{AttentionSegment, last_attention, next_attention_segment, touch_attention};
-pub use authorize::{authorize_capability, effective_granted, missing_permission};
-pub use dispatch::{
-    AutonomyClaim, autonomy_cap_from_grant, autonomy_claim_decision, build_autonomy_work_request,
-};
-pub use engine::{
-    ConsciousnessGate, Consideration, consider_event, forbids_propose_work, is_work_outcome,
-    pre_gate,
-};
+#[cfg(test)]
+pub use attention::AttentionSegment;
+pub use attention::{last_attention, touch_attention};
+#[cfg(test)]
+pub use authorize::missing_permission;
+pub use authorize::{authorize_capability, effective_granted};
+pub use dispatch::{AutonomyClaim, autonomy_claim_decision, build_autonomy_work_request};
+#[cfg(test)]
+pub use engine::{ConsciousnessGate, forbids_propose_work, pre_gate};
+pub use engine::{consider_event, is_work_outcome};
 pub use grant::{
-    AutonomyGrantView, AutonomyGrantWriteError, AutonomyVerdict, autonomy_cap_still_allows,
-    autonomy_execute_permission_error, effective_granted_permissions, evaluate_autonomy_grant,
-    intention_may_enter_work, prepare_personal_grant, revoke_personal_grant, skips_user_review,
+    AutonomyGrantView, AutonomyGrantWriteError, AutonomyVerdict, autonomy_execute_permission_error,
+    effective_granted_permissions, evaluate_autonomy_grant, intention_may_enter_work,
+    prepare_personal_grant, revoke_personal_grant, skips_user_review,
 };
 pub use grant_store::AutonomyGrantStore;
-pub use policy::{DecisionPolicyError, validate_decision};
+pub use policy::validate_decision;
 pub use presence::{
-    last_live_presence, live_presence_from_custom_data, live_presence_from_request,
-    live_presence_panel_open, present_users, remember_live_presence,
+    Front, acting_rig_state, can_speak_to, face_presence, forget_native_presence, front_presence,
+    last_live_presence, live_presence_from_custom_data, live_presence_panel_open, native_presence,
+    native_senses, native_used, owner_here, present_users, remember_live_presence,
+    remember_native_presence, remember_turn_presence,
 };
 pub use snapshot::capture_self_snapshot;
+pub(crate) use snapshot::said_unasked_lately;
 pub use speak_intent::{
-    SPEAK_INTENT_TTL_SECS, SpeakIntent, drain_speak_intents, enqueue_speak_intent, new_speak_intent,
+    SpeakIntent, drain_speak_intents, enqueue_speak_intent, new_speak_intent,
+    withdraw_speak_intents, withdrawn,
 };
 pub use store::IntentStore;
 pub use types::{
     AcceptSource, ConsciousnessAction, ConsciousnessDecision, ConsciousnessEvent, EventUrgency,
-    IntentRecord, IntentStatus, RecentIntent, SelfFacts, SelfLivePresence, SelfSnapshot,
-    WorkProposal,
+    IntentRecord, IntentStatus, LiveSurface, RecentIntent, SaidUnasked, SelfFacts,
+    SelfLivePresence, SelfSnapshot, WorkPlace, WorkProposal,
 };
 
 #[cfg(test)]

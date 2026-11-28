@@ -8,17 +8,23 @@ import {
 } from '@lib/icons'
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import { useAuth } from '../../contexts/AuthContext'
 import { useConfigI18n as useI18n } from '../../contexts/I18nContext'
 import {
   FACE_UPDATED_EVENT,
-} from '../../features/merope/events'
-import SiteMotionWorkbench from '../../features/merope/SiteMotionWorkbench'
+} from '../../features/merope/events/updates'
+import SiteMotionWorkbench from '../../features/merope/workbench/SiteMotionWorkbench'
 import { agentService } from '../../services/agent'
 import { emitAppEvent } from '../../utils/appEvents'
-import { invalidatePublicConfigCache } from '../../utils/requestDedup'
+import {
+  getPublicConfigDeduped,
+  invalidatePublicConfigCache,
+} from '../../utils/requestDedup'
 import { siteMediaUrl } from '../../utils/siteMediaUrl'
 import { showStickyToast } from '../../utils/toastManager'
 import { userFacingError } from '../../utils/userFacingError'
+import { askAgentPanel } from '../agent-panel/agentPanelEvents'
+import { HerRecent } from '../agent/her/HerRecent'
 import {
   activityKey,
   ADDRESSEE_UPDATED_EVENT,
@@ -29,20 +35,26 @@ import PersonaOnboardingPage from '../agent/onboarding/PersonaOnboardingPage'
 import {
   AutoHeight,
   InfoActionCard,
+  InputItem,
+  ProviderItem,
   SettingGroup,
   SettingsButton,
   SettingSection,
   SettingTitleTag,
   useSettingGuide,
 } from '../settings'
+import { AgentAliveGroup } from './AgentAliveGroup'
 import { clearAgentChannelValues, visibleAgentChannels } from './agentChannels'
 import {
   AgentChannelAddTrigger,
   AgentChannelSources,
 } from './AgentChannelSources'
+import { AgentDevicesGroup } from './AgentDevicesGroup'
+import { AgentHerSyncGroup } from './AgentHerSyncGroup'
 import AgentOptionsPanel, {
   AgentNestedSection,
 } from './AgentOptionsPanel'
+import { liteInUse } from './form/liteTier'
 import { useAddedSlug } from './useAddedCard'
 import { useAiSubpage } from './usePersonaPage'
 
@@ -81,6 +93,7 @@ export const AgentConfigSection: React.FC<AgentConfigSectionProps> = ({
   leaveLabel,
 }) => {
   const { t } = useI18n()
+  const { user } = useAuth()
   const { catalog: g, bindGuide } = useSettingGuide()
   const [personaChrome, setPersonaChrome] = useState<OnboardingPageChrome | null>(
     null,
@@ -108,10 +121,7 @@ export const AgentConfigSection: React.FC<AgentConfigSectionProps> = ({
     [configFields],
   )
 
-  const liteEnabled = useMemo(() => {
-    const val = getFieldValue('lite_enabled', 'false')
-    return val === 'true' || val === '1'
-  }, [getFieldValue])
+  const liteEnabled = useMemo(() => liteInUse(getFieldValue), [getFieldValue])
 
   const agentPersonaEnabled = useMemo(
     () =>
@@ -126,6 +136,32 @@ export const AgentConfigSection: React.FC<AgentConfigSectionProps> = ({
         ?.value === 'true',
     [uiConfigFields],
   )
+
+  const uiFieldValue = useCallback(
+    (key: string, fallback: string) =>
+      uiConfigFields.find((field) => field.key === key)?.value || fallback,
+    [uiConfigFields],
+  )
+  const chosenVoice = uiFieldValue('merope_voice_mode', 'tts')
+  const voiceMode =
+    chosenVoice === 'omni' || chosenVoice === 'agora' ? chosenVoice : 'tts'
+  // What is in effect, as the server resolves it from the saved settings
+  // (`DynamicConfig::merope_voice_mode_effective`): `tts`, or with why the
+  // chosen one is not, like `tts:lite_not_dashscope`.
+  const [effectiveVoice, effectiveWhy] = uiFieldValue(
+    'merope_voice_mode_effective',
+    'tts',
+  ).split(':')
+  const voiceWhy = effectiveWhy
+    ? ({
+        lite_not_dashscope: t.config.agentPersonaVoiceWhyNotDashscope,
+        lite_not_omni: t.config.agentPersonaVoiceWhyNotOmni,
+        lite_unconfigured: t.config.agentPersonaVoiceWhyNoLite,
+        lite_no_key: t.config.agentPersonaVoiceWhyNoKey,
+        agora_unconfigured: t.config.agentPersonaVoiceAgoraUnavailable,
+      }[effectiveWhy] ?? t.config.agentPersonaVoiceOmniUnavailable)
+    : null
+  const liteModel = getFieldValue('lite_ai_model')
 
   const proEnabled = useMemo(() => {
     const val = getFieldValue('pro_enabled', 'false')
@@ -158,6 +194,20 @@ export const AgentConfigSection: React.FC<AgentConfigSectionProps> = ({
   const meropeOn = agentPersonaEnabled && proEnabled
   const [savedPersonaName, setSavedPersonaName] = useState('')
   const [hasSavedPersona, setHasSavedPersona] = useState(false)
+  // She is not on this site (moving, on another end, gone): her settings
+  // here are read only and no new her is made (D5, H3e-9).
+  const [herAway, setHerAway] = useState(false)
+  useEffect(() => {
+    let alive = true
+    void getPublicConfigDeduped()
+      .then((config) => {
+        if (alive) setHerAway(typeof config?.herAway === 'string')
+      })
+      .catch(() => {})
+    return () => {
+      alive = false
+    }
+  }, [])
   const [mood, setMood] = useState(70)
   const [arousal, setArousal] = useState(48)
   const [activity, setActivity] = useState('idle')
@@ -395,9 +445,11 @@ export const AgentConfigSection: React.FC<AgentConfigSectionProps> = ({
             copyable={false}
             tone={!liteEnabled ? 'info' : 'default'}
             title={
-              hasSavedPersona
-                ? savedPersonaName || 'Arael'
-                : t.config.agentPersonaEmpty
+              herAway
+                ? t.config.agentPersonaAwayTitle
+                : hasSavedPersona
+                  ? savedPersonaName || 'Arael'
+                  : t.config.agentPersonaEmpty
             }
             preview={
               portraitUrl && hasSavedPersona ? (
@@ -412,7 +464,9 @@ export const AgentConfigSection: React.FC<AgentConfigSectionProps> = ({
               )
             }
             actions={
-              hasSavedPersona
+              herAway
+                ? []
+                : hasSavedPersona
                 ? [
                     {
                       key: 'face',
@@ -439,7 +493,12 @@ export const AgentConfigSection: React.FC<AgentConfigSectionProps> = ({
                   ]
             }
           >
-            {personaCardCopy ? (
+            {herAway ? (
+              <p className="info-action-card-lede">
+                {t.config.agentPersonaAwayBody}
+              </p>
+            ) : null}
+            {!herAway && personaCardCopy ? (
               <>
                 {personaCardCopy.summary ? (
                   <p className="info-action-card-lede">{personaCardCopy.summary}</p>
@@ -476,8 +535,61 @@ export const AgentConfigSection: React.FC<AgentConfigSectionProps> = ({
             ariaLabel: t.config.agentPersonaSpeech,
             title: t.config.agentPersonaSpeechHint,
           }}
-        />
+        >
+          {agentPersonaSpeechEnabled && meropeOn ? (
+            <>
+              <ProviderItem
+                itemKey="merope_voice_mode"
+                label={t.config.agentPersonaVoiceMode}
+                {...bindGuide('agent.agentPersonaVoice', g.agent.agentPersonaVoice)}
+                value={voiceMode}
+                onChange={(value) => updateUiFieldValue('merope_voice_mode', value)}
+                options={[
+                  { value: 'tts', label: t.config.agentPersonaVoiceTts },
+                  { value: 'agora', label: t.config.agentPersonaVoiceAgora },
+                  { value: 'omni', label: t.config.agentPersonaVoiceOmni },
+                ]}
+                layout="horizontal"
+              />
+              {voiceMode === 'omni' ? (
+                <>
+                  <InputItem
+                    itemKey="merope_voice_voice"
+                    label={t.config.agentPersonaVoiceVoice}
+                    {...bindGuide('agent.agentPersonaVoice', g.agent.agentPersonaVoice)}
+                    value={uiFieldValue('merope_voice_voice', '')}
+                    onChange={(value) => updateUiFieldValue('merope_voice_voice', value)}
+                    placeholder="Tina"
+                    inputType="text"
+                    layout="vertical"
+                  />
+                  <p className="setting-hint">{t.config.agentPersonaVoiceVoiceHint}</p>
+                  <p className="setting-hint">
+                    {voiceWhy && effectiveVoice !== voiceMode
+                      ? voiceWhy
+                      : t.config.agentPersonaVoiceOmniHint.replace('{model}', liteModel || 'Omni')}
+                  </p>
+                </>
+              ) : voiceMode === 'agora' ? (
+                <p className="setting-hint">
+                  {voiceWhy && effectiveVoice !== voiceMode
+                    ? voiceWhy
+                    : t.config.agentPersonaVoiceAgoraHint}
+                </p>
+              ) : (
+                <p className="setting-hint">{t.config.agentPersonaVoiceTtsHint}</p>
+              )}
+            </>
+          ) : null}
+        </AgentNestedSection>
       </SettingGroup>
+      {meropeOn && hasSavedPersona ? (
+        // 来一局总是跟她聊天，不是让 Agent 办事。
+        <HerRecent onPlay={(text) => askAgentPanel(text, 'chat')} />
+      ) : null}
+      {user?.is_owner ? <AgentAliveGroup /> : null}
+      {meropeOn && user?.is_owner ? <AgentDevicesGroup /> : null}
+      {meropeOn && user?.is_owner ? <AgentHerSyncGroup /> : null}
       <SettingGroup
         title={t.config.agentChannelsTitle}
         icon={<LuMessageSquare />}
